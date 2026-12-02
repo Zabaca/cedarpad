@@ -138,6 +138,16 @@ PIN_TREE=$(sed -n 's/^tree=//p' "$REPO_ROOT/packages/canvas/sandbox/sbx-init.pin
 INIT_HOME=${SBX_INIT_HOME:-$HOME/Library/Application Support/Varnick/Home}
 [ "$(git -C "$INIT_HOME" rev-parse "$PIN_COMMIT:packages/sandboxes/image/sbx-init" 2>/dev/null)" = "$PIN_TREE" ] \
   || fail "$INIT_HOME has no packages/sandboxes/image/sbx-init at $PIN_COMMIT with the tree $PIN_TREE (fetch Home's main, or set SBX_INIT_HOME to a checkout of it)"
+# The init is built here as Home's generic image builds it: the same Go version and the same build commands. A stage that has drifted is refused, so the init in this image is the one Home tests.
+init_stage() { awk '/^FROM .* AS sbxinit/ { f = 1; sub(/^FROM (docker\.io\/library\/)?/, "FROM "); print; next } f && /^RUN / { print } f && /^FROM / { exit }'; }
+HOME_STAGE=$(git -C "$INIT_HOME" show "$PIN_COMMIT:packages/sandboxes/image/Dockerfile" | init_stage)
+OWN_STAGE=$(git -C "$REPO_ROOT" show "$REF:packages/canvas/Dockerfile" | init_stage)
+[ -n "$HOME_STAGE" ] && [ "$HOME_STAGE" = "$OWN_STAGE" ] \
+  || fail "the sbx-init stage of packages/canvas/Dockerfile is not Home's (the Go version and the build commands must be the same as packages/sandboxes/image/Dockerfile at $PIN_COMMIT):
+--- Home's
+$HOME_STAGE
+--- here
+$OWN_STAGE"
 mkdir -p "$TMP/context/sbx-init-src"
 git -C "$REPO_ROOT" archive --format=tar "$REF" | tar -x -C "$TMP/context"
 git -C "$INIT_HOME" archive --format=tar "$PIN_COMMIT" packages/sandboxes/image/sbx-init | tar -x -C "$TMP/context/sbx-init-src" --strip-components=4

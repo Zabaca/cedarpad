@@ -38,6 +38,10 @@ describe('sbx-init in the sandbox form of the image', () => {
     expect(deploy).toContain('rev-parse "$PIN_COMMIT:packages/sandboxes/image/sbx-init"');
     expect(deploy).toContain('"$PIN_TREE"');
     expect(deploy).toContain('--strip-components=4');
+    // the init stage is held equal to Home's generic image's (the Go version and the build commands) before anything is built
+    expect(deploy).toContain('init_stage()');
+    expect(deploy).toContain('[ -n "$HOME_STAGE" ] && [ "$HOME_STAGE" = "$OWN_STAGE" ]');
+    expect(deploy.indexOf('OWN_STAGE=')).toBeLessThan(deploy.indexOf('"$SBX" image build'));
     expect(deploy.indexOf('--build-only) BUILD_ONLY=1')).toBeGreaterThan(0);
     // the supervisor's bearer is read only when a sandbox is made, never by --build-only; the image is printed and the script ends before anything is created
     expect(deploy).toMatch(/if \[ "\$EXISTS" = 0 \] && \[ "\$BUILD_ONLY" = 0 \]; then/);
