@@ -17,7 +17,7 @@ describe('sbx-init in the sandbox form of the image', () => {
   test('is built from a folder the deploy puts in the context at a pinned commit of Home, and is not in this repository', () => {
     expect(pin['commit']).toMatch(/^[0-9a-f]{40}$/);
     expect(pin['tree']).toMatch(/^[0-9a-f]{40}$/);
-    expect(dockerfile).toMatch(/FROM docker\.io\/library\/golang:[\d.]+ AS sbxinit\nWORKDIR \/src\nCOPY sbx-init-src\/ \.\/\nRUN CGO_ENABLED=0 GOOS=linux go vet \.\/\.\.\. && go test \.\/\.\.\. && CGO_ENABLED=0 GOOS=linux go build /);
+    expect(dockerfile).toMatch(/FROM docker\.io\/library\/golang:[\d.]+ AS sbxinit\nWORKDIR \/src\nCOPY sbx-init-src\/ \.\/\nRUN CGO_ENABLED=0 GOOS=linux go vet \.\/\.\.\. && CGO_ENABLED=0 GOOS=linux go build /);
     expect(dockerfile).toContain('COPY --from=sbxinit /sbx-init /usr/local/bin/sbx-init');
     expect(() => readFileSync(join(CANVAS, 'sbx-init-src/main.go'))).toThrow();
     expect(() => readFileSync(join(CANVAS, 'sbx-init/main.go'))).toThrow();

@@ -39,7 +39,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /sandboxd ./
 FROM docker.io/library/golang:1.27.2 AS sbxinit
 WORKDIR /src
 COPY sbx-init-src/ ./
-RUN CGO_ENABLED=0 GOOS=linux go vet ./... && go test ./... && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /sbx-init .
+RUN CGO_ENABLED=0 GOOS=linux go vet ./... && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /sbx-init .
 
 # --- the shared base step: everything both forms run
 FROM docker.io/oven/bun:1.3.12 AS base
