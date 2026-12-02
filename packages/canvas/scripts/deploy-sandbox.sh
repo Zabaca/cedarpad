@@ -19,10 +19,17 @@
 #
 # What the sandbox is (name, size, port, route, allow-list) is packages/canvas/sandbox/workspace.env.
 #
-#   bash packages/canvas/scripts/deploy-sandbox.sh [--dry-run]
+#   bash packages/canvas/scripts/deploy-sandbox.sh [--dry-run | --build-only]
 #
 # --dry-run resolves the commit, asks the site whether the sandbox exists and prints what it would do; it builds and
-# changes nothing.
+# changes nothing. --build-only builds the image and prints its reference by digest as the last line, and does nothing
+# else (it reads no secret and makes or replaces no sandbox): it is how the move of the workspace onto Agent Substrate
+# gets the image its copy there is made from (Home's packages/sandboxes/docs/step-d.md).
+#
+# The image's sandbox form carries sbx-init (the main process of a sandbox on Agent Substrate), whose source is Home's
+# (packages/sandboxes/image/sbx-init) and is not copied into this repository: the build context gets that folder at the
+# commit pinned in sandbox/sbx-init.pin, from the checkout named by SBX_INIT_HOME (default Home's checkout on this
+# Mac), and the deploy refuses a folder that is not the pinned tree.
 #
 # Env overrides, for proving the script without touching the real sandbox (use test values only), except
 # SANDBOX_DEPLOY_REF, which the release always sets:
@@ -37,11 +44,12 @@
 # and running this again (and the Worker's WS_SUPERVISOR_TOKEN, which must be the same value).
 set -euo pipefail
 
-DRY_RUN=0
+DRY_RUN=0 BUILD_ONLY=0
 case "${1:-}" in
   '') ;;
   --dry-run) DRY_RUN=1 ;;
-  *) echo "usage: $0 [--dry-run]" >&2; exit 2 ;;
+  --build-only) BUILD_ONLY=1 ;;
+  *) echo "usage: $0 [--dry-run | --build-only]" >&2; exit 2 ;;
 esac
 
 fail() { echo "FAILED: $*" >&2; exit 1; }
@@ -110,7 +118,7 @@ fi
 # shell is never used, so a stray real value cannot become the stored bearer by accident. Exported, because
 # `sbx create --env KEY` takes the value from the environment and so it is on no command line.
 unset WS_SUPERVISOR_TOKEN
-if [ "$EXISTS" = 0 ]; then
+if [ "$EXISTS" = 0 ] && [ "$BUILD_ONLY" = 0 ]; then
   if [ -n "${SANDBOX_DEPLOY_SUPERVISOR_TOKEN:-}" ]; then
     WS_SUPERVISOR_TOKEN=$SANDBOX_DEPLOY_SUPERVISOR_TOKEN
   else
@@ -123,8 +131,29 @@ fi
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
-echo "-> archiving $REF"
-git -C "$REPO_ROOT" archive --format=tar.gz -o "$TMP/context.tgz" "$REF"
+echo "-> archiving $REF, and sbx-init at the commit sandbox/sbx-init.pin names"
+PIN_COMMIT=$(sed -n 's/^commit=//p' "$REPO_ROOT/packages/canvas/sandbox/sbx-init.pin")
+PIN_TREE=$(sed -n 's/^tree=//p' "$REPO_ROOT/packages/canvas/sandbox/sbx-init.pin")
+[ -n "$PIN_COMMIT" ] && [ -n "$PIN_TREE" ] || fail "packages/canvas/sandbox/sbx-init.pin has no commit and tree"
+INIT_HOME=${SBX_INIT_HOME:-$HOME/Library/Application Support/Varnick/Home}
+[ "$(git -C "$INIT_HOME" rev-parse "$PIN_COMMIT:packages/sandboxes/image/sbx-init" 2>/dev/null)" = "$PIN_TREE" ] \
+  || fail "$INIT_HOME has no packages/sandboxes/image/sbx-init at $PIN_COMMIT with the tree $PIN_TREE (fetch Home's main, or set SBX_INIT_HOME to a checkout of it)"
+# The init is built here as Home's generic image builds it: the same Go version and the same build commands. A stage that has drifted is refused, so the init in this image is the one Home tests.
+init_stage() { awk '/^FROM .* AS sbxinit/ { f = 1; sub(/^FROM (docker\.io\/library\/)?/, "FROM "); print; next } f && /^RUN / { print } f && /^FROM / { exit }'; }
+HOME_STAGE=$(git -C "$INIT_HOME" show "$PIN_COMMIT:packages/sandboxes/image/Dockerfile" | init_stage)
+OWN_STAGE=$(git -C "$REPO_ROOT" show "$REF:packages/canvas/Dockerfile" | init_stage)
+[ -n "$HOME_STAGE" ] && [ "$HOME_STAGE" = "$OWN_STAGE" ] \
+  || fail "the sbx-init stage of packages/canvas/Dockerfile is not Home's (the Go version and the build commands must be the same as packages/sandboxes/image/Dockerfile at $PIN_COMMIT):
+--- Home's
+$HOME_STAGE
+--- here
+$OWN_STAGE"
+mkdir -p "$TMP/context/sbx-init-src"
+git -C "$REPO_ROOT" archive --format=tar "$REF" | tar -x -C "$TMP/context"
+git -C "$INIT_HOME" archive --format=tar "$PIN_COMMIT" packages/sandboxes/image/sbx-init | tar -x -C "$TMP/context/sbx-init-src" --strip-components=4
+[ -f "$TMP/context/sbx-init-src/main.go" ] || fail "sbx-init's source did not reach the build context"
+# COPYFILE_DISABLE: the Mac's tar otherwise adds a ._name entry beside every file that carries an extended attribute
+COPYFILE_DISABLE=1 tar -czf "$TMP/context.tgz" -C "$TMP/context" .
 
 echo "-> building $IMAGE_REPO in the site's builder (about 4 minutes from nothing; it scales the builder pod up and back to zero)"
 IMAGE=$("$SBX" image build "$TMP/context.tgz" --name "$IMAGE_REPO" --dockerfile "$DOCKERFILE" \
@@ -133,6 +162,7 @@ case "$IMAGE" in
   *@sha256:*) echo "   image $IMAGE" ;;
   *) fail "the build did not print an image reference by digest (got: $IMAGE)" ;;
 esac
+if [ "$BUILD_ONLY" = 1 ]; then echo "$IMAGE"; exit 0; fi
 
 if [ "$EXISTS" = 1 ]; then
   echo "-> replacing the image of $NAME"
@@ -147,7 +177,7 @@ else
     --env WS_SUPERVISOR_TOKEN \
     --env "WS_CANVAS_CWD=$CANVAS_CWD" --env "WS_SUPERVISOR_PORT=$SUPERVISOR_PORT" --env "WS_VITE_PORT=$STACK_PORT" \
     --env "NODE_EXTRA_CA_CERTS=$CA_CERT" \
-    --cmd "cd $CANVAS_CWD && exec bun run scripts/ws-supervisor.ts"
+    --cmd "$START_CMD"
 fi
 
 # And after the create or replace: the sandbox is as declared (the same check as before the replace).

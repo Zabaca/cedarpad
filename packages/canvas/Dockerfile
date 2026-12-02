@@ -32,6 +32,15 @@ WORKDIR /src
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /sandboxd ./packages/sandboxd/cmd/sandboxd \
   && /sandboxd --version
 
+# sbx-init, the main process of a sandbox on Agent Substrate: it takes the signal a draining worker sends and stays up with sandboxd and its children, so the sandbox's memory can be saved when a machine is replaced
+# (without it the sandbox runs on Substrate but falls back to its last snapshot at a worker roll). The source is Zabaca's Home repository's (packages/sandboxes/image/sbx-init) and is NOT in this repository: the sandbox
+# deploy puts that folder in the build context as `sbx-init-src/`, at the commit pinned in sandbox/sbx-init.pin, so there is no copy here that can drift. Only the sandbox form uses it; the image's ENTRYPOINT stays
+# sandboxd, so on the sbx engine nothing changes (a Substrate sandbox's start command names /usr/local/bin/sbx-init).
+FROM docker.io/library/golang:1.27.2 AS sbxinit
+WORKDIR /src
+COPY sbx-init-src/ ./
+RUN CGO_ENABLED=0 GOOS=linux go vet ./... && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /sbx-init .
+
 # --- the shared base step: everything both forms run
 FROM docker.io/oven/bun:1.3.12 AS base
 
@@ -74,6 +83,7 @@ ENTRYPOINT ["bun", "scripts/container-start.ts"]
 # --- the sbx sandbox
 FROM base AS image-sandbox
 COPY --from=sandboxd /sandboxd /usr/local/bin/sandboxd
+COPY --from=sbxinit /sbx-init /usr/local/bin/sbx-init
 
 # The proxy's certificate: the agent's api.anthropic.com traffic is passed on by sbx to the model-route proxy, which
 # presents a leaf this CA signed. The sandbox's stored environment names this path (sandbox/workspace.env).
