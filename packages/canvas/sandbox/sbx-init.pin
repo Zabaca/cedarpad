@@ -1,5 +1,5 @@
 # The version of sbx-init the workspace image's sandbox form carries. Its source is Zabaca's Home repository (packages/sandboxes/image/sbx-init), not this one, and is never copied here:
 # scripts/deploy-sandbox.sh puts exactly that folder, at this commit, in the build context as sbx-init-src/ (and refuses when the folder at that commit is not the tree named below).
 # Change both lines together, to a commit of Home's main, when sbx-init changes.
-commit=0f0419d7d5a4800558e4983f14e52cb38015a18b
-tree=9d476f854adf8a1d93eb2dc53addc40e1f99b1d1
+commit=639826a653e3bbb3e113d4d46d551b8943d3367f
+tree=a26f590e39062203964980f0d4fac2f842a66733
