@@ -21,10 +21,12 @@ import adminAccess from './admin-access'
  * reaches the bucket through its binding, and a workspace container is handed no R2 credential
  * and keeps its objects through the Worker (shared/workspace-blob.ts).
  *
- * R2 cred coupling: the R2 S3 creds are derived from the CF API token
- * (accessKeyId = token id, secretAccessKey = sha256hex(token value)), so rotating
- * CLOUDFLARE_API_TOKEN invalidates them — recompute and re-`sops set` the four
- * R2_* keys on rotation.
+ * R2 creds: since 2026-12-07 the pair belongs to its own token, `cedarpad-r2`, limited to
+ * the `agent-canvas` bucket (Item Read and Item Write) and shared by production and preview.
+ * The S3 pair is derived from a token (accessKeyId = token id, secretAccessKey =
+ * sha256hex(token value)); the value itself is kept nowhere, so rotating means minting a
+ * new token and re-writing the two R2_* keys in both files. CLOUDFLARE_API_TOKEN
+ * (`deploy-cedarpad`) is a separate token and rotating it leaves the pair alone.
  *
  * Platform data layer (ADR-0018, #265): D1 `cedarpad-platform`, bound as PLATFORM_DB in
  * the package's wrangler.jsonc. Created once, out of band, the same way the waitlist D1
