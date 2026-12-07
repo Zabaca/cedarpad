@@ -23,7 +23,7 @@ that applies to you is the one at that address on the day you deploy and in the 
 ## zbc
 
 `vendor/zbc` holds the built-in modules of [zbc](https://github.com/Zabaca/zbc), Zabaca's deployment tool, as a
-vendored copy of `Zabaca/zbc-core` at the tag named in [`vendor/zbc/VENDORING.md`](vendor/zbc/VENDORING.md). The
+vendored copy of `Zabaca/zbc-core` at the tag named in [`.zbc-vendor.json`](.zbc-vendor.json). The
 `zbc-core` mirror carries no licence file of its own; zbc, its source, is MIT-licensed, and its licence is reproduced
 here:
 

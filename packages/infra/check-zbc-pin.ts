@@ -30,7 +30,7 @@
 // ── the failure directions, all of them refusals ───────────────────────────
 //
 // An ABSENT record fails. If a missing tag read as "nothing to compare", then
-// deleting `vendor/zbc/VENDORING.md` would silently switch the guard off and
+// deleting `.zbc-vendor.json` would silently switch the guard off and
 // every apply would go green — the same shape as a Cloudflare LIST endpoint
 // answering `success: true, result: []` for a token that lacks the scope, which
 // cost four confident wrong answers in one day. An answer that carries no
@@ -43,15 +43,22 @@ import { join } from 'node:path'
 
 export type PinResult = { ok: true } | { ok: false; why: string }
 
-/** The tag `vendor/zbc/VENDORING.md` records, or undefined if it records none. */
+/**
+ * The tag `.zbc-vendor.json` records, or undefined if it records none. zbc
+ * writes that file at the repo root whenever it vendors or updates the
+ * subtree. Until zbc 0.33.0 this read `vendor/zbc/VENDORING.md`, a file of
+ * ours inside the subtree's own folder, where a `subtree push` would have
+ * carried it upstream.
+ */
 export function declaredTag(root: string): string | undefined {
-  let text: string
+  let stamp: { coreRef?: unknown }
   try {
-    text = readFileSync(join(root, 'vendor', 'zbc', 'VENDORING.md'), 'utf8')
+    stamp = JSON.parse(readFileSync(join(root, '.zbc-vendor.json'), 'utf8'))
   } catch {
     return undefined
   }
-  return /\bzbc-core-v\d+\.\d+\.\d+\b/.exec(text)?.[0]
+  const ref = stamp.coreRef
+  return typeof ref === 'string' && /^zbc-core-v\d+\.\d+\.\d+$/.test(ref) ? ref : undefined
 }
 
 /** The exact `@zabaca/zbc` version the root package.json pins, if it is exact. */
@@ -79,7 +86,7 @@ export function comparePin(input: {
     return {
       ok: false,
       why:
-        'vendor/zbc/VENDORING.md records no `zbc-core-v*` tag, so there is nothing to compare ' +
+        '.zbc-vendor.json records no `zbc-core-v*` tag, so there is nothing to compare ' +
         'the engine against. That file is the only record of which modules are vendored here.',
     }
   }

@@ -6,4 +6,9 @@ export default defineConfig({
   // replaced by `bun run deploy:sandbox` (ADR-0028). The `workspace` environment that converged a
   // self-hosted VM was removed with the VM.
   environments: ['production', 'preview'],
+  // Secrets open through the Key Broker (a browser sign-in, no age key; an age
+  // key named in SOPS_AGE_KEY_FILE is used instead). The broker also holds the
+  // Cloudflare root token: admin-access-token mints through it, so
+  // CLOUDFLARE_ROOT_TOKEN is read from no file.
+  keyBroker: { url: 'https://keys.zabaca.com', rootToken: 'CLOUDFLARE_ROOT_TOKEN' },
 })

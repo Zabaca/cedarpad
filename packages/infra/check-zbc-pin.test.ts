@@ -47,7 +47,7 @@ describe('the pin is one number, and the comparison is exact', () => {
 
   test('a missing tag is a failure, not a pass', () => {
     // The dangerous default. If an absent record read as "nothing to compare",
-    // deleting VENDORING.md would turn the guard off and every apply would go
+    // deleting .zbc-vendor.json would turn the guard off and every apply would go
     // green — which is the same failure as a Cloudflare LIST endpoint answering
     // empty for a token without the scope.
     expect(comparePin({ tag: undefined, version: '0.12.0' }).ok).toBe(false)

@@ -14,7 +14,7 @@
   },
   "devDependencies": {
     "@happy-dom/global-registrator": "^15.11.7",
-    "@zabaca/zbc": "0.12.0"
+    "@zabaca/zbc": "0.33.0"
   },
   "dependencies": {
     "zod": "^3.24.0"
