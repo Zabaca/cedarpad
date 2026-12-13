@@ -39,6 +39,11 @@ from the site.
 
 <!-- Releases below, newest first. The /release skill prepends each one here. -->
 
+## [0.5.4] - 2026-12-13
+
+### Security
+- **Your access to a workspace is checked on every request.** Each request the app makes for a workspace is checked against your membership of it.
+
 ## [0.5.3] - 2026-12-13
 
 ### Security
