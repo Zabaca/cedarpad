@@ -13,10 +13,11 @@
 // starts (server/turn.ts) — the one point that is both after a possible recycle and before
 // discovery.
 
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { resolve } from 'node:path';
+import { relative, resolve } from 'node:path';
 
+import { skillFileAsContent } from '../shared/skills-wire.ts';
 import type { PlatformRpc } from './platform-rpc-client.ts';
 import { loadWebPocEnv, platformRpcFromEnv } from './platform-rpc-env.ts';
 
@@ -34,10 +35,42 @@ export const SKILLS_DIR = `${WORKSPACE_PLUGIN_DIR}/skills/`;
 const skillDirs = (dir: string): string[] =>
   existsSync(dir) ? readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort() : [];
 
+/**
+ * Rewrite every workspace SKILL.md already on disk as content (`skillFileAsContent`), and
+ * return the files it had to change.
+ *
+ * The writers and `materializeSkills` only ever put the content form on disk. This is for what
+ * they did not write: a tree rendered by an image from before that rule, which is still there
+ * when a turn's Record fetch fails and nothing re-renders it, and a tree written by hand in
+ * local dev. `chatSkillSources` runs it, so no turn can be handed the workspace plugin without
+ * it having run first.
+ */
+export function neutraliseSkillsOnDisk(dir: string = SKILLS_DIR): string[] {
+  const changed: string[] = [];
+  const walk = (at: string): void => {
+    for (const entry of existsSync(at) ? readdirSync(at, { withFileTypes: true }) : []) {
+      const file = resolve(at, entry.name);
+      if (entry.isDirectory()) walk(file);
+      if (entry.isDirectory() || entry.name.toLowerCase() !== 'skill.md') continue;
+      const path = relative(dir, file);
+      const before = readFileSync(file, 'utf8');
+      const { content, dropped } = skillFileAsContent(path.split('/')[0] as string, path, before);
+      if (content === before) continue;
+      writeFileSync(file, content);
+      changed.push(path);
+      if (dropped.length) console.warn(`[skills] ${path} on disk carried frontmatter a skill may not (${dropped.join(', ')}); rewritten as content`);
+    }
+  };
+  walk(dir);
+  return changed;
+}
+
 /** A chat turn's skill options: both plugins, and an allowlist naming every skill in them —
  *  the allowlist is what keeps the SDK's own bundled skills out. Read at turn start, after
- *  materializeSkills, because discovery is a filesystem scan. */
+ *  materializeSkills, because discovery is a filesystem scan. Whatever is on disk under the
+ *  workspace plugin is made content first (`neutraliseSkillsOnDisk`). */
 export function chatSkillSources(): { plugins: Array<{ type: 'local'; path: string }>; skills: string[] } {
+  neutraliseSkillsOnDisk();
   return {
     plugins: [
       { type: 'local', path: PLATFORM_PLUGIN_DIR },
@@ -118,15 +151,21 @@ function fileFor(skill: string, path: string): string {
  *
  * Files this upload does not mention are left alone, which is the merge behaviour the
  * files-only upload contract has always had (#177).
+ *
+ * What is stored and rendered is the CONTENT form of each file (`skillFileAsContent`): a
+ * SKILL.md keeps its name, its description and its body, and loses every other frontmatter
+ * key. Returns the keys that were left out, so the caller can say so.
  */
 export async function writeSkill(
   skill: string,
   files: SkillFile[],
   records: SkillRecords | null = skillRecordStore,
-): Promise<void> {
-  const targets = files.map((f) => ({ file: fileFor(skill, f.path), content: f.content }));
-  await records?.write(skill, files);
+): Promise<string[]> {
+  const asContent = files.map((f) => ({ path: f.path, ...skillFileAsContent(skill, f.path, f.content) }));
+  const targets = asContent.map((f) => ({ file: fileFor(skill, f.path), content: f.content }));
+  await records?.write(skill, asContent.map(({ path, content }) => ({ path, content })));
   for (const t of targets) await Bun.write(t.file, t.content); // creates parent dirs
+  return [...new Set(asContent.flatMap((f) => f.dropped))];
 }
 
 /**
@@ -145,7 +184,13 @@ export async function materializeSkills(records: SkillRecords | null = skillReco
   if (!records) return;
   try {
     const tree = await records.tree();
-    for (const f of tree) await Bun.write(fileFor(f.skill, f.path), f.content);
+    // A row written before skills were stored as content can still carry `hooks`. It is
+    // rendered as content here, so it never reaches the disk the SDK scans in its stored form.
+    for (const f of tree) {
+      const { content, dropped } = skillFileAsContent(f.skill, f.path, f.content);
+      if (dropped.length) console.warn(`[skills] stored ${f.skill}/${f.path} carries frontmatter a skill may not (${dropped.join(', ')}); rendered as content`);
+      await Bun.write(fileFor(f.skill, f.path), content);
+    }
   } catch (err) {
     console.error('[skills] materialization failed; this turn sees platform skills only:', err);
   }

@@ -532,7 +532,7 @@ describe('platform RPC: skill.write / skill.list', () => {
     const listed = await rpc({ op: 'skill.list', input: { workspaceId } }, { db });
     expect(listed.status).toBe(200);
     expect(SkillListOutput.parse(await listed.json()).files).toEqual([
-      { skill: 'corpus-linguist', path: 'SKILL.md', content: '---\nname: corpus-linguist\n---\nbody' },
+      { skill: 'corpus-linguist', path: 'SKILL.md', content: '---\nname: "corpus-linguist"\n---\nbody' },
       { skill: 'corpus-linguist', path: 'data/corpus.yaml', content: 'a: 1' },
     ]);
   });
@@ -608,9 +608,10 @@ describe('platform RPC: skill.write / skill.list', () => {
     await upload('u_2', 'v2');
 
     const versions = await d1SkillFileStore(db).listVersions({ workspaceId, skill: 'linter', path: 'SKILL.md' });
+    // A SKILL.md is stored as content, so a bare body gains the frontmatter naming its skill.
     expect(versions.map((v) => [v.version, v.content, v.createdBy])).toEqual([
-      [2, 'v2', 'u_2'],
-      [1, 'v1', 'u_1'],
+      [2, '---\nname: "linter"\n---\nv2', 'u_2'],
+      [1, '---\nname: "linter"\n---\nv1', 'u_1'],
     ]);
   });
 });

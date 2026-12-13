@@ -240,10 +240,11 @@ describe('runTurnAsync: the agent draws into the room (#310)', () => {
 describe('runTurnAsync: the turn is attributed to whoever started it', () => {
   // The Records a turn's tools land name its author (ADR-0022 decision 4); runChat binds the
   // canvas tools' stores to it. A guest send has none, and nothing stands in for it.
-  const lastArg = async (over: Partial<TurnInput>) => {
-    let seen: unknown = 'unset';
+  // runChat's last two arguments: who the turn is by, then whether it is a guest's.
+  const lastArgs = async (over: Partial<TurnInput>) => {
+    let seen: unknown[] = ['unset'];
     const runChat = (async function* (...args: unknown[]): AsyncGenerator<ChatEvent> {
-      seen = args[args.length - 1];
+      seen = args.slice(-2);
       yield { kind: 'done', sessionId: 'sess_1', costUsd: 0 } satisfies ChatEvent;
     }) as unknown as TurnDeps['runChat'];
     await runTurnAsync(input(over), recordingDeps({ runChat }).deps);
@@ -251,11 +252,19 @@ describe('runTurnAsync: the turn is attributed to whoever started it', () => {
   };
 
   test('the send’s author reaches runChat', async () => {
-    expect(await lastArg({ author: 'u_ada' })).toBe('u_ada');
+    expect((await lastArgs({ author: 'u_ada' }))[0]).toBe('u_ada');
   });
 
   test('no author ⇒ null, never a fixed user', async () => {
-    expect(await lastArg({})).toBeNull();
+    expect((await lastArgs({}))[0]).toBeNull();
+  });
+
+  // A guest's turn is told so in its own argument: a missing author also describes the voice
+  // agent and a headless send, and neither of those loses the workspace tools.
+  test('a guest send reaches runChat as a guest turn; any other send does not', async () => {
+    expect(await lastArgs({ guest: true })).toEqual([null, true]);
+    expect(await lastArgs({})).toEqual([null, false]);
+    expect(await lastArgs({ author: 'u_ada' })).toEqual(['u_ada', false]);
   });
 });
 

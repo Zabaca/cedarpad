@@ -106,7 +106,9 @@ The codebase splits into two zones by who owns them (see [ADR 0002](./docs/decis
   earning a tool it was never given. Reintroduce deliberately, with a door, if wanted.
 - **Workspace skill** (`.claude/skills/<name>/` under the package root): a user- or agent-authored skill dir (SKILL.md + supporting files), persisted per workspace as **Records** (`skill_files`, keyed workspace → skill → path — #361) and discovered via the SDK's `project` setting source from a tree rendered before each turn. Chat turns enable **all discovered** skills — no allowlist. Distinct from a **platform skill** (baked into the image at the container's `~/.claude/skills/`, the `user` source: deploy-versioned, PR-reviewed, unshadowable by workspace content). On a name collision the workspace skill wins. _Decided, not yet built._
 
-A skill is **content-that-asks** — text the model reads. It is never a **capability** (a grant: tools, tokens, scopes, routing). Capabilities stay code-gated; no workspace data may confer one.
+A skill is **content-that-asks**: text the model reads. It is never a **capability** (a grant: tools, tokens, scopes, routing). Capabilities stay code-gated; no workspace data may confer one.
+
+That is enforced, not assumed, because the agent SDK reads more than text out of a SKILL.md: its frontmatter can declare `hooks` (shell commands the SDK runs when the skill is used, with no Bash tool in the turn) and keys that change how the turn runs (`allowed-tools`, `model`, `context`, `agent`). Two rules, each enough alone. **A skill is stored and rendered as content**: `skillFileAsContent` (`shared/skills-wire.ts`) rewrites a SKILL.md's frontmatter to an allowlist (`name`, `description`, `when_to_use`, `argument-hint`, `disable-model-invocation`, `user-invocable`) on every write (the container's `writeSkill`, the edge's skill store), on every render (`materializeSkills`, the edge's `skill.list`) and over whatever is already on disk before a turn is handed the plugin (`chatSkillSources`), so a row or file from before the rule is covered too. **A turn's SDK process runs no hook this server did not write**: `turnIsolation` (`server/agent.ts`) sets `disableAllHooks` and `disableSkillShellExecution`, loads no setting source, and passes the two skill plugins, neither of which carries anything but skills. `server/skill-hooks.test.ts` drives the real SDK against both.
 
 **Record vs File — how workspace content persists** _(ADR-0022, delivered by #354. LIVE as
 **Records**: **both writable tiers** of Components — own and shared — with write, read,
@@ -767,6 +769,16 @@ and reconnect/resume are the sync protocol's job now, not ours. What remains our
   confinement (SSE frame filter, member-conversation view-only rule, the own-tier check on
   component source, guest turns are plain chat turns). Member surface: the Share panel in the
   canvas picker (`SharePanel`, Shell.tsx).
+- **A guest's turn has the canvas-scoped agent tools only.** The send is dispatched as a guest
+  turn (from the edge-stamped `x-guest-canvas`, never from a missing author), and its agent is
+  not offered `write_skill`, `promote_component`, `adopt_shared_component` or `send_message`
+  (`GUEST_DENIED_TOOLS`, `server/agent.ts`): each writes something the rest of the workspace
+  later loads or trusts (a skill every turn loads, the shared library other canvases import,
+  a member's chat thread). Each of those handlers also refuses a guest for itself, the
+  component and data writers refuse a guest a shared module, and `PUT /api/skills/:name`
+  refuses a guest at the bridge as well as at the gate. The tools that read and draw on the
+  link's own canvas stay, as ADR-0015 grants them; they are not narrowed by `guest_edit` or
+  `guest_edit_source`, which govern the guest's own socket and HTTP doors.
 - **Guest marking and server-owned presence** (#320, #339): a guest names themselves on arrival
   (`GuestNamePrompt`, `setDisplayName`) and presence renders them as "(Guest) <name>", the mark
   FIRST because tldraw truncates a label at its end. The mark rides tldraw's own `userName`, so
@@ -816,7 +828,11 @@ and reconnect/resume are the sync protocol's job now, not ours. What remains our
   worker is continuously alive while the huddle runs, and its brain is the raw streaming
   Messages API under the subscription OAuth token, not an SDK session. It reaches the canvas
   through five localhost bridge tools, and logs to `/tmp/huddle-<canvas>.log` (bridge stdout
-  is lost).
+  is lost). It cannot tell a member's voice from a guest's, so it watches who is in the room
+  (a guest's identity is `guest:<link id>`, signed into the room token by the edge): once a
+  guest has been there, every bridge call it makes carries `x-huddle-guest` for the rest of
+  its life, and the bridge holds a marked call to what a guest's chat turn may do (this
+  canvas and its own component tier; never a shared component, a skill or a chat).
 - **Addressed** — the condition under which the agent speaks or acts: an utterance directed
   at it ("Cedar, …"), judged by the model from full conversational context, not a wake-word
   engine. Un-addressed speech is still heard (context) but answered with silence.

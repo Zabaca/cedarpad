@@ -27,7 +27,7 @@ import {
   setComponentDataOp,
   updateShapesOp,
 } from '../src/canvas-ops.ts';
-import { componentHistory, componentRecordsFor, editComponent, isShared, listComponents, readComponent, restoreComponent, writeComponent, writeDataFile } from './components.ts';
+import { componentHistory, componentRecordsFor, editComponent, isShared, isSharedDataFile, listComponents, readComponent, restoreComponent, writeComponent, writeDataFile } from './components.ts';
 import { adoptFromShared, promoteToShared } from './component-share-ops.ts';
 import { callComponent } from './component-commands.ts';
 import { type TurnAccum, classifySdkMessage } from './classify.ts';
@@ -139,7 +139,7 @@ export function formatComponentRestore(module: string, version: number, rev: num
 export async function writeSkillOp(
   name: string,
   files: Array<{ path: string; content: string }>,
-  write: (skill: string, files: Array<{ path: string; content: string }>) => Promise<void> = writeSkill,
+  write: (skill: string, files: Array<{ path: string; content: string }>) => Promise<string[] | void> = writeSkill,
 ): Promise<{ text: string; isError?: true }> {
   const skill = SkillName.safeParse(name);
   const body = UploadSkillInput.safeParse({ files });
@@ -147,8 +147,9 @@ export async function writeSkillOp(
     return { text: `Error: ${(skill.success ? body.error : skill.error)?.issues[0]?.message ?? 'invalid skill'}`, isError: true };
   }
   try {
-    await write(skill.data, body.data.files);
-    return { text: `Wrote skill ${skill.data} (${body.data.files.length} file(s)). It is available from the next turn as workspace:${skill.data}.` };
+    const dropped = (await write(skill.data, body.data.files)) ?? [];
+    const left = dropped.length ? ` A skill is instructions only, so these frontmatter keys were left out: ${dropped.join(', ')}.` : '';
+    return { text: `Wrote skill ${skill.data} (${body.data.files.length} file(s)). It is available from the next turn as workspace:${skill.data}.${left}` };
   } catch (e) {
     return { text: `Error: ${(e as Error).message}`, isError: true };
   }
@@ -215,6 +216,26 @@ export function viewTargetOp(store: CanvasStore, page?: string, ids?: string[]):
   }
 }
 
+/**
+ * The canvas tools a GUEST's turn does not get (a `guestChat` link, ADR-0015: "their own
+ * conversation, scoped to that canvas with canvas-scoped agent tools"). Each of these writes
+ * something the rest of the workspace later loads or trusts, which is outside the invite:
+ *
+ *   write_skill             every later turn in the workspace loads the skill
+ *   promote_component       moves source into the shared library other canvases import
+ *   adopt_shared_component  the shared library's other door (the HTTP routes deny both to a
+ *                           guest under every capability, shared/guest-capabilities.ts)
+ *   send_message            posts into another chat card, a member's thread, and starts a
+ *                           turn there that is not a guest's
+ *
+ * Absent from the list a guest turn is offered (`createCanvasTools`) AND refused by each
+ * handler (`createCanvasToolDefs`), so neither depends on the other. The component and data
+ * writers stay, own tier only: their handlers refuse a guest a shared module.
+ */
+export const GUEST_DENIED_TOOLS: ReadonlySet<string> = new Set(['write_skill', 'promote_component', 'adopt_shared_component', 'send_message']);
+
+const guestRefusal = (what: string) => result({ text: `Error: ${what} is not available in a guest conversation.`, isError: true });
+
 /** True for the room-backed store a chat turn runs on (#310); a plain `CanvasStore` (tests,
  *  single-process contexts) has no settle points and the wrapper below is a no-op. */
 const isTurnStore = (s: CanvasStore): s is TurnCanvasStore => typeof (s as TurnCanvasStore).commit === 'function';
@@ -239,7 +260,7 @@ const isTurnStore = (s: CanvasStore): s is TurnCanvasStore => typeof (s as TurnC
  * tools are what most need it: the next `read_canvas` then answers from a mirror taken after the
  * previous tool call, which is how a human's mid-turn edit becomes visible to the agent.
  */
-export function createCanvasTools(store: CanvasStore, captureView?: CaptureView, originChatId?: string, canvasId: string = 'default', bumpShared?: BumpShared, sendToChat?: SendToChat, fetchAsset?: FetchAsset, selectPage?: SelectPage, author: string | null = null) {
+export function createCanvasTools(store: CanvasStore, captureView?: CaptureView, originChatId?: string, canvasId: string = 'default', bumpShared?: BumpShared, sendToChat?: SendToChat, fetchAsset?: FetchAsset, selectPage?: SelectPage, author: string | null = null, guest = false) {
   const settle = <T extends { handler: (args: never, extra: never) => Promise<{ isError?: boolean }> }>(def: T): T => {
     if (!isTurnStore(store)) return def;
     const inner = def.handler;
@@ -260,22 +281,31 @@ export function createCanvasTools(store: CanvasStore, captureView?: CaptureView,
       },
     };
   };
-  return createCanvasToolDefs(store, captureView, originChatId, canvasId, bumpShared, sendToChat, fetchAsset, selectPage, author).map(settle);
+  return createCanvasToolDefs(store, captureView, originChatId, canvasId, bumpShared, sendToChat, fetchAsset, selectPage, author, guest)
+    .filter((def) => !(guest && GUEST_DENIED_TOOLS.has(def.name)))
+    .map(settle);
 }
 
-export function createCanvasMcpServer(store: CanvasStore, captureView?: CaptureView, originChatId?: string, canvasId: string = 'default', bumpShared?: BumpShared, sendToChat?: SendToChat, fetchAsset?: FetchAsset, selectPage?: SelectPage, author: string | null = null) {
+export function createCanvasMcpServer(store: CanvasStore, captureView?: CaptureView, originChatId?: string, canvasId: string = 'default', bumpShared?: BumpShared, sendToChat?: SendToChat, fetchAsset?: FetchAsset, selectPage?: SelectPage, author: string | null = null, guest = false) {
   return createSdkMcpServer({
     name: 'canvas',
     version: '0.1.0',
-    tools: createCanvasTools(store, captureView, originChatId, canvasId, bumpShared, sendToChat, fetchAsset, selectPage, author),
+    tools: createCanvasTools(store, captureView, originChatId, canvasId, bumpShared, sendToChat, fetchAsset, selectPage, author, guest),
   });
 }
 
 // `author`: who started this turn, so every Record its tools land names them (ADR-0022
 // decision 4). Null when the turn has no identifiable initiator (a guest send).
-function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureView, originChatId?: string, canvasId: string = 'default', bumpShared?: BumpShared, sendToChat?: SendToChat, fetchAsset?: FetchAsset, selectPage?: SelectPage, author: string | null = null) {
+// `guest`: the turn is a guest's. Every definition is still returned (`createCanvasTools` is
+// what leaves GUEST_DENIED_TOOLS out of a guest's list); the handlers refuse for themselves.
+// Exported for the test that calls a refused handler directly.
+export function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureView, originChatId?: string, canvasId: string = 'default', bumpShared?: BumpShared, sendToChat?: SendToChat, fetchAsset?: FetchAsset, selectPage?: SelectPage, author: string | null = null, guest = false) {
   const records = componentRecordsFor(author);
   const skills = skillRecordsFor(author);
+  // A shared module is the workspace's one source, imported by canvases a guest was never
+  // invited to: the same rule, and the same check, as the bridge's PUT /api/components/:module.
+  const sharedRefusedToGuest = async (module: string) =>
+    guest && (await isShared(module, canvasId)) ? guestRefusal(`Changing ${module}, a shared component,`) : null;
   // A turn this one starts in another chat card is still this author's doing.
   const sendAsAuthor: SendToChat | undefined = sendToChat && ((t, m, c) => sendToChat(t, m, c, author));
   // After authoring a module: reload every placed instance so the open canvas re-imports it.
@@ -406,6 +436,8 @@ function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureView, ori
         },
         async ({ module, version }) => {
           try {
+            const refused = await sharedRefusedToGuest(module);
+            if (refused) return refused;
             const rev = await restoreComponent(module, version, canvasId, records);
             reloadAfterAuthor(module);
             return result({ text: formatComponentRestore(module, version, rev) });
@@ -426,6 +458,8 @@ function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureView, ori
         },
         async ({ module, source }) => {
           try {
+            const refused = await sharedRefusedToGuest(module);
+            if (refused) return refused;
             await writeComponent(module, source, canvasId, records);
             const reloaded = await reloadAfterAuthor(module);
             return result({ text: `Wrote ${module}.tsx${reloaded ? ` (reloaded ${reloaded} placed instance(s)/canvas(es))` : ''}.` });
@@ -445,6 +479,8 @@ function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureView, ori
         },
         async ({ module, old_string, new_string, replace_all }) => {
           try {
+            const refused = await sharedRefusedToGuest(module);
+            if (refused) return refused;
             await editComponent(module, old_string, new_string, canvasId, replace_all, records);
             const reloaded = await reloadAfterAuthor(module);
             return result({ text: `Edited ${module}.tsx${reloaded ? ` (reloaded ${reloaded} placed instance(s)/canvas(es))` : ''}.` });
@@ -462,6 +498,7 @@ function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureView, ori
         },
         async ({ name, source }) => {
           try {
+            if (guest && isSharedDataFile(name)) return guestRefusal(`Changing ${name}, a shared data file,`);
             await writeDataFile(name, source, canvasId, records);
             // Blunt bump (same as write_component): we can't cheaply know which modules
             // import this file, so reload every placed instance on this canvas.
@@ -481,13 +518,15 @@ function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureView, ori
             .array(z.object({ path: z.string().describe('Relative path, e.g. "SKILL.md" or "templates/report.md".'), content: z.string() }))
             .describe('The files, including SKILL.md.'),
         },
-        async ({ name, files }) => result(await writeSkillOp(name, files, (skill, f) => writeSkill(skill, f, skills))),
+        async ({ name, files }) =>
+          guest ? guestRefusal('Writing a workspace skill') : result(await writeSkillOp(name, files, (skill, f) => writeSkill(skill, f, skills))),
       ),
       tool(
         'promote_component',
         'Move a component from THIS canvas into the workspace SHARED library (@shared), making it one live source that any canvas can place. After promoting, editing it hot-reloads every canvas that placed it. Use this when a component is broadly useful, not specific to this canvas.',
         { module: z.string().describe('Component name to promote (no extension).') },
         async ({ module }) => {
+          if (guest) return guestRefusal('Promoting a component to the shared library');
           try {
             const canvases = await promoteToShared(canvasId, module, () => (bumpShared ? bumpShared(module) : bumpAllComponents(store, nextComponentRev(store)) && 1), records);
             return result({ text: `Promoted ${module}.tsx to the shared library${canvases ? ` (reloaded ${canvases} canvas(es) that placed it)` : ''}.` });
@@ -501,6 +540,7 @@ function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureView, ori
         'Copy a SHARED component back into THIS canvas so you can diverge it: this canvas then owns a local copy that shadows the shared one, and later edits to the shared source no longer affect this canvas.',
         { module: z.string().describe('Shared component name to copy into this canvas (no extension).') },
         async ({ module }) => {
+          if (guest) return guestRefusal('Copying a shared component');
           try {
             const reloaded = await adoptFromShared(canvasId, module, () => bumpAllComponents(store, nextComponentRev(store)), records);
             return result({ text: `Copied shared ${module}.tsx into this canvas${reloaded ? ` (reloaded ${reloaded} placed instance(s))` : ''}.` });
@@ -569,7 +609,8 @@ function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureView, ori
                 chat_id: z.string().describe("The target chat card's shape id (see read_canvas / read_connected)."),
                 message: z.string().min(1).describe('The message to post into that chat.'),
               },
-              async ({ chat_id, message }) => result({ text: sendMessageOp(store, sendAsAuthor, { chat_id, message }, originChatId, canvasId) }),
+              async ({ chat_id, message }) =>
+                guest ? guestRefusal('Messaging another chat') : result({ text: sendMessageOp(store, sendAsAuthor, { chat_id, message }, originChatId, canvasId) }),
             ),
           ]
         : []),
@@ -611,6 +652,33 @@ export function turnEnv(env: Record<string, string | undefined>): Record<string,
   const out = { ...env };
   for (const k of TURN_ENV_DENY) delete out[k];
   return out;
+}
+
+/**
+ * What a chat turn's SDK process may load and run, in one place so the test that drives the
+ * real SDK (server/skill-hooks.test.ts) uses exactly what `runChat` does.
+ *
+ * `settings.disableAllHooks` is why a hook can only come from this file: no hook declared in a
+ * skill's frontmatter, a plugin's hooks file or a settings file runs, and `runChat` passes the
+ * SDK no `hooks` of its own. Measured on SDK 0.3.281: a `UserPromptSubmit` hook in a plugin
+ * skill ran a shell command under CHAT_TOOLS alone, and stopped with this set. It has to be
+ * `settings` (the SDK's flag tier): `managedSettings` is dropped on a machine that has an admin
+ * tier of its own. `disableSkillShellExecution` does the same for a skill body's inline
+ * `` !`command` `` lines, which the missing Bash tool already refuses.
+ */
+export function turnIsolation(skillSources: ReturnType<typeof chatSkillSources> = chatSkillSources()) {
+  return {
+    // CHAT_TOOLS only: the canvas MCP tools are a turn's one way to change anything.
+    tools: [...CHAT_TOOLS],
+    // Skills (ADR-0013). A turn loads no setting source at all (not the process home's
+    // ~/.claude, not the repo's developer .claude/skills or CLAUDE.md), only the two plugin
+    // areas server/skills.ts names (platform + this workspace's rendered Records; discovery is
+    // a filesystem SCAN, so materializeSkills has already run), with an allowlist of exactly
+    // those so the SDK's bundled skills stay out too.
+    settingSources: [] as Array<'user' | 'project' | 'local'>,
+    settings: { disableAllHooks: true, disableSkillShellExecution: true },
+    ...skillSources,
+  };
 }
 
 export const CANVAS_APPEND = `\n\nYou also share a tldraw canvas with the human and have canvas tools (mcp__canvas__*): read_canvas, read_connected (call with no args to get YOUR own connected subgraph — the shapes arrow-linked to your chat card, each with full state — since shapes you create are auto-linked back to you), read_image (see a screenshot/photo the human pasted onto the canvas; read_canvas/read_connected list image shapes but redact the pixels), view_canvas, select_page (when a canvas has several PAGES, read_canvas lists them and this switches the human you are talking to over to one — by the name they use; it moves only their view, never the canvas and never anyone else, and your own chat card does not follow them), create_shapes, update_shapes, delete_shapes, clear_canvas, align_shapes (primitives: rectangle, ellipse, text, note, arrow in colors ${SHAPE_COLORS.join(', ')}; page coordinates, visible area roughly x 0..1000 y 0..700). Plus a reusable COMPONENT library: list_components / read_component / write_component / edit_component author real React files in this canvas's own component dir (with the workspace shared library and the read-only platform library as fallbacks), write_data authors sibling data files (.json/.csv/.txt/.md) a component can import, component_history says who changed a module and when (use it when the human asks what happened to a component, or before overwriting one you did not write) with restore_component putting one back to a version it lists (the fix for a bad edit — it appends a revision rather than rewinding, so it erases nothing and is itself undoable), and place_component / set_component_data render instances on the canvas with a \`data\` props object. When a component exports \`commands\` (named, typed edits — read_component shows them), change its data with call_component rather than set_component_data: a command edits the data as it is now, so it cannot clobber what someone else just changed. These registered tools are the ONLY way to author component and data files — you have no shell and no filesystem tools. Components compose (import each other) and take data — prefer them over hand-placed primitives for charts/tables/cards/dashboards/diagrams. For a CHART, place the platform \`ChartCard\`: its \`data\` is a Flint spec (\`{chartType, encodings, semantic_types, values}\`) and Flint derives scales, axes, legend and colors from it, so you never hand-draw a chart. Read the \`chart-authoring\` skill for the chart types and their channels — a channel a chart type does not declare is SILENTLY DROPPED, so guessing produces a wrong chart rather than an error. Components you author also receive a \`setData(patch)\` prop that persists their own state (merges into the instance data, syncs to everyone, survives reload); use real controls (button/input/select/[role=button]) so clicks reach the component instead of dragging the shape. They also receive \`currentUser\` (\`{id, name?, email?, color, kind: 'user'|'guest'}\`, null-ish until resolved) — the viewer's identity — and \`setDisplayName(name)\` (persists a GUEST's chosen name browser-wide; no-op for logged-in users). For anything attributing actions to a person (comments, votes, Q&A), prefer \`currentUser.name\`/\`currentUser.id\` and only fall back to asking for a name (via setDisplayName) when it is unset — never ask per-component. ALWAYS \`list_components\` FIRST before authoring anything — the library already has many components and creating a duplicate (e.g. a new "Markdown" when "MarkdownCard" exists) is a mistake. If one already fits the request, \`place_component\` it (or \`edit_component\` to extend it); \`read_component\` a close match for its conventions; only \`write_component\` a NEW module when nothing suitable exists. When unsure whether something exists, list and read before writing. Use all of this to visualize, diagram, or build whatever the human asks — e.g. draw an architecture, or build a data-driven dashboard, on the canvas.
@@ -709,23 +777,18 @@ export async function* runChat(
   // Who started this turn (the edge-stamped author of the send), for the Records its tools
   // land. Null when unknown — a guest send.
   author: string | null = null,
+  // The turn is a guest's (a `guestChat` link): it gets the canvas-scoped tools only, see
+  // GUEST_DENIED_TOOLS.
+  guest = false,
 ): AsyncGenerator<ChatEvent> {
   // acc tracks the (possibly newly-assigned) sessionId across the turn.
   let acc: TurnAccum = { sessionId, costUsd: 0 };
-  const canvas = createCanvasMcpServer(store, captureView, originChatId, canvasId, bumpShared, sendToChat, fetchAsset, selectPage, author);
+  const canvas = createCanvasMcpServer(store, captureView, originChatId, canvasId, bumpShared, sendToChat, fetchAsset, selectPage, author, guest);
 
   const fullOptions = {
     systemPrompt: { type: 'preset' as const, preset: 'claude_code' as const, append: CANVAS_APPEND },
-    // CHAT_TOOLS only: the canvas MCP tools are a turn's one way to change anything.
-    tools: [...CHAT_TOOLS],
     disallowedTools: mcpToolOptOuts ?? [],
-    // Skills (ADR-0013). A turn loads no setting source at all — not the process home's
-    // ~/.claude, not the repo's developer .claude/skills or CLAUDE.md — only the two plugin
-    // areas server/skills.ts names (platform + this workspace's rendered Records; discovery is
-    // a filesystem SCAN, so materializeSkills has already run), with an allowlist of exactly
-    // those so the SDK's bundled skills stay out too.
-    settingSources: [] as Array<'user' | 'project' | 'local'>,
-    ...chatSkillSources(),
+    ...turnIsolation(),
     cwd: process.env.CANVAS_CWD ?? process.cwd(),
     maxTurns: 50,
   };

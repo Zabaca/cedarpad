@@ -71,6 +71,85 @@ describe('guest sends (#220 slice 6)', () => {
   });
 });
 
+// A guest's turn is dispatched AS a guest's turn: that flag is what leaves `write_skill`, the
+// shared library and cross-chat messaging out of its agent's tools (GUEST_DENIED_TOOLS,
+// server/agent.ts). It is the dispatcher's last argument, set from the edge-stamped header and
+// from nothing a guest can write.
+describe('a guest send is dispatched as a guest turn', () => {
+  let restore: () => void = () => {};
+  let dispatched: unknown[][] = [];
+
+  beforeEach(() => {
+    dispatched = [];
+    chatHub.subscribe(fakeSubscriber());
+    restore = setChatTurnDispatcher((...args) => {
+      dispatched.push(args);
+    });
+  });
+  afterEach(() => {
+    restore();
+    chatHub.resetForTests();
+  });
+
+  const GUEST_ARG = 12; // runChatTurn(chatId, message, …, viewer, author, guest)
+
+  test('the turn carries guest = true, and no author, viewer or external MCP tokens', async () => {
+    const res = await handleRequest(guestSend(`guest_flag_${Date.now()}`, 'cv_g'));
+    expect(res.status).toBe(202);
+    expect(dispatched).toHaveLength(1);
+    const args = dispatched[0] as unknown[];
+    expect(args[GUEST_ARG]).toBe(true);
+    expect(args.slice(8, 12)).toEqual([undefined, undefined, undefined, undefined]); // mcpTokens, opt-outs, viewer, author
+  });
+
+  test('a guest cannot claim to be a member: an author header on a guest request changes nothing', async () => {
+    const req = guestSend(`guest_claim_${Date.now()}`, 'cv_g');
+    req.headers.set('x-canvas-author', 'u_member');
+    req.headers.set('x-canvas-viewer', 'u_member');
+    await handleRequest(req);
+    const args = dispatched[0] as unknown[];
+    expect(args[GUEST_ARG]).toBe(true);
+    expect(args[11]).toBeUndefined();
+  });
+
+  test('a member send is not a guest turn', async () => {
+    const res = await handleRequest(
+      new Request(`http://localhost/api/chat/member_flag_${Date.now()}/send`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-canvas-id': 'cv_g', 'x-canvas-author': 'u_member' },
+        body: JSON.stringify({ message: 'hi' }),
+      }),
+    );
+    expect(res.status).toBe(202);
+    const args = dispatched[0] as unknown[];
+    expect(args[GUEST_ARG]).toBe(false);
+    expect(args[11]).toBe('u_member');
+  });
+});
+
+// The skill upload route is the other way a skill is written. The edge gate denies it to a
+// guest (worker/guest-gate.test.ts); this door refuses for itself, whatever the link grants.
+describe('a guest cannot upload a skill through the bridge', () => {
+  test('PUT /api/skills/:name with a guest header is 403 under every capability, and writes nothing', async () => {
+    const { existsSync } = await import('node:fs');
+    const { SKILLS_DIR } = await import('./skills.ts');
+    const skill = `zz-guest-put-${crypto.randomUUID().slice(0, 8)}`;
+    const everything = JSON.stringify({ interact: true, editCanvas: true, editSource: true, chat: true, huddle: true });
+    for (const caps of [undefined, everything]) {
+      const res = await handleRequest(
+        new Request(`http://localhost/api/skills/${skill}`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json', 'x-guest-canvas': 'cv_g', ...(caps ? { 'x-guest-caps': caps } : {}) },
+          body: JSON.stringify({ files: [{ path: 'SKILL.md', content: '---\nname: x\n---\nbody' }] }),
+        }),
+      );
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual({ error: 'guest_not_permitted' });
+    }
+    expect(existsSync(`${SKILLS_DIR}${skill}`)).toBe(false);
+  });
+});
+
 describe('guest chat stream filtering (#220 slice 6)', () => {
   afterEach(() => {
     chatHub.resetForTests();

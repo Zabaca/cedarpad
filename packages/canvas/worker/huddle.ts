@@ -6,6 +6,7 @@ import { resolveCanvasWorkspace } from './access.ts';
 import {
   HUDDLE_AGENT_TOKEN_HEADER,
   HUDDLE_CANVAS_HEADER,
+  HUDDLE_GUEST_IDENTITY_PREFIX,
   LIVEKIT_API_KEY_HEADER,
   LIVEKIT_API_SECRET_HEADER,
   LIVEKIT_URL_HEADER,
@@ -56,7 +57,7 @@ export async function handleGuestHuddleJoin(
   if (!guest.guestHuddle || guest.canvasId !== canvasId) {
     return Response.json({ error: 'canvas not found' }, { status: 404 });
   }
-  const token = await mintRoomToken(env, canvasId, `guest:${guest.linkId}`);
+  const token = await mintRoomToken(env, canvasId, `${HUDDLE_GUEST_IDENTITY_PREFIX}${guest.linkId}`);
   return Response.json({ url: env.LIVEKIT_URL, token, room: canvasId });
 }
 

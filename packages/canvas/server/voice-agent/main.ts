@@ -12,9 +12,9 @@ import { initializeLogger, llm, voice } from '@livekit/agents';
 import * as anthropic from '@livekit/agents-plugin-anthropic';
 import { Room, RoomEvent } from '@livekit/rtc-node';
 import { z } from 'zod';
+import { type GuestWatch, huddleBridgeHeaders, watchHuddleGuests } from './guests.ts';
 import { createLiveness } from './liveness.ts';
 import { appendUtterance, transcriptPath } from './transcript.ts';
-import { CANVAS_ID_HEADER } from '../../shared/bridge-wire.ts';
 
 const CANVAS = process.env.HUDDLE_CANVAS ?? 'default';
 const LIVEKIT_URL = process.env.LIVEKIT_URL ?? '';
@@ -40,10 +40,13 @@ if (!LIVEKIT_URL || !TOKEN) {
 }
 
 // --- bridge tools: thin canvas-scoped wrappers over localhost bridge calls ------------
+// Set once the room is joined (below), before the session that can call a tool starts. Until
+// then a call is marked as if a guest were present: the narrow answer is the safe one.
+let guests: GuestWatch = { seen: true };
 const bridge = async (path: string, init?: RequestInit): Promise<unknown> => {
   const res = await fetch(`${BRIDGE}${path}`, {
     ...init,
-    headers: { [CANVAS_ID_HEADER]: CANVAS, 'content-type': 'application/json', ...(init?.headers ?? {}) },
+    headers: { ...huddleBridgeHeaders(CANVAS, guests), ...(init?.headers ?? {}) },
   });
   if (!res.ok) throw new Error(`bridge ${path}: ${res.status} ${await res.text().catch(() => '')}`);
   return res.json();
@@ -172,6 +175,10 @@ const liveness = createLiveness({
 });
 for (const p of room.remoteParticipants.values()) liveness.join(p.identity);
 room.on(RoomEvent.ParticipantConnected, (p) => liveness.join(p.identity));
+guests = watchHuddleGuests(
+  [...room.remoteParticipants.values()].map((p) => p.identity),
+  (seen) => room.on(RoomEvent.ParticipantConnected, (p) => seen(p.identity)),
+);
 room.on(RoomEvent.ParticipantDisconnected, (p) => liveness.leave(p.identity));
 
 // No local VAD: Silero runs ONNX inference on the container's CPU and falls behind the

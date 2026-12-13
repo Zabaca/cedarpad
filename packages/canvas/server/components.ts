@@ -431,6 +431,13 @@ export async function restoreComponent(
 // never trusts the container's payload. The cap is re-derived from what the store can hold
 // (ADR-0022); the old 1 MiB number was justified by a tar sink that no longer exists.
 
+/** True when a data file of this name lives in the shared library, which is where
+ *  `writeDataFile` would then write it. The name is checked first: it becomes a path. */
+export function isSharedDataFile(name: string): boolean {
+  assertDataFileName(name);
+  return existsSync(`${SHARED_DIR}${name}`);
+}
+
 /**
  * Create or overwrite a data file a component can import as a sibling — shared lib if it
  * already lives there (one shared source, like writeComponent), else the canvas own dir.
@@ -447,7 +454,7 @@ export async function writeDataFile(
 ): Promise<void> {
   assertDataFileName(name);
   assertDataFileSource(name, source);
-  const shared = existsSync(`${SHARED_DIR}${name}`);
+  const shared = isSharedDataFile(name);
   const dir = shared ? SHARED_DIR : ownDir(canvasId);
   // The shared tier is still filesystem-only; it becomes a Record in a later slice of #354.
   if (!shared) await records?.writeData(canvasId, name, source);

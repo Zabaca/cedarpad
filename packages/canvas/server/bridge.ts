@@ -31,6 +31,7 @@ import {
   EditComponentBody,
   GUEST_CANVAS_HEADER,
   GUEST_CAPS_HEADER,
+  HUDDLE_GUEST_HEADER,
   HEADLESS_SEND_HEADER,
   HUDDLE_AGENT_TOKEN_HEADER,
   HUDDLE_CANVAS_HEADER,
@@ -168,6 +169,21 @@ function guestMayWrite(caps: GuestCapabilities, path: string, method: string): b
   const source = /^\/api\/components\/([^/]+)$/.exec(path);
   if (method === 'PUT' && source && !['promote', 'adopt', 'place'].includes(source[1] as string)) return caps.editSource;
   return false;
+}
+
+/**
+ * What the huddle's agent worker may write once a guest has been in its room
+ * (HUDDLE_GUEST_HEADER, server/voice-agent/guests.ts). The agent acts on a voice it cannot
+ * tell from a member's, from inside the container, so without this its calls would be a
+ * member's. The bound is the one a guest's chat turn has (GUEST_DENIED_TOOLS, server/agent.ts):
+ * the canvas's document and its own component tier, and nothing the rest of the workspace
+ * loads. Default-deny like `guestMayWrite`: the three writes the worker's tools make are
+ * listed, and the shared tier is refused where the module is known (the component PUT below).
+ */
+function huddleGuestMayWrite(path: string, method: string): boolean {
+  if (method === 'POST') return path === BRIDGE_ROUTES.shapesCreate || path === BRIDGE_ROUTES.componentsPlace;
+  const source = /^\/api\/components\/([^/]+)$/.exec(path);
+  return method === 'PUT' && !!source && !['promote', 'adopt', 'place', 'call'].includes(source[1] as string);
 }
 
 // Per-chat durable state (ADR 0004): server-owned { sessionId, model, effort, forkNext },
@@ -533,8 +549,8 @@ export function setTurnRunChat(fn: TurnDeps['runChat']): () => void {
  * The turn runs against the session for `requestCanvasId` (the request's active canvas, #79)
  * so the agent reads/draws on the canvas the human is on; absent ⇒ the default store.
  * The lifecycle itself lives in `server/turn.ts`. */
-function runChatTurn(chatId: string, message: string, sessionId: string | null, images: CanvasImage[], model?: string, forkSession?: boolean, effort?: string, requestCanvasId?: string, mcpTokens?: Record<string, string>, mcpDisallowed?: string[], viewer?: string, author?: string): void {
-  runTurn({ chatId, message, sessionId, images, model, forkSession, effort, canvasId: requestCanvasId, mcpTokens, mcpDisallowedTools: mcpDisallowed, viewer, author }, turnDeps);
+function runChatTurn(chatId: string, message: string, sessionId: string | null, images: CanvasImage[], model?: string, forkSession?: boolean, effort?: string, requestCanvasId?: string, mcpTokens?: Record<string, string>, mcpDisallowed?: string[], viewer?: string, author?: string, guest?: boolean): void {
+  runTurn({ chatId, message, sessionId, images, model, forkSession, effort, canvasId: requestCanvasId, mcpTokens, mcpDisallowedTools: mcpDisallowed, viewer, author, guest }, turnDeps);
 }
 
 // Test seam: the turn dispatcher is indirected so a test can substitute a spy and
@@ -626,6 +642,12 @@ export async function handleRequest(req: Request): Promise<Response> {
       (path.startsWith('/api/canvas/') || path.startsWith('/api/components')) &&
       !guestMayWrite(guestCaps, path, req.method)
     ) {
+      return json({ error: 'guest_not_permitted' }, 403);
+    }
+    // The voice agent in a huddle a guest has joined: the same bound, on every write route
+    // of this door (skills and chat included), not only the canvas and component ones.
+    const huddleGuest = req.headers.has(HUDDLE_GUEST_HEADER);
+    if (huddleGuest && req.method !== 'GET' && !huddleGuestMayWrite(path, req.method)) {
       return json({ error: 'guest_not_permitted' }, 403);
     }
 
@@ -867,7 +889,7 @@ export async function handleRequest(req: Request): Promise<Response> {
       // module is the workspace's one source, imported by canvases the guest was never
       // invited to. The tier is filesystem state, so only this process can check it — the
       // edge gate authorized the route, not the target.
-      if (guestCaps && (await isShared(module, canvasId))) return json({ error: 'guest_not_permitted' }, 403);
+      if ((guestCaps || huddleGuest) && (await isShared(module, canvasId))) return json({ error: 'guest_not_permitted' }, 403);
       const parsed = WriteComponentBody.safeParse(await readBody(req));
       if (!parsed.success) return json({ error: wireError(parsed.error) }, 400);
       try {
@@ -923,13 +945,16 @@ export async function handleRequest(req: Request): Promise<Response> {
     // unchanged; only where the files land moved.
     const skillRoute = /^\/api\/skills\/([^/]+)$/.exec(path);
     if (skillRoute && req.method === 'PUT') {
+      // A skill is workspace-wide and every later turn loads it, so no link grants a guest
+      // this. The edge gate already denies the route; this door does not rely on that.
+      if (guestCaps) return json({ error: 'guest_not_permitted' }, 403);
       const name = SkillName.safeParse(decodeURIComponent(skillRoute[1] as string));
       const body = UploadSkillInput.safeParse(await req.json().catch(() => null));
       if (!name.success || !body.success) return json({ error: 'invalid skill upload' }, 400);
       // The belt-and-braces resolve check that used to sit here moved into `writeSkill`, which
       // is where a path becomes a filesystem location — materialization needs the same guard.
-      await writeSkill(name.data, body.data.files, authoredStores.skills(authorOf(req)));
-      return json({ ok: true, skill: name.data, files: body.data.files.length });
+      const dropped = await writeSkill(name.data, body.data.files, authoredStores.skills(authorOf(req)));
+      return json({ ok: true, skill: name.data, files: body.data.files.length, ...(dropped.length ? { droppedFrontmatter: dropped } : {}) });
     }
     const chatRoute = /^\/api\/chat\/([^/]+)\/send$/.exec(path);
     if (chatRoute && req.method === 'POST') {
@@ -1005,6 +1030,10 @@ export async function handleRequest(req: Request): Promise<Response> {
         // Who this turn is by, for the Records it lands. A guest send has no author: the edge
         // strips the header for guests, and this keeps it so even if that ever changed.
         guestCanvas ? undefined : (authorOf(req) ?? undefined),
+        // A guest's turn gets the canvas-scoped tools only (GUEST_DENIED_TOOLS, server/agent.ts).
+        // Its own argument, never read off the missing author: the voice agent and a headless
+        // send have no author either, and they are not guests.
+        !!guestCanvas,
       );
       return json({ ok: true }, 202);
     }

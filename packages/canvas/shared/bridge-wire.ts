@@ -59,6 +59,16 @@ export const HUDDLE_CANVAS_HEADER = 'x-huddle-canvas';
 /** The agent's edge-minted LiveKit room token (signing keys never enter the container). */
 export const HUDDLE_AGENT_TOKEN_HEADER = 'x-huddle-agent-token';
 export const LIVEKIT_URL_HEADER = 'x-livekit-url';
+/** The room identity the EDGE mints for a guest's huddle token is this prefix and the link id
+ *  (worker/huddle.ts). A member's is their user id. LiveKit takes an identity from the signed
+ *  token only, so a participant cannot choose theirs: this is how the agent worker knows a
+ *  guest is in its room. */
+export const HUDDLE_GUEST_IDENTITY_PREFIX = 'guest:';
+/** Stamped by the huddle's agent worker on its own bridge calls once a guest has been in its
+ *  room (server/voice-agent/guests.ts). The bridge then holds those calls to what a guest's
+ *  chat turn may do: this canvas, never the skills, the shared library or a chat. It only
+ *  ever narrows, so nothing is gained by sending it from outside. */
+export const HUDDLE_GUEST_HEADER = 'x-huddle-guest';
 /** Inference credentials — the documented custody deviation, see worker/huddle.ts. */
 export const LIVEKIT_API_KEY_HEADER = 'x-livekit-api-key';
 export const LIVEKIT_API_SECRET_HEADER = 'x-livekit-api-secret';

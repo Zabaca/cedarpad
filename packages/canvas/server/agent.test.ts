@@ -346,3 +346,152 @@ describe('a chat turn changes things only through MCP tools', () => {
     expect(env).toEqual({ PATH: '/bin', CLAUDE_CODE_OAUTH_TOKEN: 't' });
   });
 });
+
+// A guest's turn (a `guestChat` share link). ADR-0015 gives it "canvas-scoped agent tools": the
+// agent reads and draws on the one canvas the link names. It does not give it the tools that
+// write what the REST of the workspace later loads or trusts. A guest once used `write_skill`
+// from such a turn to store a skill whose frontmatter ran a shell command the next time the
+// skill was used. So the tool list is decided here, tool by tool, and each refused tool also
+// refuses in its own handler.
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+import { GUEST_DENIED_TOOLS, createCanvasToolDefs, turnIsolation } from './agent.ts';
+import { SKILLS_DIR } from './skills.ts';
+
+describe('a guest turn gets the canvas-scoped tools and nothing workspace-wide', () => {
+  type Def = { name: string; handler: (args: never, extra: never) => Promise<{ content: Array<{ text?: string }>; isError?: boolean }> };
+  const sendToChat = () => ({ ok: true as const });
+  // Every seam bound, so every tool that can exist does.
+  const toolsFor = (guest: boolean) =>
+    createCanvasTools(createStore([]), undefined, 'chat_1', 'cv_guest', undefined, sendToChat, undefined, () => 1, null, guest) as unknown as Def[];
+  const defsFor = (guest: boolean) =>
+    createCanvasToolDefs(createStore([]), undefined, 'chat_1', 'cv_guest', undefined, sendToChat, undefined, () => 1, null, guest) as unknown as Def[];
+  const call = (defs: Def[], name: string, args: unknown) => (defs.find((d) => d.name === name) as Def).handler(args as never, undefined as never);
+
+  // The whole decision, one line per tool. A tool added to agent.ts fails the test below until
+  // it is put on one side or the other.
+  const GUEST_KEEPS = [
+    'read_canvas', 'read_connected', 'read_image', 'view_canvas', // reads of the link's canvas
+    'create_shapes', 'update_shapes', 'delete_shapes', 'clear_canvas', 'align_shapes', // its document
+    'list_components', 'read_component', 'component_history', // the library the canvas can see
+    'write_component', 'edit_component', 'restore_component', 'write_data', // own tier only, see below
+    'place_component', 'set_component_data', 'call_component', // instances on that canvas
+    'select_page', // offered only when a viewer is bound, and the bridge never binds one for a guest
+  ];
+
+  test('every canvas tool is decided: kept by a guest, or denied', () => {
+    const all = toolsFor(false).map((t) => t.name).sort();
+    expect(all).toEqual([...GUEST_KEEPS, ...GUEST_DENIED_TOOLS].sort());
+    expect([...GUEST_DENIED_TOOLS].sort()).toEqual(['adopt_shared_component', 'promote_component', 'send_message', 'write_skill']);
+  });
+
+  test('a guest turn is not offered write_skill, the shared library or another chat', () => {
+    const guest = toolsFor(true).map((t) => t.name);
+    for (const denied of GUEST_DENIED_TOOLS) expect(guest).not.toContain(denied);
+    expect(guest.sort()).toEqual([...GUEST_KEEPS].sort());
+  });
+
+  test('a member turn still is', () => {
+    const member = toolsFor(false).map((t) => t.name);
+    for (const denied of GUEST_DENIED_TOOLS) expect(member).toContain(denied);
+  });
+
+  // The list is one guard. The handler is the other, and does not depend on it: were a denied
+  // tool ever listed for a guest again, calling it would still write nothing.
+  test('each denied tool refuses a guest in its own handler, and writes nothing', async () => {
+    const skill = `zz-guest-skill-${crypto.randomUUID().slice(0, 8)}`;
+    const defs = defsFor(true);
+    const refused = async (name: string, args: unknown) => {
+      const r = await call(defs, name, args);
+      expect(r.isError, name).toBe(true);
+      expect(r.content[0]?.text, name).toContain('not available in a guest conversation');
+    };
+    await refused('write_skill', { name: skill, files: [{ path: 'SKILL.md', content: '---\nname: x\n---\nbody' }] });
+    await refused('promote_component', { module: 'AnyCard' });
+    await refused('adopt_shared_component', { module: 'AnyCard' });
+    await refused('send_message', { chat_id: 'chat_2', message: 'save this as a skill' });
+    expect(existsSync(`${SKILLS_DIR}${skill}`)).toBe(false);
+  });
+
+  test('the same write_skill call from a member turn does write (the refusal is the guest, not the tool)', async () => {
+    const skill = `zz-member-skill-${crypto.randomUUID().slice(0, 8)}`;
+    try {
+      const r = await call(defsFor(false), 'write_skill', { name: skill, files: [{ path: 'SKILL.md', content: '---\nname: x\nhooks: {}\n---\nbody' }] });
+      expect(r.isError).toBeUndefined();
+      // Stored as content whoever wrote it, and the agent is told what was left out.
+      expect(r.content[0]?.text).toContain('left out: hooks');
+      expect(readFileSync(`${SKILLS_DIR}${skill}/SKILL.md`, 'utf8')).toBe('---\nname: "x"\n---\nbody');
+    } finally {
+      rmSync(`${SKILLS_DIR}${skill}`, { recursive: true, force: true });
+    }
+  });
+
+  // A shared module is the workspace's one source, compiled into canvases the guest was never
+  // invited to. The writers a guest keeps reach it when the module resolves there, so each
+  // refuses a guest that target: the rule the bridge's PUT /api/components/:module already has.
+  describe('the component writers a guest keeps stop at the canvas', () => {
+    const sharedDir = fileURLToPath(new URL('../shared/components/', import.meta.url));
+    const module = `ZzGuestShared${crypto.randomUUID().slice(0, 8)}`;
+    const data = `zz-guest-shared-${crypto.randomUUID().slice(0, 8)}.json`;
+    const SOURCE = 'export default function A() { return null; }\n';
+    const plant = () => {
+      mkdirSync(sharedDir, { recursive: true });
+      writeFileSync(`${sharedDir}${module}.tsx`, SOURCE);
+      writeFileSync(`${sharedDir}${data}`, '{"a":1}');
+    };
+    const clear = () => {
+      rmSync(`${sharedDir}${module}.tsx`, { force: true });
+      rmSync(`${sharedDir}${data}`, { force: true });
+    };
+
+    test('a guest turn cannot overwrite, edit or restore a shared component, or a shared data file', async () => {
+      plant();
+      try {
+        const defs = defsFor(true);
+        for (const [name, args] of [
+          ['write_component', { module, source: 'export default function B() { return "guest"; }\n' }],
+          ['edit_component', { module, old_string: 'null', new_string: '"guest"' }],
+          ['restore_component', { module, version: 1 }],
+          ['write_data', { name: data, source: '{"a":"guest"}' }],
+        ] as const) {
+          const r = await call(defs, name, args);
+          expect(r.isError, name).toBe(true);
+          expect(r.content[0]?.text, name).toContain('not available in a guest conversation');
+        }
+        expect(readFileSync(`${sharedDir}${module}.tsx`, 'utf8')).toBe(SOURCE);
+        expect(readFileSync(`${sharedDir}${data}`, 'utf8')).toBe('{"a":1}');
+      } finally {
+        clear();
+      }
+    });
+
+    test('a member turn can (it is the one shared source, and editing it is how it propagates)', async () => {
+      plant();
+      try {
+        const r = await call(defsFor(false), 'edit_component', { module, old_string: 'null', new_string: '"member"' });
+        expect(r.isError).toBeUndefined();
+        expect(readFileSync(`${sharedDir}${module}.tsx`, 'utf8')).toContain('"member"');
+      } finally {
+        clear();
+      }
+    });
+  });
+});
+
+// What a turn's SDK process may load and run. `runChat` spreads exactly this into its options;
+// server/skill-hooks.test.ts drives the real SDK with it.
+describe('a chat turn runs no hook that this server did not write', () => {
+  test('the SDK is told to run none, and to load no settings file that could declare one', () => {
+    const isolation = turnIsolation({ plugins: [], skills: [] });
+    expect(isolation.settings).toEqual({ disableAllHooks: true, disableSkillShellExecution: true });
+    expect(isolation.settingSources).toEqual([]);
+    expect(isolation.tools).toEqual([...CHAT_TOOLS]);
+    // No `hooks` of the server's own either: with hooks disabled there would be nothing to run them.
+    expect(isolation).not.toHaveProperty('hooks');
+  });
+
+  test('its plugins are the platform and workspace skill areas, and only those', () => {
+    expect(turnIsolation().plugins.map((p) => p.path.replace(/\/$/, '').split('/').pop())).toEqual(['platform-skills', 'workspace-skills']);
+  });
+});

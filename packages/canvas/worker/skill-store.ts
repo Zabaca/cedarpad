@@ -6,7 +6,7 @@
 // This runs at the EDGE, deliberately: ADR-0022 says validation and ownership are enforced on
 // the side that owns the rows, never trusted from the container's payload.
 
-import { SkillFilePath, SkillName } from '../shared/skills-wire.ts';
+import { SkillFilePath, SkillName, skillFileAsContent } from '../shared/skills-wire.ts';
 import type { SkillFileStore } from './skill-file-store.ts';
 
 /** One plain directory name under `.claude/skills/`. */
@@ -41,12 +41,17 @@ export function skillStore(files: SkillFileStore): SkillStore {
       // whose SKILL.md promises files that are not there.
       assertSkillName(skill);
       for (const f of uploaded) assertSkillFilePath(f.path);
+      // A skill is stored as CONTENT (`skillFileAsContent`), here as well as in the container
+      // that sent it: a SKILL.md's frontmatter can make the agent SDK run a shell command, and
+      // this side never trusts the container's payload.
       for (const f of uploaded) {
-        await files.put({ workspaceId, skill, path: f.path, content: f.content, updatedBy: userId });
+        const { content } = skillFileAsContent(skill, f.path, f.content);
+        await files.put({ workspaceId, skill, path: f.path, content, updatedBy: userId });
       }
       return { files: uploaded.length };
     },
+    // Rows from before that rule are served as content too, so no container renders one raw.
     tree: async (workspaceId) =>
-      (await files.list(workspaceId)).map((r) => ({ skill: r.skill, path: r.path, content: r.content })),
+      (await files.list(workspaceId)).map((r) => ({ skill: r.skill, path: r.path, content: skillFileAsContent(r.skill, r.path, r.content).content })),
   };
 }

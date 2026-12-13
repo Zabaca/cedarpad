@@ -42,6 +42,9 @@ export interface TurnInput {
   /** WHO THIS TURN IS BY, from the edge-stamped x-canvas-author — the Records its tools land
    *  are attributed to them. ATTRIBUTION ONLY. Absent (a guest send) ⇒ unattributed writes. */
   author?: string | null;
+  /** The send came from a guest (the edge-stamped x-guest-canvas). The turn's agent then gets
+   *  the canvas-scoped tools only: nothing that writes what the rest of the workspace loads. */
+  guest?: boolean;
 }
 
 /** The stable collaborators a turn sequences. bridge.ts binds each to its singleton; every one
@@ -107,7 +110,7 @@ export interface TurnDeps {
  * first await) so a concurrent /send sees the in-flight turn.
  */
 export async function runTurnAsync(input: TurnInput, deps: TurnDeps): Promise<void> {
-  const { chatId, message, sessionId, images, model, forkSession, effort, canvasId, mcpTokens, mcpDisallowedTools, viewer, author } = input;
+  const { chatId, message, sessionId, images, model, forkSession, effort, canvasId, mcpTokens, mcpDisallowedTools, viewer, author, guest } = input;
   const ac = new AbortController();
   deps.aborters.set(chatId, ac);
   let finalSessionId = sessionId;
@@ -156,6 +159,7 @@ export async function runTurnAsync(input: TurnInput, deps: TurnDeps): Promise<vo
       // "move everybody".
       viewer ? (pageId: string) => deps.selectPage(activeCanvasId)(pageId, viewer) : undefined,
       author ?? null,
+      guest ?? false,
     )) {
       if (ev.kind === 'done' && ev.sessionId) finalSessionId = ev.sessionId;
       if (ev.kind === 'init') {

@@ -7,6 +7,7 @@ import * as schema from '../web-poc/lib/db/schema.ts';
 import { create as createCanvas } from '../web-poc/lib/db/queries/canvases.ts';
 import { createWorkspace } from '../web-poc/lib/db/queries/workspaces.ts';
 import type { GuestSession } from './guest-session.ts';
+import { HUDDLE_GUEST_IDENTITY_PREFIX } from '../shared/bridge-wire.ts';
 import { handleGuestHuddleJoin, handleHuddleJoin } from './huddle.ts';
 
 // Huddles (ADR-0017): POST /api/canvases/:id/huddle/join mints a LiveKit room token
@@ -86,6 +87,8 @@ describe('huddle join — guest path (guestHuddle link capability)', () => {
     expect(body.room).toBe('cv_guest');
     const claims = decodeJwt(body.token);
     expect(claims.sub).toBe('guest:sl_link1');
+    // The prefix is how the agent worker knows a guest is in its room (server/voice-agent/guests.ts).
+    expect(claims.sub.startsWith(HUDDLE_GUEST_IDENTITY_PREFIX)).toBe(true);
     expect(claims.video.room).toBe('cv_guest');
   });
 
