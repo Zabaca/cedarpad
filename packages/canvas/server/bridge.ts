@@ -54,8 +54,9 @@ import { TranscriptStore } from './transcript-store.ts';
 import { type CanvasImage, type ChatEvent, createCanvasTools, parseCanvasImages, runChat } from './agent.ts';
 import { MCP_TOKENS_HEADER, McpSelectionSchema, applyMcpSelection, decodeMcpTokens, mcpDisallowedTools } from './mcp-registry.ts';
 import { adoptFromShared, promoteToShared } from './component-share-ops.ts';
-import { componentRecordsFor, editComponent, isShared, listComponentDetails, readComponent, writeComponent, writeDataFile } from './components.ts';
+import { componentRecordsFor, editComponent, heldAuthorOf, heldEditRefusal, isShared, listComponentDetails, readComponent, writeComponent, writeDataFile } from './components.ts';
 import { readGuestCapabilities, type GuestCapabilities } from '../shared/guest-capabilities.ts';
+import { HUDDLE_AUTHOR, UNKNOWN_GUEST_AUTHOR, isGuestAuthor } from '../shared/guest-author.ts';
 import { type TurnDeps, runTurn } from './turn.ts';
 import type { ChatFrame } from '../shared/chat-wire.ts';
 import { SkillName, UploadSkillInput } from '../shared/skills-wire.ts';
@@ -133,8 +134,11 @@ function canvasIdFrom(req: Request, url: URL): string {
 }
 
 // Who a write is by (CANVAS_AUTHOR_HEADER, edge-stamped): each writer route binds its Record
-// store to that user, so the version row names who made the change. Absent ⇒ null — a guest or
-// the voice agent — never a fixed id. Indirected so a test can watch the author arrive.
+// store to that user, so the version row names who made the change. A guest's request carries
+// the link's mark, and a call the voice agent made with a guest in its room (the one marking
+// there is, HUDDLE_GUEST_HEADER) is the huddle's: either is what holds a Component they wrote
+// back from members (shared/guest-author.ts). Absent ⇒ null, never a fixed id. Indirected so
+// a test can watch the author arrive.
 let authoredStores = { components: componentRecordsFor, skills: skillRecordsFor };
 export function setAuthoredStores(next: typeof authoredStores): () => void {
   const prev = authoredStores;
@@ -143,7 +147,14 @@ export function setAuthoredStores(next: typeof authoredStores): () => void {
     authoredStores = prev;
   };
 }
-const authorOf = (req: Request): string | null => req.headers.get(CANVAS_AUTHOR_HEADER);
+const authorOf = (req: Request): string | null => {
+  const author = req.headers.get(CANVAS_AUTHOR_HEADER);
+  // A guest's request is a guest's whatever the header says: a missing or member-shaped
+  // author on one must not let the write land as a member's (or as nobody's).
+  if (req.headers.get(GUEST_CANVAS_HEADER)) return isGuestAuthor(author) ? author : UNKNOWN_GUEST_AUTHOR;
+  if (req.headers.has(HUDDLE_GUEST_HEADER)) return HUDDLE_AUTHOR;
+  return author;
+};
 
 /**
  * The bridge's view of a guest (#320): the capabilities the EDGE decided, from the one
@@ -914,6 +925,10 @@ export async function handleRequest(req: Request): Promise<Response> {
       const module = decodeURIComponent(componentRoute[1] as string);
       const parsed = EditComponentBody.safeParse(await readBody(req));
       if (!parsed.success) return json({ error: wireError(parsed.error) }, 400);
+      // Only a member's request gets this far (see above), and a member does not edit a held
+      // Component in place: the rest of its text would become theirs without their approval.
+      const heldBy = await heldAuthorOf(module, canvasId);
+      if (heldBy) return json({ error: heldEditRefusal(module, heldBy) }, 409);
       try {
         await editComponent(
           module,
@@ -1027,9 +1042,9 @@ export async function handleRequest(req: Request): Promise<Response> {
         // subscriber against. Explicit rather than incidental — it must stay undefined
         // even if the edge later learns to stamp something for guests.
         guestCanvas ? undefined : viewer,
-        // Who this turn is by, for the Records it lands. A guest send has no author: the edge
-        // strips the header for guests, and this keeps it so even if that ever changed.
-        guestCanvas ? undefined : (authorOf(req) ?? undefined),
+        // Who this turn is by, for the Records it lands. A guest send is by the link's mark
+        // (`authorOf`), never a member: a Component its agent writes is held from members.
+        authorOf(req) ?? undefined,
         // A guest's turn gets the canvas-scoped tools only (GUEST_DENIED_TOOLS, server/agent.ts).
         // Its own argument, never read off the missing author: the voice agent and a headless
         // send have no author either, and they are not guests.

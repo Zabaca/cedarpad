@@ -116,6 +116,9 @@ describe('decideGuestGate — canvas API, scoped by the x-canvas-id the client s
     expect(allowWith(src, '/api/components/adopt', 'PUT', 'cv_g')).toBe(false);
     expect(allowWith(src, '/api/components/place', 'PUT', 'cv_g')).toBe(false);
     expect(allowWith(src, '/api/components/call', 'PUT', 'cv_g')).toBe(false);
+    // Approving a held Component is a member's decision (worker/held-components.ts): the
+    // grant to write source is never a grant to let it run for members.
+    expect(allowWith(src, '/api/components/MyCard/approve', 'POST', 'cv_g')).toBe(false);
   });
 
   // Interaction and canvas editing happen on the sync socket (#320 §4), so neither adds a

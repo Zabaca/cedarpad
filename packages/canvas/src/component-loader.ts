@@ -10,6 +10,8 @@
 
 import type { ComponentType } from 'react';
 
+import { COMPONENT_NAME_RE } from '../shared/bridge-wire';
+
 export type AgentComponent = ComponentType<Record<string, unknown>>;
 
 // Compiled module per (canvas, module, rev). A new rev = a new key = a fresh import.
@@ -122,6 +124,10 @@ async function importWithRetry(module: string, rev: number, canvasId: string): P
 }
 
 export function loadComponent(module: string, rev: number, canvasId: string = DEFAULT_CANVAS_ID): Promise<AgentComponent> {
+  // The name comes off a shape, which anyone who can edit the document can set, and it is
+  // interpolated into a module URL: anything but a plain name could point the import at
+  // another path. The same rule the store enforces on write, and `previewModule` on its door.
+  if (!COMPONENT_NAME_RE.test(module)) return Promise.reject(new Error(`"${module}" is not a component name`));
   const key = `${canvasId}/${module}@${rev}`;
   let p = cache.get(key);
   if (!p) {

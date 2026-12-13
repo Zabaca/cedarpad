@@ -27,9 +27,10 @@ import {
   setComponentDataOp,
   updateShapesOp,
 } from '../src/canvas-ops.ts';
-import { componentHistory, componentRecordsFor, editComponent, isShared, isSharedDataFile, listComponents, readComponent, restoreComponent, writeComponent, writeDataFile } from './components.ts';
+import { componentHistory, componentRecordsFor, editComponent, heldAuthorOf, heldEditRefusal, isShared, isSharedDataFile, listComponents, readComponent, restoreComponent, writeComponent, writeDataFile } from './components.ts';
 import { adoptFromShared, promoteToShared } from './component-share-ops.ts';
 import { callComponent } from './component-commands.ts';
+import { UNKNOWN_GUEST_AUTHOR, isGuestAuthor } from '../shared/guest-author.ts';
 import { type TurnAccum, classifySdkMessage } from './classify.ts';
 import { type McpRegistryEntry, MCP_REGISTRY, resolveMcpEntry } from './mcp-registry.ts';
 import type { TurnCanvasStore } from './turn-canvas-store.ts';
@@ -300,8 +301,14 @@ export function createCanvasMcpServer(store: CanvasStore, captureView?: CaptureV
 // what leaves GUEST_DENIED_TOOLS out of a guest's list); the handlers refuse for themselves.
 // Exported for the test that calls a refused handler directly.
 export function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureView, originChatId?: string, canvasId: string = 'default', bumpShared?: BumpShared, sendToChat?: SendToChat, fetchAsset?: FetchAsset, selectPage?: SelectPage, author: string | null = null, guest = false) {
-  const records = componentRecordsFor(author);
-  const skills = skillRecordsFor(author);
+  // A guest's turn never writes as a member or as nobody: with no mark handed in, its Records
+  // still carry a guest's, so a Component it writes is held from members either way.
+  const writer = guest && !isGuestAuthor(author) ? UNKNOWN_GUEST_AUTHOR : author;
+  const records = componentRecordsFor(writer);
+  const skills = skillRecordsFor(writer);
+  // What a guest's agent says after it authors code, so the guest is not left wondering why a
+  // member does not see what they see.
+  const heldNote = guest ? ' Members of this workspace see a placeholder in its place until one of them approves it on the canvas.' : '';
   // A shared module is the workspace's one source, imported by canvases a guest was never
   // invited to: the same rule, and the same check, as the bridge's PUT /api/components/:module.
   const sharedRefusedToGuest = async (module: string) =>
@@ -440,7 +447,7 @@ export function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureVi
             if (refused) return refused;
             const rev = await restoreComponent(module, version, canvasId, records);
             reloadAfterAuthor(module);
-            return result({ text: formatComponentRestore(module, version, rev) });
+            return result({ text: `${formatComponentRestore(module, version, rev)}${heldNote}` });
           } catch (e) {
             return result({ text: `Error: ${(e as Error).message}`, isError: true });
           }
@@ -462,7 +469,7 @@ export function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureVi
             if (refused) return refused;
             await writeComponent(module, source, canvasId, records);
             const reloaded = await reloadAfterAuthor(module);
-            return result({ text: `Wrote ${module}.tsx${reloaded ? ` (reloaded ${reloaded} placed instance(s)/canvas(es))` : ''}.` });
+            return result({ text: `Wrote ${module}.tsx${reloaded ? ` (reloaded ${reloaded} placed instance(s)/canvas(es))` : ''}.${heldNote}` });
           } catch (e) {
             return result({ text: `Error: ${(e as Error).message}`, isError: true });
           }
@@ -481,9 +488,13 @@ export function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureVi
           try {
             const refused = await sharedRefusedToGuest(module);
             if (refused) return refused;
+            // A guest's edit of their own held Component stays a guest's. A member's turn does
+            // not edit one in place: that would make the rest of the text a member's.
+            const heldBy = guest ? null : await heldAuthorOf(module, canvasId);
+            if (heldBy) return result({ text: `Error: ${heldEditRefusal(module, heldBy)}`, isError: true });
             await editComponent(module, old_string, new_string, canvasId, replace_all, records);
             const reloaded = await reloadAfterAuthor(module);
-            return result({ text: `Edited ${module}.tsx${reloaded ? ` (reloaded ${reloaded} placed instance(s)/canvas(es))` : ''}.` });
+            return result({ text: `Edited ${module}.tsx${reloaded ? ` (reloaded ${reloaded} placed instance(s)/canvas(es))` : ''}.${heldNote}` });
           } catch (e) {
             return result({ text: `Error: ${(e as Error).message}`, isError: true });
           }

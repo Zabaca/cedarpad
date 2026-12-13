@@ -9,6 +9,7 @@ import { type Editor, type TLBaseShape } from 'tldraw';
 import { type AgentComponent, LOAD_ATTEMPTS, loadComponent } from './component-loader';
 import { activeCanvasId } from './active-canvas';
 import { requestExpand } from './component-expand';
+import { HeldCard, heldInfoOf } from './held-component';
 import { setDisplayName, useCurrentUser } from './identity';
 import { type EventGuards, InteractiveBoxShapeUtil } from './InteractiveBoxShapeUtil';
 import { isInteractiveControl } from './predicates';
@@ -143,6 +144,19 @@ class ComponentErrorBoundary extends React.Component<
   }
 }
 
+/** Bump `rev` on every placed component, so each open pad imports its modules again. The
+ * client twin of `bumpAllComponents` (canvas-ops.ts), for the one reload a member starts
+ * from the pad. Best-effort: the hosts with no document around them have nothing to bump. */
+function bumpComponentRevs(editor: Editor): void {
+  try {
+    const placed = editor.getCurrentPageShapes().filter((s) => s.type === 'component') as unknown as ComponentShapeTl[];
+    const rev = Math.max(0, ...placed.map((s) => s.props.rev)) + 1;
+    editor.updateShapes(placed.map((s) => ({ id: s.id, type: 'component' as const, props: { rev } })));
+  } catch {
+    /* fullscreen-only hosts: the page reload that follows is the whole reload */
+  }
+}
+
 /** Loads `module@rev` and renders it with `data` as props; shows loading / errors.
  * Also injects `setData`, letting an interactive component persist its own state
  * by merging a patch into its shape's `data` (which then syncs + survives reload). */
@@ -256,6 +270,21 @@ export function ComponentHost({
 
   if (error) return <ErrorCard module={module} message={error} where="" />;
   if (!Comp) return <div style={{ padding: 12, color: 'var(--muted)', font: '12px ui-sans-serif' }}>loading {module}…</div>;
+  // A held Component (src/held-component.tsx): the edge sent a stand-in, not the code. A
+  // member's approval reloads every placed instance for everyone (the same blunt bump a
+  // write makes), then this page, because a module another one imports is cached by URL.
+  const held = heldInfoOf(Comp);
+  if (held) {
+    return (
+      <HeldCard
+        info={held}
+        onApproved={() => {
+          bumpComponentRevs(editor);
+          setTimeout(() => window.location.reload(), 400);
+        }}
+      />
+    );
+  }
   return (
     <ComponentErrorBoundary
       key={`${module}@${rev}`}

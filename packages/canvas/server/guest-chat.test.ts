@@ -8,6 +8,7 @@
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { broadcastChatEvent, chatHub, handleRequest, onSessionStart, setChatTurnDispatcher } from './bridge.ts';
+import { UNKNOWN_GUEST_AUTHOR } from '../shared/guest-author.ts';
 
 const guestSend = (chatId: string, canvas: string | null, guestCanvas = 'cv_g', body: unknown = { message: 'hi' }) =>
   new Request(`http://localhost/api/chat/${encodeURIComponent(chatId)}/send`, {
@@ -93,23 +94,34 @@ describe('a guest send is dispatched as a guest turn', () => {
 
   const GUEST_ARG = 12; // runChatTurn(chatId, message, …, viewer, author, guest)
 
-  test('the turn carries guest = true, and no author, viewer or external MCP tokens', async () => {
+  test('the turn carries guest = true, a guest author, and no viewer or external MCP tokens', async () => {
     const res = await handleRequest(guestSend(`guest_flag_${Date.now()}`, 'cv_g'));
     expect(res.status).toBe(202);
     expect(dispatched).toHaveLength(1);
     const args = dispatched[0] as unknown[];
     expect(args[GUEST_ARG]).toBe(true);
-    expect(args.slice(8, 12)).toEqual([undefined, undefined, undefined, undefined]); // mcpTokens, opt-outs, viewer, author
+    expect(args.slice(8, 11)).toEqual([undefined, undefined, undefined]); // mcpTokens, opt-outs, viewer
+    // The author is a guest's mark even when the edge stamped none: what the turn's agent
+    // writes is then held from members (shared/guest-author.ts), never a member's or nobody's.
+    expect(args[11]).toBe(UNKNOWN_GUEST_AUTHOR);
   });
 
-  test('a guest cannot claim to be a member: an author header on a guest request changes nothing', async () => {
+  test('the turn is by the link the edge stamped', async () => {
+    const req = guestSend(`guest_link_${Date.now()}`, 'cv_g');
+    req.headers.set('x-canvas-author', 'guest:0123456789ab');
+    await handleRequest(req);
+    expect((dispatched[0] as unknown[])[11]).toBe('guest:0123456789ab');
+  });
+
+  test('a guest cannot claim to be a member: a member-shaped author on a guest request is not kept', async () => {
     const req = guestSend(`guest_claim_${Date.now()}`, 'cv_g');
     req.headers.set('x-canvas-author', 'u_member');
     req.headers.set('x-canvas-viewer', 'u_member');
     await handleRequest(req);
     const args = dispatched[0] as unknown[];
     expect(args[GUEST_ARG]).toBe(true);
-    expect(args[11]).toBeUndefined();
+    expect(args[10]).toBeUndefined();
+    expect(args[11]).toBe(UNKNOWN_GUEST_AUTHOR);
   });
 
   test('a member send is not a guest turn', async () => {

@@ -4,7 +4,7 @@
 
 import { describe, expect, test } from 'bun:test';
 
-import { baseComponentUrl, componentUrl, componentUrls, sharedComponentUrl, DEFAULT_CANVAS_ID } from './component-loader';
+import { baseComponentUrl, componentUrl, componentUrls, loadComponent, sharedComponentUrl, DEFAULT_CANVAS_ID } from './component-loader';
 
 describe('componentUrl: per-canvas import path resolution', () => {
   test('the default canvas gets its own dir like every other canvas (ADR-0014)', () => {
@@ -68,5 +68,13 @@ describe('resolution order: own dir, then shared, then the platform base', () =>
     expect(a[1]).toContain('c=A');
     expect(b[1]).toContain('c=B');
     expect(a[2]).toBe(b[2] as string);
+  });
+});
+
+// The name comes off a shape, which anyone who can edit the document can set. Anything but a
+// plain name could aim the import at another path, so it is refused before a URL is built.
+describe('loadComponent refuses a name that is not a component name', () => {
+  test.each([['../../../api/x'], ['Card.tsx'], ['Card?x='], ['a/b'], [''], ['%2e%2e/Card']])('%p', async (name) => {
+    await expect(loadComponent(name, 1, 'cv_1')).rejects.toThrow(/is not a component name/);
   });
 });

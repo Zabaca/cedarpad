@@ -8,6 +8,7 @@
 // the store meet.
 
 import { leadingComment } from '../shared/component-description.ts';
+import { isOutsideAuthor } from '../shared/guest-author.ts';
 import type { ComponentCatalogEntry } from '../shared/platform-rpc.ts';
 import { BASE_COMPONENTS } from './base-manifest.generated.ts';
 import type { RecordStore } from './record-store.ts';
@@ -40,7 +41,12 @@ export async function componentCatalog(
       // Data files share the table with Components (`kind`); they are siblings a Component
       // imports, never something to place, so they are not in the library.
       if (row.kind !== 'component') continue;
-      add({ name: row.name, description: leadingComment(row.source), tier });
+      add({
+        name: row.name,
+        description: leadingComment(row.source),
+        tier,
+        ...(isOutsideAuthor(row.updatedBy) ? { heldBy: row.updatedBy } : {}),
+      });
     }
   }
   for (const b of base) add({ ...b, tier: 'base' });

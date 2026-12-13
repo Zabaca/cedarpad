@@ -271,9 +271,13 @@ _Attribution is per request: the human who started the write._ The edge stamps
 `x-canvas-author` (the gated `user.id`) on every member write and on the MCP proxy's
 synthetic calls (the OAuth token's user), and strips any client-sent copy. A direct write
 binds its Record store to that author; a chat send carries it into the turn, whose authoring
-tools write as it — and a turn one chat card starts in another keeps it. Unknown — a guest,
-the voice agent — is **null**, never a fixed id or a `'default'` placeholder: a version row is
-the permanent answer to "who changed this", and a name no user query will ever match is a
+tools write as it, and a turn one chat card starts in another keeps it. Two writers are not
+members and say so (`shared/guest-author.ts`): a guest's request is stamped with its link's
+mark, `guest:<tag>` (a digest of the link id, never the id, which is the capability), and a
+call the voice agent makes once a guest has been in its room (`x-huddle-guest`, the one marking
+of such a call) is written as `huddle`. Those marks are what make a Component **held** (see Guest
+share links). Unknown is **null**, never a fixed id or a `'default'` placeholder: a version row
+is the permanent answer to "who changed this", and a name no user query will ever match is a
 history that *looks* attributed and is not. The container is handed no user identity at all.
 The **backfill** (#365) writes with **no** author for the
 same reason: a migration is not a person, and a synthetic id in a column typed as a user id
@@ -808,6 +812,28 @@ and reconnect/resume are the sync protocol's job now, not ours. What remains our
   because capabilities ride the handshake: the tombstone alone leaves the guest who is
   connected right now writing with what they had. Contributions stay — removing them is a
   merge conflict, not a delete; the per-session identity is what tells you what to remove.
+- **Held Component**: a Component whose CURRENT version was written by someone who is not a
+  member: a guest (through `guest_edit_source`, or through the agent of their own conversation)
+  or the voice agent once a guest has been in its huddle. A Component is code the pad
+  imports into its own page, and a member's page carries the member's session, so a held
+  Component is kept out of it: the edge answers a member's request for the module with a
+  stand-in (`worker/held-components.ts`) and the member sees a placeholder that says who wrote
+  it, with one button. The server keeps out of it too: `call_component` imports nothing from a
+  canvas's own library while that library holds one (`server/component-commands.ts`), and a
+  held Component cannot be promoted. Guests are served the real module, so the people a link
+  invited still see what they built, with a session that reaches that canvas only. The hold
+  lifts when a member approves it (`POST /api/components/:module/approve`, edge-served, members
+  only, no agent tool and no platform RPC verb: that version's source put again as that member,
+  so the history shows who wrote it and who let it run) or when a member, or a member's turn,
+  writes the Component again. An approval is of ONE version, the one the member's page was shown
+  the placeholder for (the stand-in carries its `rev` and the approval names it back): if the
+  Component has changed since, nothing is approved, and a guest's edit after an approval is
+  held again. Nothing short of those two makes a guest's text a member's: a member's edit in
+  place of a held Component is refused, and restoring a version a non-member wrote brings it
+  back as that non-member's. A
+  version from before authors carried these marks has no author and is not held. _Avoid_:
+  "sandboxed" (a held Component is not run at all for members; an approved one runs like any
+  other).
 - Known v1 gaps: the bridge's chat→canvas / guest-owned-chat maps are in-memory (a recycle
   locks guests out of their pre-recycle chats, fails closed); `guestChat` links carry no
   turn budget (revocation is the only cost brake).

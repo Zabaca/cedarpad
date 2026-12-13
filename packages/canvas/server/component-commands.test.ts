@@ -1,10 +1,11 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { createStore } from '../src/store.ts';
 import { callComponent, loadCommands } from './component-commands.ts';
+import { ownComponentDir } from './components.ts';
 
 // A real file on disk behind the `resolve` seam, so the dynamic import is the one production
 // runs. The fixtures carry a hand-rolled `safeParse` rather than importing zod: a temp dir has
@@ -49,6 +50,56 @@ describe('loadCommands', () => {
   test('a commands export in the wrong shape is refused, naming the bad entry', async () => {
     const resolve = fixture('Bad', 'export const commands = { go: { args: {}, run: 1 } };\nexport default function C() { return null; }');
     await expect(loadCommands('Bad', 'cv', resolve)).rejects.toThrow(/go\.args.*zod schema/s);
+  });
+});
+
+// Importing a module runs it in the bridge's own process. A Component a guest wrote must not
+// get there before a member has approved it, and neither must a member's module that imports
+// one: the canvas's own library is one directory.
+describe('loadCommands and a held Component', () => {
+  const CANVAS = `cv_heldcmds_${process.pid}`;
+  const ownDir = ownComponentDir(CANVAS);
+  const flag = `__cedarpad_held_ran_${process.pid}`;
+  const ran = () => (globalThis as Record<string, unknown>)[flag] === true;
+  const ownFixture = (name: string, source: string) => {
+    mkdirSync(ownDir, { recursive: true });
+    const path = `${ownDir}${name}.tsx`;
+    writeFileSync(path, source);
+    return async () => path;
+  };
+  const marked = `globalThis[${JSON.stringify(flag)}] = true;\n${commandsSource('ping')}`;
+  afterAll(() => rmSync(join(ownDir, '..'), { recursive: true, force: true }));
+
+  const library =
+    (...entries: Array<{ name: string; tier: 'own' | 'shared' | 'base'; heldBy?: string }>) =>
+    async () =>
+      entries.map((e) => ({ description: '', ...e }));
+
+  test('a held module is refused before it is imported: nothing in it runs', async () => {
+    const resolve = ownFixture('ByGuest', marked);
+    await expect(loadCommands('ByGuest', CANVAS, resolve, library({ name: 'ByGuest', tier: 'own', heldBy: 'guest:0123456789ab' }))).rejects.toThrow(
+      /written by a guest \(share link 0123456789ab\) that no member has approved/,
+    );
+    expect(ran()).toBe(false);
+  });
+
+  test("a member's module is refused too while a sibling on the canvas is held", async () => {
+    const resolve = ownFixture('ByMember', commandsSource('ping'));
+    await expect(
+      loadCommands('ByMember', CANVAS, resolve, library({ name: 'ByMember', tier: 'own' }, { name: 'ByGuest', tier: 'own', heldBy: 'huddle' })),
+    ).rejects.toThrow(/ByGuest.*the voice agent, in a huddle a guest had joined/s);
+  });
+
+  test('with nothing held on the canvas, an own module loads as before', async () => {
+    const resolve = ownFixture('Approved', marked);
+    const cmds = await loadCommands('Approved', CANVAS, resolve, library({ name: 'Approved', tier: 'own' }));
+    expect(Object.keys(cmds)).toEqual(['ping']);
+    expect(ran()).toBe(true);
+  });
+
+  test('a shared or platform module is not the canvas library, so a held sibling does not stop it', async () => {
+    const cmds = await loadCommands('C', CANVAS, fixture('Elsewhere', commandsSource('ping')), library({ name: 'ByGuest', tier: 'own', heldBy: 'guest:0123456789ab' }));
+    expect(Object.keys(cmds)).toEqual(['ping']);
   });
 });
 

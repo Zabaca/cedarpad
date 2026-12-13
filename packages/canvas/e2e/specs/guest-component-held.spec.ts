@@ -1,0 +1,118 @@
+/**
+ * A component a guest wrote does not run in a member's browser until a member approves it.
+ *
+ * Canvas ADR-0015 invites a guest to ONE canvas. A component is JavaScript the pad imports
+ * into its own page, and for a member that page carries the session that reaches everything
+ * the member can. So the edge answers a member's request for a guest-written module with a
+ * stand-in (worker/held-components.ts) and the member sees a placeholder naming who wrote it.
+ *
+ * Every hop is the real one, and the pages are opened at the EDGE origin, because the edge is
+ * where this is decided: a guest writes source through the link's own door, the room holds the
+ * placed instance, a member's pad asks for the module. The component under test asks for the
+ * viewer's own workspace list and shows whether it was answered, which is how the page tells
+ * a member's session from a guest's.
+ */
+import { EDGE_BASE_URL, OWNER_STATE, expect, test } from '../fixtures/test.ts';
+
+const PROBE = `
+import { useEffect, useState } from 'react';
+
+export default function Probe() {
+  const [seen, setSeen] = useState('probe:pending');
+  useEffect(() => {
+    fetch('/api/workspaces')
+      .then((r) => r.json())
+      .then((b) => setSeen(Array.isArray(b?.workspaces) ? 'probe:member-session' : 'probe:guest-session'))
+      .catch(() => setSeen('probe:guest-session'));
+  }, []);
+  return <div data-probe="">{seen}</div>;
+}
+`;
+
+test('a guest-written component is a placeholder for a member until the member approves it', async ({ browser, owner }) => {
+  const created = await owner.post('/api/canvases', { data: { name: `held-${Date.now()}` } });
+  expect(created.ok()).toBeTruthy();
+  const canvasId = ((await created.json()) as { id: string }).id;
+  const module = `Probe${Date.now()}`;
+  const pad = `${EDGE_BASE_URL}/w/default/canvas/${canvasId}/pad`;
+
+  const minted = await owner.post(`/api/canvases/${canvasId}/share-links`, { data: { guestEditSource: true } });
+  expect(minted.ok()).toBeTruthy();
+  const linkId = ((await minted.json()) as { id: string }).id;
+
+  // The guest: an anonymous browser holding only what the link hands it.
+  const guestContext = await browser.newContext();
+  const door = await guestContext.request.get(`${EDGE_BASE_URL}/share/${linkId}`, { maxRedirects: 0 });
+  expect(door.status()).toBe(302);
+  const wrote = await guestContext.request.put(`${EDGE_BASE_URL}/api/components/${module}`, {
+    headers: { 'x-canvas-id': canvasId },
+    data: { source: PROBE },
+  });
+  expect(wrote.ok()).toBeTruthy();
+
+  const placed = await owner.post(`/api/canvas-sync/${canvasId}/mutate`, {
+    data: {
+      op: 'upsert',
+      shapes: [{ id: `shape:${crypto.randomUUID()}`, type: 'component', x: 100, y: 100, w: 360, h: 220, color: 'black', module, data: {}, rev: 1 }],
+    },
+  });
+  expect(placed.ok()).toBeTruthy();
+
+  // The guest still sees what they built, running with a guest's session.
+  const guest = await guestContext.newPage();
+  await guest.goto(pad);
+  await expect(guest.locator('[data-probe]')).toHaveText('probe:guest-session', { timeout: 60_000 });
+
+  // The member: the placeholder, and the component's code never ran in their page.
+  const memberContext = await browser.newContext({ storageState: OWNER_STATE });
+  const member = await memberContext.newPage();
+  const asked: string[] = [];
+  member.on('request', (r) => {
+    if (new URL(r.url()).pathname === '/api/workspaces') asked.push(r.url());
+  });
+  await member.goto(pad);
+  const held = member.locator(`[data-held-component="${module}"]`);
+  await expect(held).toBeVisible({ timeout: 60_000 });
+  await expect(held).toContainText('was written by a guest');
+  await expect(member.locator('[data-probe]')).toHaveCount(0);
+  expect(asked).toEqual([]);
+
+  // No guest reaches the approval, whatever the page shows them.
+  const guestApprove = await guestContext.request.post(`${EDGE_BASE_URL}/api/components/${module}/approve`, {
+    headers: { 'x-canvas-id': canvasId },
+    data: { rev: 1 },
+  });
+  expect(await guestApprove.text()).not.toContain('"ok":true');
+
+  // The guest edits it. An approval is of one version: one that names the first version, which
+  // is no longer the current one, approves nothing.
+  const writeAsGuest = (source: string) =>
+    guestContext.request.put(`${EDGE_BASE_URL}/api/components/${module}`, { headers: { 'x-canvas-id': canvasId }, data: { source } });
+  expect((await writeAsGuest(PROBE.replaceAll('probe:', 'probe-v2:'))).ok()).toBeTruthy();
+  const stale = await memberContext.request.post(`${EDGE_BASE_URL}/api/components/${module}/approve`, {
+    headers: { 'x-canvas-id': canvasId },
+    data: { rev: 1 },
+  });
+  expect(stale.status()).toBe(409);
+  await expect(held).toContainText('version 2');
+  await expect(member.locator('[data-probe]')).toHaveCount(0);
+  expect(asked).toEqual([]);
+
+  // Shown the current version, approving is the member's decision to let it run, for
+  // members, as a member.
+  await held.getByRole('button', { name: 'Approve and run' }).click();
+  await expect(member.locator('[data-probe]')).toHaveText('probe-v2:member-session', { timeout: 60_000 });
+  await expect(held).toHaveCount(0);
+
+  // A guest edit after the approval is held again, on the page the member already has open.
+  expect((await writeAsGuest(PROBE.replaceAll('probe:', 'probe-v3:'))).ok()).toBeTruthy();
+  await expect(held).toBeVisible({ timeout: 60_000 });
+  await expect(held).toContainText('version 4');
+  await expect(member.locator('[data-probe]')).toHaveCount(0);
+  await member.reload();
+  await expect(held).toBeVisible({ timeout: 60_000 });
+  await expect(member.locator('[data-probe]')).toHaveCount(0);
+
+  await memberContext.close();
+  await guestContext.close();
+});

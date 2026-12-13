@@ -23,6 +23,9 @@ import { handleShareLinksApi } from './share-links-api.ts';
 import { handleShareAccept, readGuestSession } from './guest-session.ts';
 import { decideGuestGate } from './guest-gate.ts';
 import { guestCapabilities } from '../shared/guest-capabilities.ts';
+import { guestAuthor } from '../shared/guest-author.ts';
+import { handleComponentApprove, parseApprovePath, serveHeldComponent } from './held-components.ts';
+import { d1RecordStore } from './record-store.ts';
 import { handleCanvasMutate, parseCanvasMutatePath } from './canvas-mutate-api.ts';
 import { handleCanvasSnapshot, parseCanvasSnapshotPath } from './canvas-snapshot-api.ts';
 import { evictGuestSockets, handleSyncUpgrade, parseSyncPath } from './sync-api.ts';
@@ -365,8 +368,10 @@ export default {
             // DELETED rather than left alone — this path returns before the strip block below,
             // and a guest must not be able to name a member as the target of a page switch.
             guestProxied.headers.delete(CANVAS_VIEWER_HEADER);
-            // Nor an author: a guest's writes are recorded with none, never a forged member's.
-            guestProxied.headers.delete(CANVAS_AUTHOR_HEADER);
+            // Nor a member as author: a guest's writes carry the LINK's mark, written here over
+            // anything the client sent, never a forged member's. The mark is what holds a
+            // Component a guest wrote back from a member's browser (worker/held-components.ts).
+            guestProxied.headers.set(CANVAS_AUTHOR_HEADER, await guestAuthor(guest.linkId));
             return serveWorkspace(guestProxied, env, coordsForWorkspace(guest.workspaceId));
           }
         }
@@ -660,6 +665,28 @@ export default {
         workspaceId,
         request.headers.get(CANVAS_ID_HEADER) ?? DEFAULT_CANVAS_ID,
       );
+    }
+
+    // A member approves a held Component (worker/held-components.ts). Edge-served: it is a
+    // decision about what may run in members' browsers, so it belongs to the side that knows
+    // who is a member, and no container is woken for it.
+    const approveModule = parseApprovePath(url.pathname);
+    if (approveModule !== null) {
+      return handleComponentApprove(
+        request,
+        createDbForWorker(env as unknown as Bindings),
+        user,
+        workspaceId,
+        request.headers.get(CANVAS_ID_HEADER) ?? DEFAULT_CANVAS_ID,
+        approveModule,
+      );
+    }
+
+    // A held Component is answered here with a placeholder and never proxied: a member's
+    // browser does not import code a guest wrote until a member has approved it.
+    if (request.method === 'GET') {
+      const held = await serveHeldComponent(() => d1RecordStore(createDbForWorker(env as unknown as Bindings)), workspaceId, url.pathname);
+      if (held) return held;
     }
 
     // Container debug routes, gated like everything else here: `/__recycle` destroys the

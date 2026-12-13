@@ -1,0 +1,126 @@
+// Held Components: what a MEMBER's browser is served in place of a Component whose current
+// version was written by someone who is not a member (`shared/guest-author.ts`).
+//
+// A Component is JavaScript the pad imports into its own page, and that page carries the
+// viewer's session: for a member, the session that reaches every workspace they belong to. A
+// guest is invited to one canvas (canvas ADR-0015), so code a guest wrote, or had an agent
+// write, must not run with a member's session just because the member opened that canvas.
+//
+// The decision is made HERE, at the edge, for the reason ADR-0015 gives for every guest rule:
+// the edge is the one door every request passes, and the only side that knows whether the
+// request is a member's. A member's request for a held module is answered with a small module
+// that renders a placeholder and never reaches the container; a guest's request is proxied as
+// before, so the people the link invited still see what they built, with a guest session that
+// reaches that canvas and nothing else.
+//
+// It lifts when a member approves the Component (`handleComponentApprove`, a member-attributed
+// version of the same source) or when a member, or a member's turn, writes it again.
+
+import { z } from 'zod';
+
+import type { Database } from '../web-poc/lib/db/index.ts';
+import { getWorkspace } from '../web-poc/lib/db/queries/workspaces.ts';
+import { resolveCanvas } from './access.ts';
+import { componentStore } from './component-store.ts';
+import { d1RecordStore, type RecordStore } from './record-store.ts';
+import { DEFAULT_CANVAS_ID } from './shell-routing.ts';
+
+/** Any path that ends in a canvas's own component directory and one file name, whatever
+ *  prefix the dev server would accept in front of it (`/src/`, `/@fs/<absolute>/src/`) and
+ *  with or without an extension. Deliberately wider than the URL the pad builds
+ *  (`src/component-loader.ts`): a held module must not be reachable by spelling its path
+ *  another way, and answering a placeholder for a path that is not quite a module costs
+ *  nothing. */
+const OWN_COMPONENT_FILE = /(?:^|\/)canvas-([A-Za-z0-9][A-Za-z0-9_-]*)\/components\/([A-Za-z][A-Za-z0-9_-]*)(?:\.[^/]*)?$/;
+
+/** Pure: the own-tier Component a request path could name, else null. */
+export function parseOwnComponentPath(pathname: string): { canvasId: string; module: string } | null {
+  let path: string;
+  try {
+    path = decodeURIComponent(pathname);
+  } catch {
+    return null;
+  }
+  const m = OWN_COMPONENT_FILE.exec(path.replace(/\\/g, '/').replace(/\/{2,}/g, '/'));
+  return m ? { canvasId: m[1] as string, module: m[2] as string } : null;
+}
+
+/** The module a member is served for a held Component. It imports the pad's own placeholder
+ *  (image code, `src/held-component.tsx`) and nothing else; the values are data, written as a
+ *  JSON literal with `<` and the two line separators JSON leaves raw escaped, so no part of
+ *  them reads as markup or as a line break wherever this text is looked at. `rev` is the
+ *  version the member is being shown a placeholder FOR: an approval names it back. */
+export function heldModuleSource(info: { module: string; canvasId: string; by: string; rev: number }): string {
+  const data = JSON.stringify(info).replace(/[<\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  return `import { heldStub } from '/src/held-component.tsx';\nexport default heldStub(${data});\n`;
+}
+
+/**
+ * The answer to a member's GET, when it names a held Component; null when the request should
+ * go on to the container as usual. A store failure is NOT caught: a request that cannot be
+ * judged is not proxied.
+ */
+export async function serveHeldComponent(
+  /** Opened only for a path that names a Component, so every other request costs nothing. */
+  records: () => RecordStore,
+  workspaceId: string,
+  pathname: string,
+): Promise<Response | null> {
+  const named = parseOwnComponentPath(pathname);
+  if (!named) return null;
+  const held = await componentStore(records()).held({ workspaceId, canvasId: named.canvasId, name: named.module });
+  if (!held) return null;
+  return new Response(heldModuleSource({ ...named, ...held }), {
+    headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' },
+  });
+}
+
+/** `/api/components/:module/approve` → the module name, else null. Two segments, so the
+ *  guest gate's one-segment component routes never match it: no link reaches this door. */
+export function parseApprovePath(pathname: string): string | null {
+  const m = /^\/api\/components\/([^/]+)\/approve$/.exec(pathname);
+  if (!m) return null;
+  try {
+    return decodeURIComponent(m[1] as string);
+  } catch {
+    return null;
+  }
+}
+
+const ApproveBody = z.object({ rev: z.number().int().positive() });
+
+/**
+ * A member approves ONE version of a held Component on a canvas they can open. Members only,
+ * and decided here, not by who is shown a button: the caller is a verified member session
+ * (this is routed below the gate, which sends a guest's cookie and an anonymous request to the
+ * login page), never a turn's agent (no tool reaches it) and never the container (the platform
+ * RPC has no such verb). 404s a canvas the caller may not read, like every edge route; 409
+ * when the Component is no longer at the version the member named.
+ */
+export async function handleComponentApprove(
+  request: Request,
+  db: Database,
+  user: { id: string },
+  workspaceId: string,
+  canvasId: string,
+  module: string,
+): Promise<Response> {
+  if (request.method !== 'POST') return Response.json({ error: 'method not allowed' }, { status: 405 });
+  const reachable =
+    canvasId === DEFAULT_CANVAS_ID
+      ? (await getWorkspace(db, workspaceId, user.id)) !== null
+      : (await resolveCanvas(db, workspaceId, canvasId, user.id)) !== null;
+  if (!reachable) return Response.json({ error: 'canvas not found' }, { status: 404 });
+  const body = ApproveBody.safeParse(await request.json().catch(() => null));
+  if (!body.success) return Response.json({ error: 'name the version to approve: { rev }' }, { status: 400 });
+  try {
+    const result = await componentStore(d1RecordStore(db)).approve({ workspaceId, canvasId, name: module, rev: body.data.rev, userId: user.id });
+    if ('rev' in result) return Response.json({ ok: true, rev: result.rev });
+    if (result.refused === 'changed') {
+      return Response.json({ error: 'this component changed after you opened it; reload the canvas to see the current one' }, { status: 409 });
+    }
+    return Response.json({ error: 'this component is not waiting for approval' }, { status: 409 });
+  } catch (e) {
+    return Response.json({ error: (e as Error).message }, { status: 400 });
+  }
+}

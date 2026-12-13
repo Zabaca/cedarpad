@@ -7,6 +7,7 @@
 // on the side that owns the rows, never trusted from the container's payload.
 
 import { COMPONENT_NAME_RE } from '../shared/bridge-wire.ts';
+import { describeOutsideAuthor, isOutsideAuthor } from '../shared/guest-author.ts';
 import type { ComponentVersion } from '../shared/platform-rpc.ts';
 import type { RecordKey, RecordStore } from './record-store.ts';
 
@@ -34,8 +35,21 @@ export interface ComponentStore {
    *  caller names a version, never a source, so a restore cannot be forged by composing one.
    *  Tier-agnostic like every other method here: the key it is given already names the tier. */
   restore(input: ComponentKey & { version: number; userId: string | null }): Promise<{ rev: number } | null>;
+  /** The held state of a Component: the mark of the non-member who wrote the CURRENT version
+   *  (`shared/guest-author.ts`) and that version's number. Null when the Component is absent
+   *  or its current version is a member's. Non-null means held: not served to a member's
+   *  browser as code, and not imported by the server. */
+  held(key: ComponentKey): Promise<{ by: string; rev: number } | null>;
+  /** A member takes ONE version of a held Component as their own: that version's source is
+   *  put again, by them, so the history shows who wrote it and who let it run. The member
+   *  names the version they were shown (`rev`), and only its source can become theirs: if the
+   *  Component has changed since, nothing is written (`changed`), so an edit that landed
+   *  after the member looked is never what they approved. `not_held` when there is nothing to
+   *  approve (absent, or current version already a member's). */
+  approve(input: ComponentKey & { rev: number; userId: string }): Promise<{ rev: number } | { refused: 'not_held' | 'changed' }>;
   /** Move a canvas's Component into the workspace shared library: ONE change of tier, so
-   *  the Component is never in both libraries and never in neither. */
+   *  the Component is never in both libraries and never in neither. Refuses a held one: the
+   *  shared library is imported by canvases its writer was never invited to. */
   promote(input: TierMove): Promise<{ rev: number }>;
   /** Copy a shared Component into a canvas's own library so that canvas can diverge from
    *  it deliberately. The shared source is untouched — this is a copy, not a move. */
@@ -70,17 +84,43 @@ export function componentStore(records: RecordStore): ComponentStore {
       assertComponentName(key.name);
       const prior = await records.getVersion(key, version);
       if (!prior) return null;
-      // A `put`, deliberately — the same write every other author goes through, so it appends
+      // A `put`, deliberately: the same write every other author goes through, so it appends
       // a version, undeletes the Record, and is attributed to whoever asked for the restore
-      // rather than to the author of the text being brought back.
-      const row = await records.put({ ...key, kind: 'component', source: prior.source, updatedBy: userId });
+      // rather than to the author of the text being brought back. One exception: a version a
+      // non-member wrote comes back as that non-member's (shared/guest-author.ts), whoever
+      // asked. Bringing a text back is not approving it, so it is held like the original.
+      const updatedBy = isOutsideAuthor(prior.createdBy) ? prior.createdBy : userId;
+      const row = await records.put({ ...key, kind: 'component', source: prior.source, updatedBy });
       return { rev: row.rev };
+    },
+    held: async (key) => {
+      assertComponentName(key.name);
+      const row = await records.get(key);
+      return row && row.kind === 'component' && isOutsideAuthor(row.updatedBy) ? { by: row.updatedBy, rev: row.rev } : null;
+    },
+    approve: async ({ userId, rev, ...key }) => {
+      assertComponentName(key.name);
+      // An approver is a member. The edge passes a verified session's user id; a mark here
+      // would be a held Component "approved" into still being held, or worse a caller error.
+      if (isOutsideAuthor(userId)) throw new Error('only a member can approve a component');
+      const row = await records.get(key);
+      if (!row || row.kind !== 'component' || !isOutsideAuthor(row.updatedBy)) return { refused: 'not_held' };
+      if (row.rev !== rev) return { refused: 'changed' };
+      // The store changes the author only while the Record is still at `rev`, in one step
+      // (`RecordStore.reattribute`): a write that lands between the read above and here is
+      // not what the member was shown, so it is refused, never carried along.
+      const taken = await records.reattribute(key, rev, userId);
+      return taken ? { rev: taken.rev } : { refused: 'changed' };
     },
     promote: async ({ workspaceId, canvasId, name, userId }) => {
       assertComponentName(name);
       const own = { workspaceId, canvasId, name };
       const shared = { workspaceId, canvasId: null, name };
-      if (!(await records.get(own))) throw new Error(`component "${name}" is not in canvas "${canvasId}" to promote`);
+      const row = await records.get(own);
+      if (!row) throw new Error(`component "${name}" is not in canvas "${canvasId}" to promote`);
+      if (isOutsideAuthor(row.updatedBy)) {
+        throw new Error(`component "${name}" was written by ${describeOutsideAuthor(row.updatedBy)} and no member has approved it yet; a member approves it on the canvas first`);
+      }
       if (await records.get(shared)) throw new Error(`a shared component "${name}" already exists`);
       // The move is one operation on purpose (see `RecordStore.move`). The rev returned is
       // the one the store assigned, so "promoted" can only be said of a write that landed —

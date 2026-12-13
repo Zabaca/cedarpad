@@ -69,3 +69,26 @@ gains an optional `shapeId`), same revocation model. What changes per scope:
   (edge-stamped `x-guest-shape`, bridge-filtered) were considered and deferred: real
   confinement at the right layer, but new bridge surface v1 didn't need. Revisit before
   component links are pitched as safe for untrusted audiences.
+
+## Amendment: what a guest writes is held for members (2026-12-13)
+
+A guest may still build on the one canvas: write component source where the link grants it,
+and have the agent of their own conversation write it. What changes is who it runs for. A
+component is code the pad imports into its own page, and a member's page carries the member's
+session, which reaches more than the one canvas the guest was invited to. So a component whose
+current version a guest wrote (or the huddle's voice agent once a guest has been in the room,
+since it cannot tell whose voice asked) is **held**: guests are served it as before, a member
+is served a placeholder naming who wrote it, and the server does not import it, until a member
+approves it or replaces it.
+
+- **Decided at the edge**, like every guest rule here: it is the one door every module request
+  passes and the only side that knows whether the request is a member's.
+- **Approval is a member's act**: an edge route no guest allowlist reaches, no agent has a
+  tool for and the container has no verb for. An approved component runs like any member's.
+- **Approval is of one version.** The member approves the version their page was shown a
+  placeholder for. A guest's edit before the approval lands makes it a refusal, and one after
+  it is held again, so what runs for members is always a text a member said yes to.
+- **Not isolation.** Running every authored component in a frame of its own, with no session
+  and a narrow bridge to the pad, would remove the need to approve anything. It is a rebuild of
+  how components load and render, and it is the intended end state; the hold is what closes
+  the gap until then.

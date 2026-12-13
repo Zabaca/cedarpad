@@ -20,7 +20,8 @@ import { fileURLToPath } from 'node:url';
 
 import { GUEST_CANVAS_HEADER, GUEST_CAPS_HEADER } from '../shared/bridge-wire.ts';
 import { guestCapabilities, type GuestCapabilities } from '../shared/guest-capabilities.ts';
-import { handleRequest } from './bridge.ts';
+import { UNKNOWN_GUEST_AUTHOR, isOutsideAuthor } from '../shared/guest-author.ts';
+import { handleRequest, setAuthoredStores } from './bridge.ts';
 import { promoteComponent, readComponent, writeComponent } from './components.ts';
 
 const CANVAS = 'cv_guestwrite';
@@ -135,5 +136,38 @@ describe('the writes NO capability re-opens on this door', () => {
   test('component DATA files are authoring with no grant behind them — denied', async () => {
     const res = await handleRequest(guestReq('/api/components/data/rows.json', 'PUT', everything, { source: '[]' }));
     expect(res.status).toBe(403);
+  });
+});
+
+// What a guest writes is written AS a guest: the Record carries the link's mark, which is what
+// holds the Component back from members until one approves it (worker/held-components.ts).
+describe("a guest's write is attributed to the guest, never to a member or to nobody", () => {
+  const authors: Array<string | null> = [];
+  const restore = setAuthoredStores({
+    components: (author) => {
+      authors.push(author);
+      return null;
+    },
+    skills: () => null,
+  });
+  afterAll(() => restore());
+  const editSource = guestCapabilities({ guestEditSource: true });
+
+  test("the edge's link mark is kept", async () => {
+    authors.length = 0;
+    const req = putSource(OWN, editSource);
+    req.headers.set('x-canvas-author', 'guest:0123456789ab');
+    await handleRequest(req);
+    expect(authors).toEqual(['guest:0123456789ab']);
+  });
+
+  test('a missing mark, or a member-shaped one, is still a guest', async () => {
+    authors.length = 0;
+    await handleRequest(putSource(OWN, editSource));
+    const forged = putSource(OWN, editSource);
+    forged.headers.set('x-canvas-author', 'u_member');
+    await handleRequest(forged);
+    expect(authors).toEqual([UNKNOWN_GUEST_AUTHOR, UNKNOWN_GUEST_AUTHOR]);
+    expect(authors.every(isOutsideAuthor)).toBe(true);
   });
 });

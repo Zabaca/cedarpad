@@ -40,7 +40,8 @@ export interface TurnInput {
    * headless send ⇒ `select_page` is not offered at all. */
   viewer?: string;
   /** WHO THIS TURN IS BY, from the edge-stamped x-canvas-author — the Records its tools land
-   *  are attributed to them. ATTRIBUTION ONLY. Absent (a guest send) ⇒ unattributed writes. */
+   *  are attributed to them. ATTRIBUTION ONLY. A guest send carries the link's mark
+   *  (shared/guest-author.ts), never a member's id. Absent ⇒ unattributed writes. */
   author?: string | null;
   /** The send came from a guest (the edge-stamped x-guest-canvas). The turn's agent then gets
    *  the canvas-scoped tools only: nothing that writes what the rest of the workspace loads. */

@@ -9,12 +9,13 @@
 // can reach the same rev with different sources. Only the component itself is reloaded; a
 // sibling it imports stays whatever Bun first loaded.
 
-import { readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { z } from 'zod';
 
+import { describeOutsideAuthor } from '../shared/guest-author.ts';
 import { type ComponentCommands, type OpResult, callComponentOp } from '../src/canvas-ops.ts';
 import type { CanvasStore } from '../src/store.ts';
-import { resolveComponentFile } from './components.ts';
+import { type ComponentInfo, listComponentDetails, ownComponentDir, resolveComponentFile } from './components.ts';
 
 const CommandsExport = z.record(
   z.object({
@@ -31,9 +32,24 @@ export async function loadCommands(
   module: string,
   canvasId: string,
   resolve: (module: string, canvasId: string) => Promise<string> = resolveComponentFile,
+  library: (canvasId: string) => Promise<ComponentInfo[]> = listComponentDetails,
 ): Promise<ComponentCommands> {
   // The realpath, because Bun resolves a symlinked path with a query to "Cannot find module".
   const path = realpathSync(await resolve(module, canvasId));
+  // Importing a module runs it, in THIS process, and takes the siblings it imports with it.
+  // So nothing in a canvas's own library is imported while that library holds a Component a
+  // member has not approved (shared/guest-author.ts): the canvas is one directory, and a
+  // module a member wrote can import one a guest has since rewritten. Asked last, right
+  // before the import, and of the store, which a held write reaches before the file does.
+  const own = ownComponentDir(canvasId);
+  if (existsSync(own) && path.startsWith(`${realpathSync(own)}/`)) {
+    const held = (await library(canvasId)).find((c) => c.tier === 'own' && c.heldBy);
+    if (held?.heldBy) {
+      throw new Error(
+        `<${module}> cannot run its commands yet: this canvas has a component (${held.name}) written by ${describeOutsideAuthor(held.heldBy)} that no member has approved. A member approves it on the canvas, or replaces it with write_component; use set_component_data meanwhile.`,
+      );
+    }
+  }
   let mod: Record<string, unknown>;
   try {
     mod = await import(`${path}?v=${Bun.hash(readFileSync(path)).toString(36)}`);

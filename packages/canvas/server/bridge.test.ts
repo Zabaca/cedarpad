@@ -14,6 +14,7 @@ import { readFileSync, rmSync } from 'node:fs';
 import { type CanvasImage, parseCanvasImages, runChat } from './agent.ts';
 import { chatHub, handleRequest, onSessionStart, setAuthoredStores, setCanvasRoomOpener, setChatTurnDispatcher } from './bridge.ts';
 import { createStore } from '../src/store.ts';
+import { HUDDLE_AUTHOR } from '../shared/guest-author.ts';
 import type { RemoteCanvasStore } from '../src/remote-store.ts';
 
 // #305: canvas writes go to the canvas's Durable-Object-hosted room, so a test that drives
@@ -712,6 +713,23 @@ describe('writer routes attribute to the edge-stamped author', () => {
   test('no author header ⇒ the write is unattributed, never a fixed user', async () => {
     expect((await write('PUT', `/api/components/${MOD}`, { source: 'export const v = 3;' })).status).toBe(200);
     expect(authors).toEqual([null]);
+  });
+
+  // Once a guest has been in its room the voice agent marks its calls (x-huddle-guest): that
+  // one marking is also who the write is by, so what it writes then is held from members
+  // (shared/guest-author.ts). A members-only huddle is unmarked and unattributed, as before.
+  test("a marked call by the voice agent is written as the huddle's, whatever author it sends", async () => {
+    const marked = (author?: string) =>
+      handleRequest(
+        new Request(`http://localhost/api/components/${MOD}`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json', 'x-huddle-guest': '1', ...(author ? { 'x-canvas-author': author } : {}) },
+          body: JSON.stringify({ source: 'export const v = 4;' }),
+        }),
+      );
+    expect((await marked()).status).toBe(200);
+    expect((await marked('u_member')).status).toBe(200);
+    expect(authors).toEqual([HUDDLE_AUTHOR, HUDDLE_AUTHOR]);
   });
 });
 

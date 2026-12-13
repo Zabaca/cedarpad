@@ -99,6 +99,9 @@ export const ComponentCatalogEntry = z.object({
   name: z.string().min(1),
   description: z.string(),
   tier: ComponentTierLabel,
+  /** Set when the current version was written by someone who is not a member
+   *  (`shared/guest-author.ts`): the Component is held until a member approves it. */
+  heldBy: z.string().min(1).optional(),
 });
 export type ComponentCatalogEntry = z.infer<typeof ComponentCatalogEntry>;
 

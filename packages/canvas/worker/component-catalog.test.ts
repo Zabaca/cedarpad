@@ -77,3 +77,20 @@ describe('the component catalog', () => {
     ]);
   });
 });
+
+describe('the catalog says which Components are held', () => {
+  test("an own Component a guest wrote carries its author's mark; a member's carries none", async () => {
+    const records = memRecordStore();
+    const put = (name: string, updatedBy: string | null) =>
+      records.put({ workspaceId: WS, canvasId: CV, name, kind: 'component', source: 'export default () => null;', updatedBy });
+    await put('ByGuest', 'guest:0123456789ab');
+    await put('ByMember', 'u_ada');
+    await put('ByNobody', null);
+
+    expect(await componentCatalog(records, { workspaceId: WS, canvasId: CV }, [])).toEqual([
+      { name: 'ByGuest', description: '', tier: 'own', heldBy: 'guest:0123456789ab' },
+      { name: 'ByMember', description: '', tier: 'own' },
+      { name: 'ByNobody', description: '', tier: 'own' },
+    ]);
+  });
+});

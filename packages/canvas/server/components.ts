@@ -30,6 +30,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameS
 import { fileURLToPath } from 'node:url';
 import { assertDataFileName, assertDataFileSource, COMPONENT_NAME_RE } from '../shared/bridge-wire.ts';
 import { leadingComment } from '../shared/component-description.ts';
+import { describeOutsideAuthor } from '../shared/guest-author.ts';
 import type { ComponentCatalogEntry, ComponentTier, ComponentVersion } from '../shared/platform-rpc.ts';
 import type { PlatformRpc } from './platform-rpc-client.ts';
 import { loadWebPocEnv, platformRpcFromEnv } from './platform-rpc-env.ts';
@@ -49,6 +50,9 @@ function ownDir(canvasId: string = DEFAULT_CANVAS_ID): string {
   if (!CANVAS_ID.test(canvasId)) throw new Error(`invalid canvas id "${canvasId}"`);
   return `${SRC}canvas-${canvasId}/components/`;
 }
+/** The same directory, for the one caller outside this module that must tell an own-tier file
+ *  from a shared or platform one by its path (`component-commands.ts`). */
+export const ownComponentDir = ownDir;
 
 function fileIn(dir: string, module: string): string {
   if (!NAME.test(module)) throw new Error(`invalid component name "${module}" — use letters/digits/_/- and no extension`);
@@ -196,6 +200,25 @@ export async function listComponentDetails(
     return { name, description, tier: dir === own ? 'own' : dir === SHARED_DIR ? 'shared' : 'base' };
   });
 }
+
+/**
+ * The mark of the non-member whose version of `module` no member has approved yet
+ * (shared/guest-author.ts), when it is this canvas's own Component; else null. The store's
+ * answer: with no edge in front of this process there are no guests and nothing is held.
+ */
+export async function heldAuthorOf(
+  module: string,
+  canvasId: string = DEFAULT_CANVAS_ID,
+  records: ComponentRecords | null = componentRecordStore,
+): Promise<string | null> {
+  if (!records) return null;
+  return (await records.list(canvasId)).find((c) => c.name === module && c.tier === 'own')?.heldBy ?? null;
+}
+
+/** What a member's edit of a held Component is told. An edit keeps the rest of the text, so it
+ *  would hand a member's name to code no member has approved: approving is the way to do that. */
+export const heldEditRefusal = (module: string, by: string): string =>
+  `${module} was written by ${describeOutsideAuthor(by)} and is waiting for a member's approval, so it cannot be edited in place. A member approves it on the canvas first, or write_component replaces it whole.`;
 
 /**
  * True when the module IS the workspace's shared source — which the Record decides, not the

@@ -1,0 +1,346 @@
+// A Component a guest wrote does not reach a member's browser as code (canvas ADR-0015: a
+// guest is invited to one canvas, and the pad that imports a Component carries the member's
+// whole session). These pin the edge's half: which requests are answered with the stand-in,
+// what the stand-in is, and what lifts the hold.
+
+import { describe, expect, test } from 'bun:test';
+import { readdirSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+import { createClient } from '@libsql/client';
+import { makeDb } from '../web-poc/lib/db/index.ts';
+import * as canvasRegistry from '../web-poc/lib/db/queries/canvases.ts';
+import { addWorkspaceMember, createWorkspace } from '../web-poc/lib/db/queries/workspaces.ts';
+import { user } from '../web-poc/lib/db/schema.ts';
+import { HUDDLE_AUTHOR } from '../shared/guest-author.ts';
+import { PlatformRpcRequest } from '../shared/platform-rpc.ts';
+import { componentStore } from './component-store.ts';
+import { handleComponentApprove, heldModuleSource, parseApprovePath, parseOwnComponentPath, serveHeldComponent } from './held-components.ts';
+import { d1RecordStore, memRecordStore, type RecordStore } from './record-store.ts';
+
+const WS = 'ws_1';
+const CV = 'cv_1';
+const GUEST = 'guest:0123456789ab';
+const GUEST_SOURCE = 'export default function Card() { return "written by a guest" }\n';
+const LATER_GUEST_SOURCE = 'export default function Card() { return "a later guest edit" }\n';
+const MEMBER_SOURCE = 'export default function Card() { return "written by a member" }\n';
+const url = (module = 'Card') => `/src/canvas-${CV}/components/${module}.tsx`;
+
+async function setup(author: string | null = GUEST) {
+  const records = memRecordStore();
+  const store = componentStore(records);
+  await store.write({ workspaceId: WS, canvasId: CV, name: 'Card', source: GUEST_SOURCE, userId: author });
+  return { records, store, serve: (pathname: string, workspaceId = WS) => serveHeldComponent(() => records, workspaceId, pathname) };
+}
+
+describe("a member's request for a Component a guest wrote", () => {
+  test('is answered with a stand-in module that carries none of the source', async () => {
+    const { serve } = await setup();
+    const res = await serve(url());
+    expect(res).not.toBeNull();
+    expect(res!.headers.get('content-type')).toContain('text/javascript');
+    expect(res!.headers.get('cache-control')).toBe('no-store');
+    const body = await res!.text();
+    expect(res!.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(body).toBe(heldModuleSource({ canvasId: CV, module: 'Card', by: GUEST, rev: 1 }));
+    expect(body).toContain("from '/src/held-component.tsx'");
+    expect(body).not.toContain('written by a guest');
+  });
+
+  // The stand-in is the one thing a member's browser runs for a held Component, and the
+  // author column is the one value in it that did not come from the edge's own parsing. So
+  // it goes in as data: a JSON literal, nothing of it a statement, and no `<` in the text.
+  test('whatever the author column holds, the stand-in is one call with one JSON literal', async () => {
+    const by = 'guest:"});globalThis.ran=1;({"x":"</script><img src=x onerror=1>\u2028';
+    const { serve } = await setup(by);
+    const body = await (await serve(url()))!.text();
+    expect(body).not.toContain('<');
+    const lines = body.trimEnd().split('\n');
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toBe("import { heldStub } from '/src/held-component.tsx';");
+    const literal = /^export default heldStub\((.*)\);$/.exec(lines[1] as string)?.[1] as string;
+    expect(JSON.parse(literal)).toEqual({ module: 'Card', canvasId: CV, by, rev: 1 });
+    // Run it as the module it is, with a recording heldStub: one call, and nothing else ran.
+    const calls: unknown[] = [];
+    const scope = { ran: 0 };
+    new Function('heldStub', 'globalThis', lines[1]!.replace('export default ', ''))((info: unknown) => calls.push(info), scope);
+    expect(calls).toEqual([{ module: 'Card', canvasId: CV, by, rev: 1 }]);
+    expect(scope.ran).toBe(0);
+  });
+
+  test('the voice agent is held the same way: anyone in a huddle can ask it for a component', async () => {
+    const { serve } = await setup(HUDDLE_AUTHOR);
+    expect(await serve(url())).not.toBeNull();
+  });
+
+  test('a Component a member wrote, or one with no recorded author, goes to the container as before', async () => {
+    for (const author of ['u_ada', null]) {
+      const { serve } = await setup(author);
+      expect(await serve(url())).toBeNull();
+    }
+  });
+
+  test('only that Component, on that canvas, in that workspace', async () => {
+    const { serve } = await setup();
+    expect(await serve(url('Other'))).toBeNull();
+    expect(await serve('/src/canvas-cv_2/components/Card.tsx')).toBeNull();
+    expect(await serve(url(), 'ws_2')).toBeNull();
+    expect(await serve('/shared/components/Card.tsx')).toBeNull();
+    expect(await serve('/src/canvas-components/Card.tsx')).toBeNull();
+    expect(await serve('/src/App.tsx')).toBeNull();
+  });
+
+  // The dev server accepts more than one spelling of a file's path. None of them may be a way
+  // to the code: a path that could name the module is judged as naming it.
+  test.each([
+    [`/src/canvas-${CV}/components/Card.tsx`],
+    [`/src/canvas-${CV}/components/Card`],
+    [`/src/canvas-${CV}/components/Card.jsx`],
+    [`/src/canvas-${CV}/components/Car%64.tsx`],
+    [`/src//canvas-${CV}//components//Card.tsx`],
+    [`/@fs/app/agent-canvas/packages/canvas/src/canvas-${CV}/components/Card.tsx`],
+    [`/src/canvas-${CV}%2Fcomponents%2FCard.tsx`],
+  ])('%s is held too', async (pathname) => {
+    const { serve } = await setup();
+    expect(await serve(pathname)).not.toBeNull();
+  });
+
+  test('a store that cannot answer is an error, never a pass', async () => {
+    const failing = () => {
+      throw new Error('d1 unavailable');
+    };
+    await expect(serveHeldComponent(failing as never, WS, url())).rejects.toThrow('d1 unavailable');
+  });
+});
+
+describe('what lifts the hold', () => {
+  test("a member's approval: the same source, now by the member, with the guest's version still in the history", async () => {
+    const { store, serve } = await setup();
+    const key = { workspaceId: WS, canvasId: CV, name: 'Card' };
+    expect(await store.held(key)).toEqual({ by: GUEST, rev: 1 });
+    const approved = await store.approve({ ...key, rev: 1, userId: 'u_ada' });
+    expect(approved).toEqual({ rev: 2 });
+    expect(await store.held(key)).toBeNull();
+    expect(await store.read(key)).toBe(GUEST_SOURCE);
+    expect((await store.history(key)).map((v) => v.createdBy)).toEqual(['u_ada', GUEST]);
+    expect(await serve(url())).toBeNull();
+  });
+
+  test('approving what is not held writes nothing', async () => {
+    const { store } = await setup('u_ada');
+    const key = { workspaceId: WS, canvasId: CV, name: 'Card' };
+    expect(await store.approve({ ...key, rev: 1, userId: 'u_kim' })).toEqual({ refused: 'not_held' });
+    expect(await store.approve({ ...key, name: 'Absent', rev: 1, userId: 'u_kim' })).toEqual({ refused: 'not_held' });
+    expect(await store.history(key)).toHaveLength(1);
+  });
+
+  // An approval is of ONE version: the one the member's page was shown the placeholder for.
+  test('an approval names the version it is for: a guest edit since then is not approved by it', async () => {
+    const { store, serve } = await setup();
+    const key = { workspaceId: WS, canvasId: CV, name: 'Card' };
+    await store.write({ ...key, source: LATER_GUEST_SOURCE, userId: GUEST });
+    expect(await store.approve({ ...key, rev: 1, userId: 'u_ada' })).toEqual({ refused: 'changed' });
+    expect(await store.held(key)).toEqual({ by: GUEST, rev: 2 });
+    expect((await store.history(key)).map((v) => v.createdBy)).toEqual([GUEST, GUEST]);
+    expect(await serve(url())).not.toBeNull();
+  });
+
+  test('a guest edit that lands while the approval is being made is not carried along', async () => {
+    const records = memRecordStore();
+    // The guest's write lands after the approval has read the Record and before it changes it.
+    const racing: RecordStore = {
+      ...records,
+      get: async (k) => {
+        const row = await records.get(k);
+        await records.put({ ...k, kind: 'component', source: LATER_GUEST_SOURCE, updatedBy: GUEST });
+        return row;
+      },
+    };
+    const key = { workspaceId: WS, canvasId: CV, name: 'Card' };
+    await componentStore(records).write({ ...key, source: GUEST_SOURCE, userId: GUEST });
+    expect(await componentStore(racing).approve({ ...key, rev: 1, userId: 'u_ada' })).toEqual({ refused: 'changed' });
+    expect(await componentStore(records).held(key)).toEqual({ by: GUEST, rev: 2 });
+    expect(await componentStore(records).read(key)).toBe(LATER_GUEST_SOURCE);
+  });
+
+  test('a guest edit after an approval is held again, and the approval does not cover it', async () => {
+    const { store, serve } = await setup();
+    const key = { workspaceId: WS, canvasId: CV, name: 'Card' };
+    expect(await store.approve({ ...key, rev: 1, userId: 'u_ada' })).toEqual({ rev: 2 });
+    expect(await serve(url())).toBeNull();
+    await store.write({ ...key, source: LATER_GUEST_SOURCE, userId: GUEST });
+    expect(await store.held(key)).toEqual({ by: GUEST, rev: 3 });
+    const stub = await (await serve(url()))!.text();
+    expect(stub).toContain('"rev":3');
+    expect(stub).not.toContain('later');
+    // Approving again with the version already approved does nothing.
+    expect(await store.approve({ ...key, rev: 2, userId: 'u_ada' })).toEqual({ refused: 'changed' });
+    expect(await store.held(key)).toEqual({ by: GUEST, rev: 3 });
+  });
+
+  test('only a member approves: a guest or huddle mark as the approver is refused and writes nothing', async () => {
+    const { store } = await setup();
+    const key = { workspaceId: WS, canvasId: CV, name: 'Card' };
+    for (const approver of [GUEST, 'guest:unknown', HUDDLE_AUTHOR]) {
+      await expect(store.approve({ ...key, rev: 1, userId: approver })).rejects.toThrow('only a member can approve');
+    }
+    expect(await store.held(key)).toEqual({ by: GUEST, rev: 1 });
+    expect(await store.history(key)).toHaveLength(1);
+  });
+
+  test('a member writing it again, and a guest writing over a member holds it again', async () => {
+    const { store } = await setup();
+    const key = { workspaceId: WS, canvasId: CV, name: 'Card' };
+    await store.write({ ...key, source: MEMBER_SOURCE, userId: 'u_ada' });
+    expect(await store.held(key)).toBeNull();
+    await store.write({ ...key, source: GUEST_SOURCE, userId: GUEST });
+    expect(await store.held(key)).toEqual({ by: GUEST, rev: 3 });
+  });
+
+  test('a guest restoring an earlier version is still a guest writing', async () => {
+    const { store } = await setup('u_ada');
+    const key = { workspaceId: WS, canvasId: CV, name: 'Card' };
+    await store.restore({ ...key, version: 1, userId: GUEST });
+    expect(await store.held(key)).toEqual({ by: GUEST, rev: 2 });
+  });
+
+  // Bringing a text back is not approving it: whoever asks, a version a guest wrote comes
+  // back as the guest's, and a member's version comes back as whoever restored it.
+  test('a member restoring a version a guest wrote brings it back held', async () => {
+    const { store, serve } = await setup();
+    const key = { workspaceId: WS, canvasId: CV, name: 'Card' };
+    await store.write({ ...key, source: MEMBER_SOURCE, userId: 'u_ada' });
+    expect(await serve(url())).toBeNull();
+    expect(await store.restore({ ...key, version: 1, userId: 'u_ada' })).toEqual({ rev: 3 });
+    expect(await store.read(key)).toBe(GUEST_SOURCE);
+    expect(await store.held(key)).toEqual({ by: GUEST, rev: 3 });
+    expect(await serve(url())).not.toBeNull();
+    // The version a member approved is a member's, and restoring THAT is not held.
+    expect(await store.approve({ ...key, rev: 3, userId: 'u_ada' })).toEqual({ rev: 4 });
+    await store.write({ ...key, source: MEMBER_SOURCE, userId: 'u_ada' });
+    expect(await store.restore({ ...key, version: 4, userId: 'u_kim' })).toEqual({ rev: 6 });
+    expect(await store.held(key)).toBeNull();
+    expect((await store.history(key)).map((v) => v.createdBy)).toEqual(['u_kim', 'u_ada', 'u_ada', GUEST, 'u_ada', GUEST]);
+  });
+
+  test('a held Component cannot be promoted into the shared library', async () => {
+    const { store } = await setup();
+    await expect(store.promote({ workspaceId: WS, canvasId: CV, name: 'Card', userId: 'u_ada' })).rejects.toThrow(/no member has approved/);
+    expect(await store.read({ workspaceId: WS, canvasId: null, name: 'Card' })).toBeNull();
+  });
+});
+
+// The approval door itself, against a real platform data layer built from the migrations: who
+// may approve is decided here from the verified session's user, not from who is shown a button.
+describe('the approval route', () => {
+  const MIGRATIONS_DIR = fileURLToPath(new URL('../web-poc/lib/db/migrations', import.meta.url));
+  async function freshDb() {
+    const client = createClient({ url: ':memory:' });
+    for (const f of readdirSync(MIGRATIONS_DIR).filter((n) => n.endsWith('.sql')).sort()) {
+      for (const part of readFileSync(`${MIGRATIONS_DIR}/${f}`, 'utf8').split('--> statement-breakpoint')) {
+        const stmt = part.split('\n').filter((l) => !l.trim().startsWith('--')).join('\n').trim();
+        if (stmt) await client.execute(stmt);
+      }
+    }
+    return makeDb(client);
+  }
+
+  /** A workspace with an owner and a member, a canvas in it holding a guest's Card, and an
+   *  account that belongs to neither. */
+  async function world() {
+    const db = await freshDb();
+    for (const id of ['u_owner', 'u_member', 'u_stranger']) await db.insert(user).values({ id, name: id, email: `${id}@example.com` });
+    const workspaceId = (await createWorkspace(db, { name: 'W', ownerUserId: 'u_owner' })).id;
+    await addWorkspaceMember(db, { workspaceId, userId: 'u_member' });
+    const canvasId = (await canvasRegistry.create(db, { workspaceId, name: 'Invited', createdBy: 'u_owner' })).id;
+    const store = componentStore(d1RecordStore(db));
+    const key = { workspaceId, canvasId, name: 'Card' };
+    await store.write({ ...key, source: GUEST_SOURCE, userId: GUEST });
+    const approve = (userId: string, body: unknown = { rev: 1 }, method = 'POST') =>
+      handleComponentApprove(
+        new Request('https://app.cedarpad.com/api/components/Card/approve', { method, ...(method === 'POST' ? { body: JSON.stringify(body) } : {}) }),
+        db,
+        { id: userId },
+        workspaceId,
+        canvasId,
+        'Card',
+      );
+    return { store, key, approve };
+  }
+
+  test('a member of the workspace approves the version they name', async () => {
+    const { store, key, approve } = await world();
+    const res = await approve('u_member');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, rev: 2 });
+    expect(await store.held(key)).toBeNull();
+    expect(await store.read(key)).toBe(GUEST_SOURCE);
+    expect((await store.history(key)).map((v) => v.createdBy)).toEqual(['u_member', GUEST]);
+  });
+
+  test('a signed-in account that is not a member of the workspace is told the canvas does not exist', async () => {
+    const { store, key, approve } = await world();
+    const res = await approve('u_stranger');
+    expect(res.status).toBe(404);
+    expect(await store.held(key)).toEqual({ by: GUEST, rev: 1 });
+    expect(await store.history(key)).toHaveLength(1);
+  });
+
+  test('no version named, or not a POST: refused, nothing written', async () => {
+    const { store, key, approve } = await world();
+    for (const body of [{}, { rev: '1' }, { rev: 0 }, { rev: 1.5 }, null]) expect((await approve('u_member', body)).status).toBe(400);
+    expect((await approve('u_member', undefined, 'GET')).status).toBe(405);
+    expect(await store.held(key)).toEqual({ by: GUEST, rev: 1 });
+  });
+
+  test('the version the member was shown is the only one approved: after a guest edit it is a 409', async () => {
+    const { store, key, approve } = await world();
+    await store.write({ ...key, source: LATER_GUEST_SOURCE, userId: GUEST });
+    const res = await approve('u_member', { rev: 1 });
+    expect(res.status).toBe(409);
+    expect(await store.held(key)).toEqual({ by: GUEST, rev: 2 });
+    // Shown the current one, the member can approve that.
+    expect((await approve('u_member', { rev: 2 })).status).toBe(200);
+    expect(await store.read(key)).toBe(LATER_GUEST_SOURCE);
+  });
+
+  test('a guest edit after the approval is held again', async () => {
+    const { store, key, approve } = await world();
+    expect((await approve('u_owner')).status).toBe(200);
+    await store.write({ ...key, source: LATER_GUEST_SOURCE, userId: GUEST });
+    expect(await store.held(key)).toEqual({ by: GUEST, rev: 3 });
+    expect((await approve('u_owner', { rev: 2 })).status).toBe(409);
+    expect(await store.held(key)).toEqual({ by: GUEST, rev: 3 });
+  });
+
+  test('approving what a member wrote is a 409 and writes nothing', async () => {
+    const { store, key, approve } = await world();
+    await store.write({ ...key, source: MEMBER_SOURCE, userId: 'u_owner' });
+    expect((await approve('u_member', { rev: 2 })).status).toBe(409);
+    expect(await store.history(key)).toHaveLength(2);
+  });
+
+  // The container holds a workspace bearer and serves a guest's turn. Its door into the
+  // platform is the RPC, a closed list of verbs: approving is not one of them.
+  test("the container's door has no verb that approves", () => {
+    for (const op of ['component.approve', 'component.reattribute', 'component.unhold']) {
+      expect(PlatformRpcRequest.safeParse({ op, input: { workspaceId: WS, canvasId: CV, name: 'Card', rev: 1, userId: 'u_ada' } }).success).toBe(false);
+    }
+  });
+});
+
+describe('the paths', () => {
+  test('an own-tier component path names its canvas and module', () => {
+    expect(parseOwnComponentPath('/src/canvas-default/components/KpiCard.tsx')).toEqual({ canvasId: 'default', module: 'KpiCard' });
+    expect(parseOwnComponentPath('/src/canvas-cv_1/components/sales.json')).toEqual({ canvasId: 'cv_1', module: 'sales' });
+    expect(parseOwnComponentPath('/src/canvas-components/KpiCard.tsx')).toBeNull();
+    expect(parseOwnComponentPath('/src/canvas-cv_1/components/a/b.tsx')).toBeNull();
+    expect(parseOwnComponentPath('/src/canvas-cv_1/components/%E0%A4%A.tsx')).toBeNull();
+  });
+
+  test('the approve route is two segments, so no guest route pattern matches it', () => {
+    expect(parseApprovePath('/api/components/KpiCard/approve')).toBe('KpiCard');
+    expect(parseApprovePath('/api/components/approve')).toBeNull();
+    expect(parseApprovePath('/api/components/KpiCard')).toBeNull();
+  });
+});
