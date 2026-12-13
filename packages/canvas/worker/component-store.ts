@@ -22,11 +22,11 @@ export interface ComponentStore {
    *  an empty source: a Component write that cannot be persisted must FAIL, never lie.
    *
    *  Over a HELD Component (see `held`) it throws `HeldComponentError` unless the writer is
-   *  itself a non-member (their write stays held) or `person` is set: a signed-in member's own
-   *  request, replacing the text whole. An agent's write is never that, whoever's turn it is:
-   *  an agent that has read the held text can write it back, and saving that under a member's
-   *  name would be an approval nobody gave. */
-  write(input: ComponentKey & { source: string; userId: string | null; person?: boolean }): Promise<{ rev: number }>;
+   *  itself a non-member (their write stays held). No other write takes a held Component,
+   *  whoever it is by and whichever door it came through: a writer that has read the held
+   *  text can write it back, and saving that under a member's name would be an approval
+   *  nobody gave. The hold lifts by `approve`, or by `restore` of a version a member wrote. */
+  write(input: ComponentKey & { source: string; userId: string | null }): Promise<{ rev: number }>;
   /** A Component's current source, or null when that tier holds none. */
   read(key: ComponentKey): Promise<string | null>;
   /** Every version of a Component, newest first; empty when it has none. Answers for a
@@ -79,8 +79,9 @@ export function assertComponentName(name: string): void {
   }
 }
 
-/** A write over a held Component that only a member's approval, or a member's own whole
- *  rewrite, may make. A refusal with a reason to read, not a store failure to retry. */
+/** A write over a held Component, which no write may make: the hold lifts by a member's
+ *  approval or by restoring a version a member wrote. A refusal with a reason to read, not a
+ *  store failure to retry. */
 export class HeldComponentError extends Error {
   constructor(name: string, by: string) {
     super(
@@ -92,10 +93,10 @@ export class HeldComponentError extends Error {
 
 export function componentStore(records: RecordStore): ComponentStore {
   return {
-    write: async ({ source, userId, person, ...key }) => {
+    write: async ({ source, userId, ...key }) => {
       assertComponentName(key.name);
       if (typeof source !== 'string' || source.trim().length === 0) throw new Error('source must be non-empty');
-      if (!person && !isOutsideAuthor(userId)) {
+      if (!isOutsideAuthor(userId)) {
         const head = await records.head(key);
         if (head?.kind === 'component' && isOutsideAuthor(head.updatedBy)) throw new HeldComponentError(key.name, head.updatedBy);
       }

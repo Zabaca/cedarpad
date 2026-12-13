@@ -19,14 +19,13 @@ import {
   DataWriteOutput,
   HOLDS_GUEST_WRITES_HEADER,
   PLATFORM_RPC_PATH,
-  PlatformRpcRequest,
   SkillListOutput,
   SkillWriteOutput,
   platformRpcToken,
 } from '../shared/platform-rpc.ts';
 import { workspaceKey } from '../shared/workspace-key.ts';
 import { componentStore } from './component-store.ts';
-import { handlePlatformRpc } from './platform-rpc.ts';
+import { GUEST_SAVE_DURING_UPDATE, handlePlatformRpc } from './platform-rpc.ts';
 import { d1RecordStore } from './record-store.ts';
 import { d1SkillFileStore } from './skill-file-store.ts';
 
@@ -919,7 +918,7 @@ describe('platform RPC: held Components', () => {
   const heldBy = async (db: Awaited<ReturnType<typeof freshDb>>, canvasId: string) =>
     (await componentStore(d1RecordStore(db)).held({ workspaceId: 'ws_a', canvasId, name: 'Card' }))?.by ?? null;
 
-  test("an agent's write over a held Component is a 409 with what a person can do; a member's own request takes it", async () => {
+  test("a write over a held Component is a 409 with what a person can do, whatever it claims", async () => {
     const db = await freshDb();
     const canvasId = await registerCanvas(db, 'ws_a');
     expect((await call(db, write(canvasId, GUEST))).status).toBe(200);
@@ -933,13 +932,22 @@ describe('platform RPC: held Components', () => {
     }
     expect(await heldBy(db, canvasId)).toBe(GUEST);
 
-    expect((await call(db, write(canvasId, 'u_1', { person: true }))).status).toBe(200);
-    expect(await heldBy(db, canvasId)).toBeNull();
+    // A container cannot say "this one is a person's": there is no such field, and one sent
+    // anyway changes nothing.
+    expect((await call(db, write(canvasId, 'u_1', { person: true }))).status).toBe(409);
+    expect(await heldBy(db, canvasId)).toBe(GUEST);
   });
 
-  test('the container says so, not the edge: `person` is part of the contract and nothing else is taken for it', () => {
-    expect(PlatformRpcRequest.safeParse(write('cv', 'u_1', { person: 'yes' })).success).toBe(false);
-    expect(PlatformRpcRequest.safeParse(write('cv', 'u_1', { person: true })).success).toBe(true);
+  test('over a held Component, a restore of a version a member wrote is what a container can ask for', async () => {
+    const db = await freshDb();
+    const canvasId = await registerCanvas(db, 'ws_a');
+    expect((await call(db, write(canvasId, 'u_1'))).status).toBe(200); // v1, a member's
+    expect((await call(db, write(canvasId, GUEST))).status).toBe(200); // v2, held
+    const restore = (version: number) => ({ op: 'component.restore' as const, input: { workspaceId: 'ws_a', canvasId, tier: 'own', userId: 'u_1', name: 'Card', version } });
+    expect((await call(db, restore(2))).status).toBe(200); // the guest's version: comes back held
+    expect(await heldBy(db, canvasId)).toBe(GUEST);
+    expect((await call(db, restore(1))).status).toBe(200);
+    expect(await heldBy(db, canvasId)).toBeNull();
   });
 
   describe('a container from before 0.5.5 (it does not say it holds what a guest writes)', () => {
@@ -949,9 +957,23 @@ describe('platform RPC: held Components', () => {
     test("a write that carries a guest's mark is refused: it would land held, in a container that would still import it", async () => {
       const db = await freshDb();
       const canvasId = await registerCanvas(db, 'ws_a');
-      const res = await call(db, write(canvasId, GUEST), false);
+      const warned: string[] = [];
+      const realWarn = console.warn;
+      console.warn = (...args: unknown[]) => void warned.push(args.join(' '));
+      const res = await call(db, write(canvasId, GUEST), false).finally(() => {
+        console.warn = realWarn;
+      });
       expect(res.status).toBe(409);
-      expect(((await res.json()) as { error: string }).error).toContain('being updated');
+      // Whoever runs the release sees which workspace's container is behind, and nothing of
+      // what was being saved.
+      expect(warned).toHaveLength(1);
+      expect(warned[0]).toContain('workspace ws_a');
+      expect(warned[0]).not.toContain('export default');
+      // The answer is true however long it lasts: it promises no time, and says who to tell.
+      const reason = ((await res.json()) as { error: string }).error;
+      expect(reason).toBe(GUEST_SAVE_DURING_UPDATE);
+      expect(reason).toContain("if this lasts, tell the workspace's owner");
+      expect(reason).not.toMatch(/minute/);
       expect(await componentStore(d1RecordStore(db)).read({ workspaceId: 'ws_a', canvasId, name: 'Card' })).toBeNull();
     });
 

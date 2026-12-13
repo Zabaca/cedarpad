@@ -63,9 +63,9 @@ export const HUDDLE_AGENT_TOKEN_HEADER = 'x-huddle-agent-token';
 export const LIVEKIT_URL_HEADER = 'x-livekit-url';
 /** Stamped by the edge on a bridge call it makes for an AGENT a member connected from outside
  *  (the MCP door, worker/mcp-server.ts). Such a call carries the member's id as its author,
- *  like the member's own request does, and this is what tells the two apart: only a member's
- *  own request may replace a held Component whole or read its source (shared/guest-author.ts).
- *  It only ever narrows, so nothing is gained by sending it from outside. */
+ *  like the member's own request does, and this is what tells the two apart: an agent is not
+ *  shown the source of a held Component (shared/guest-author.ts). It only ever narrows, so
+ *  nothing is gained by sending it from outside. */
 export const AGENT_CALL_HEADER = 'x-canvas-agent';
 /** What the edge puts on a bridge call it makes for a member's outside agent: whose Records
  *  the call lands, and that an agent is the caller. One function, so the side that stamps and

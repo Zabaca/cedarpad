@@ -79,24 +79,24 @@ session, which reaches more than the one canvas the guest was invited to. So a c
 current version a guest wrote (or the huddle's voice agent once a guest has been in the room,
 since it cannot tell whose voice asked) is **held**: guests are served it as before, a member
 is served a placeholder naming who wrote it, and the server does not import it, until a member
-approves it, replaces it themselves, or restores a version a member wrote.
+approves it or restores a version a member wrote.
 
 - **Decided at the edge**, like every guest rule here: it is the one door every module request
   passes and the only side that knows whether the request is a member's.
 - **Approval is a member's act**: an edge route no guest allowlist reaches, no agent has a
   tool for and the container has no verb for. An approved component runs like any member's.
-- **No agent lifts the hold.** An agent that has read a guest's text can write it back, so an
-  agent's write over a held component is refused on anyone's turn (in the canvas, through the
-  MCP door, by voice), and no agent but the guest's own is shown its source. A whole rewrite
-  takes it only as a signed-in member's own request. A conversation a guest has spoken in
-  stays a guest's, whoever sends into it next, for the same reason.
+- **No write lifts the hold.** A writer that has read a guest's text can write it back, so a
+  write over a held component is refused whoever it is by (an agent on anyone's turn, the MCP
+  door, the voice agent, a member's own save), and no agent but the guest's own is shown its
+  source. A conversation a guest has spoken in stays a guest's, whoever sends into it next,
+  for the same reason.
 - **A member reads before approving; an agent does not.** The placeholder shows the held
   version's source to a signed-in member as plain text, fetched from an edge route that
   answers only a member's own page, so the approval is not made blind. No agent is on the
   way to that text: the container has no such route.
 - **Approval is of one version.** The member approves the version their page was shown a
   placeholder for. A guest's edit before the approval lands makes it a refusal, and one after
-  it is held again, so what runs for members is always a text a member said yes to. The
+  it is held again, so what a member approves is always the text they were shown. The
   container writes the file again from the store before the approval is recorded, and the edge
   asks who wrote a module after the container has answered, so the file served and the
   version approved cannot disagree.
@@ -104,7 +104,10 @@ approves it, replaces it themselves, or restores a version a member wrote.
   a guest writes, the edge refuses it the component writes a guest could be behind
   (`worker/platform-rpc.ts`), so nothing a guest writes lands in a container that would not
   hold it.
-- **Not isolation.** Running every authored component in a frame of its own, with no session
-  and a narrow bridge to the pad, would remove the need to approve anything. It is a rebuild of
-  how components load and render, and it is the intended end state; the hold is what closes
-  the gap until then.
+- **Approval is full trust, not isolation.** An approved component runs for every member with
+  that member's own access, like one a member wrote, and code that runs with a member's access
+  can do what the member can, approving a later version included. So a member approves an
+  author as much as a text, and the card says so beside the button. Running every authored
+  component in a frame of its own, with no session and a narrow bridge to the pad, would
+  remove the need to approve anything. It is a rebuild of how components load and render, and
+  it is the intended end state; the hold is what closes the gap until then.

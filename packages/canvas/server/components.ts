@@ -106,11 +106,11 @@ export interface ComponentRecords {
  * "who changed this", and a placeholder there is a history that LOOKS attributed and is not.
  * `userId` is ATTRIBUTION — the edge decides permission itself.
  */
-export function componentRecordsOver(rpc: PlatformRpc, workspaceId: string, author: string | null, person = false): ComponentRecords {
+export function componentRecordsOver(rpc: PlatformRpc, workspaceId: string, author: string | null): ComponentRecords {
   const userId = author;
   return {
     write: async (tier, canvasId, module, source) =>
-      void (await rpc.componentWrite({ workspaceId, canvasId, tier, userId, name: module, source, ...(person ? { person: true } : {}) })),
+      void (await rpc.componentWrite({ workspaceId, canvasId, tier, userId, name: module, source })),
     read: (tier, canvasId, module) => rpc.componentRead({ workspaceId, canvasId, tier, name: module }),
     history: (tier, canvasId, module) => rpc.componentHistory({ workspaceId, canvasId, tier, name: module }),
     restore: (tier, canvasId, module, version) =>
@@ -133,12 +133,9 @@ const recordsDoor = (() => {
   return rpc ? { rpc, workspaceId: env.CANVAS_WORKSPACE || 'default' } : null;
 })();
 
-/** The env-wired store whose writes are attributed to `author`; null with no edge in front.
- *  `person`: the write is a signed-in member's own request and not an agent's, which is what
- *  lets a whole rewrite take a held Component (`worker/component-store.ts`). Only the bridge's
- *  own door can know that, so only it ever passes it. */
-export function componentRecordsFor(author: string | null, person = false): ComponentRecords | null {
-  return recordsDoor ? componentRecordsOver(recordsDoor.rpc, recordsDoor.workspaceId, author, person) : null;
+/** The env-wired store whose writes are attributed to `author`; null with no edge in front. */
+export function componentRecordsFor(author: string | null): ComponentRecords | null {
+  return recordsDoor ? componentRecordsOver(recordsDoor.rpc, recordsDoor.workspaceId, author) : null;
 }
 
 /**

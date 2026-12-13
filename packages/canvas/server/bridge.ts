@@ -57,7 +57,7 @@ import { MCP_TOKENS_HEADER, McpSelectionSchema, applyMcpSelection, decodeMcpToke
 import { adoptFromShared, promoteToShared } from './component-share-ops.ts';
 import { componentRecordsFor, editComponent, heldAuthorOf, heldReadRefusal, isShared, renderComponent, listComponentDetails, readComponent, writeComponent, writeDataFile } from './components.ts';
 import { readGuestCapabilities, type GuestCapabilities } from '../shared/guest-capabilities.ts';
-import { HUDDLE_AUTHOR, UNKNOWN_GUEST_AUTHOR, isGuestAuthor, isOutsideAuthor } from '../shared/guest-author.ts';
+import { HUDDLE_AUTHOR, UNKNOWN_GUEST_AUTHOR, isGuestAuthor } from '../shared/guest-author.ts';
 import { type TurnDeps, runTurn } from './turn.ts';
 import type { ChatFrame } from '../shared/chat-wire.ts';
 import { SkillName, UploadSkillInput } from '../shared/skills-wire.ts';
@@ -192,24 +192,6 @@ function guestMayWrite(caps: GuestCapabilities, path: string, method: string): b
  * loads. Default-deny like `guestMayWrite`: the three writes the worker's tools make are
  * listed, and the shared tier is refused where the module is known (the component PUT below).
  */
-/**
- * A signed-in member's own request, as far as this door can know: the edge stamped a member as
- * its author (it strips a client's copy and writes its own, on writes only), no guest stamp is
- * on it, and it did not come through an agent (the MCP door marks its calls; the voice worker
- * and a turn's tools carry no edge-stamped author at all). This is the only caller whose whole
- * rewrite may take a held Component (`worker/component-store.ts`).
- */
-function isPersonsOwn(req: Request): boolean {
-  const author = req.headers.get(CANVAS_AUTHOR_HEADER);
-  return (
-    !!author &&
-    !isOutsideAuthor(author) &&
-    !req.headers.has(GUEST_CANVAS_HEADER) &&
-    !req.headers.has(HUDDLE_GUEST_HEADER) &&
-    !req.headers.has(AGENT_CALL_HEADER)
-  );
-}
-
 function huddleGuestMayWrite(path: string, method: string): boolean {
   if (method === 'POST') return path === BRIDGE_ROUTES.shapesCreate || path === BRIDGE_ROUTES.componentsPlace;
   const source = /^\/api\/components\/([^/]+)$/.exec(path);
@@ -954,7 +936,7 @@ export async function handleRequest(req: Request): Promise<Response> {
       const parsed = WriteComponentBody.safeParse(await readBody(req));
       if (!parsed.success) return json({ error: wireError(parsed.error) }, 400);
       try {
-        await writeComponent(module, parsed.data.source, canvasId, authoredStores.components(authorOf(req), isPersonsOwn(req)));
+        await writeComponent(module, parsed.data.source, canvasId, authoredStores.components(authorOf(req)));
       } catch (e) {
         return json({ error: (e as Error).message }, 400);
       }

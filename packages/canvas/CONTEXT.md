@@ -823,20 +823,22 @@ and reconnect/resume are the sync protocol's job now, not ours. What remains our
   `call_component` imports nothing from a canvas's own library while that library holds one
   (`server/component-commands.ts`), and a held Component cannot be promoted. Guests are served
   the real module, so the people a link invited still see what they built, with a session that
-  reaches that canvas only. The hold lifts in three ways, each a PERSON's act or a member's
-  own text: a member approves it (`POST /api/components/:module/approve`, members only,
-  same-site JSON only, no agent tool and no platform RPC verb: that version's source put again
-  as that member, so the history shows who wrote it and who let it run); a signed-in member's
-  own request replaces it whole (`person` on the write, which only the bridge's door sets, for
-  a request the edge stamped a member on and that came through no agent); or a version a
-  member wrote is restored. No agent's write lifts it, on anyone's turn: a turn's
-  `write_component` and `edit_component`, the MCP door and the voice agent are refused over a
-  held Component, and no agent but a guest's own is shown its source or its leading comment,
-  because an agent that has read the text can write it back. A MEMBER reads it before
+  reaches that canvas only. The hold lifts in two ways: a member approves it
+  (`POST /api/components/:module/approve`, members only, same-site JSON only, no agent tool
+  and no platform RPC verb: that version's source put again as that member, so the history
+  shows who wrote it and who let it run), or a version a member wrote is restored. No WRITE
+  lifts it, whoever it is by and whichever door it comes through: a turn's `write_component`
+  and `edit_component`, the MCP door, the voice agent and a member's own save are all refused
+  over a held Component (`componentStore.write`), and no agent but a guest's own is shown its
+  source or its leading comment, because a writer that has read the text can write it back. A MEMBER reads it before
   approving, in the placeholder card: `GET /api/components/:module/held-source?rev=` is
   answered at the edge from the store, to a member's own page only, as `text/plain` with
   `nosniff`, and the card shows it as text in a read-only block (never rendered or imported),
-  with its size and the lines changed since the newest earlier version that ran for members. An approval is of ONE version,
+  with its size and the lines changed since the newest earlier version that ran for members.
+  **Approving is full trust, and the card says so:** an approved Component runs for every
+  member with that member's own access, exactly like one a member wrote, and code that runs
+  with a member's access can do what the member can, approving a later version included. So an
+  approval is of the author as much as of the text. An approval is of ONE version,
   the one the member's page was shown the placeholder for (the stand-in carries its `rev` and
   the approval names it back): if the Component has changed since, nothing is approved, and a
   guest's edit after an approval is held again. Before the approval is recorded the container

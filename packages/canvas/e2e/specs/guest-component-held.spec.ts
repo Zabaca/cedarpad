@@ -154,15 +154,18 @@ test('a guest-written component is a placeholder for a member until the member a
   await expect(held).toBeVisible({ timeout: 60_000 });
   await expect(member.locator('[data-probe]')).toHaveCount(0);
 
-  // The other way a person takes it: the member's own request replaces it whole with the
-  // member's text. What runs for the member is then what the member wrote.
+  // A save over it does not lift the hold, a member's own included: only an approval does, or
+  // bringing back a version a member wrote. The save is refused and the card stays.
   const own = await memberContext.request.put(`${EDGE_BASE_URL}/api/components/${module}`, {
     headers: { 'x-canvas-id': canvasId },
     data: { source: PROBE.replaceAll('probe:', 'probe-own:') },
   });
-  expect(own.ok()).toBeTruthy();
-  await expect(member.locator('[data-probe]')).toHaveText('probe-own:member-session', { timeout: 60_000 });
-  await expect(held).toHaveCount(0);
+  expect(own.status()).toBe(400);
+  expect(await own.text()).toContain('Approve button');
+  await member.reload();
+  await expect(held).toBeVisible({ timeout: 60_000 });
+  await expect(held).toContainText('version 4');
+  await expect(member.locator('[data-probe]')).toHaveCount(0);
 
   await memberContext.close();
   await guestContext.close();

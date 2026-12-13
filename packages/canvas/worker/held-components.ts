@@ -15,9 +15,8 @@
 //
 // A member can read the held version first, as text (`handleHeldSource`). The hold lifts when a
 // member approves the Component (`handleComponentApprove`, a member-attributed version of the
-// same source), when a signed-in member's own request replaces it whole, or
-// when a version a member wrote is restored. No agent's write lifts it
-// (`worker/component-store.ts`).
+// same source) or when a version a member wrote is restored. No write lifts it, a member's own
+// included (`worker/component-store.ts`).
 
 import { z } from 'zod';
 

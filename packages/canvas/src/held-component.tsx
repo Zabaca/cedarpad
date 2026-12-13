@@ -141,6 +141,11 @@ function HeldCode({ code, changes, onlyChanges }: { code: HeldSource; changes: D
   );
 }
 
+/** What approving is, said once, next to the button: the whole of the trust it gives. An
+ *  approved Component is not confined to this canvas or to this version. */
+export const APPROVE_MEANS =
+  'Approving runs this code for every member who opens the canvas, with that member\'s own access to cedarpad, and code a member has approved can approve its later versions by itself. Approve only code from someone you trust.';
+
 /** The placeholder for a placed instance: who wrote it, what approving means, the code to
  *  read first, one button. */
 export function HeldCard({
@@ -199,9 +204,8 @@ export function HeldCard({
         <b>{info.module}</b> (version {info.rev}) was written by {describeOutsideAuthor(info.by)}. It has not run in your browser.
       </span>
       <span style={{ color: 'var(--muted)' }}>
-        Approve it only if you trust whoever wrote it. Once approved it runs for every member who opens this canvas, with the
-        same access to cedarpad that the member has. You can read its code here first; the canvas agent is not shown it.
-        To drop it instead, delete this card, or ask the canvas agent to restore an earlier version that a member wrote.
+        You can read its code here first; the canvas agent is not shown it. To drop it instead, delete this card, or ask
+        the canvas agent to restore an earlier version that a member wrote.
       </span>
       {code ? (
         <>
@@ -230,6 +234,9 @@ export function HeldCard({
           {busy ? 'Approving…' : 'Approve and run'}
         </button>
       </div>
+      <span style={{ color: 'var(--muted)' }} data-approve-means="">
+        {APPROVE_MEANS}
+      </span>
       {error && <span style={{ color: 'var(--danger)' }}>{error}</span>}
     </div>
   );

@@ -126,10 +126,6 @@ export const ComponentWriteInput = z.object({
   userId: z.string().min(1).nullable(),
   name: ComponentName,
   source: z.string().refine((s) => s.trim().length > 0, 'source must be non-empty'),
-  /** The write is a signed-in member's own request (the edge stamped who, and it did not come
-   *  through an agent), replacing the text whole. The one write besides an approval that may
-   *  take a held Component (`worker/component-store.ts`); absent for every agent's. */
-  person: z.boolean().optional(),
 });
 export type ComponentWriteInput = z.infer<typeof ComponentWriteInput>;
 

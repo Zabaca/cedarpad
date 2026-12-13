@@ -122,7 +122,16 @@ const tierCanvas = (tier: 'own' | 'shared', canvasId: string): string | null => 
  * canvas that has a live link a guest can author through. Nothing lands, in the store or (the
  * store being written first) on that container's disk. A member's write is always attributed
  * and is not touched.
+ *
+ * A container that never says so stays refused for as long as it runs the older image: the
+ * default workspace's own sandbox until its deploy step has run, for one. So the answer does
+ * not promise a time, each refusal is logged with its workspace (and nothing else) for whoever
+ * runs the release to see which container has not been updated, and the release steps update
+ * every kind of container.
  */
+export const GUEST_SAVE_DURING_UPDATE =
+  "this workspace is being updated, so this component cannot be saved right now; if this lasts, tell the workspace's owner";
+
 async function guestWriteFromOlderContainer(
   request: Request,
   db: Database,
@@ -138,7 +147,8 @@ async function guestWriteFromOlderContainer(
         (l) => l.workspaceId === workspaceId && l.revokedAt === null && (l.guestChat || l.guestEditSource || l.guestHuddle),
       ));
   if (!couldBeAGuests) return null;
-  return Response.json({ error: 'this workspace is being updated and cannot save this component yet; try again in a few minutes' }, { status: 409 });
+  console.warn(`[platform-rpc] component save refused: the container of workspace ${workspaceId} has not said it holds guest writes (it runs an older image)`);
+  return Response.json({ error: GUEST_SAVE_DURING_UPDATE }, { status: 409 });
 }
 
 /** `POST /api/platform-rpc` — the named operations, nothing else. */
@@ -158,7 +168,7 @@ export async function handlePlatformRpc(request: Request, env: PlatformRpcEnv, d
   // rule and the non-empty rule are IN the contract, so a bad payload is a 400 here and never
   // something the store has to be trusted to catch. What is left is ownership, then the write.
   if (parsed.data.op === 'component.write') {
-    const { workspaceId, canvasId, tier, userId, name, source, person } = parsed.data.input;
+    const { workspaceId, canvasId, tier, userId, name, source } = parsed.data.input;
     if (!(await canvasBelongsToWorkspace(deps.db, workspaceId, canvasId))) {
       return Response.json({ error: 'forbidden' }, { status: 403 });
     }
@@ -174,7 +184,6 @@ export async function handlePlatformRpc(request: Request, env: PlatformRpcEnv, d
         name,
         source,
         userId,
-        person,
       });
       return Response.json({ rev } satisfies ComponentWriteOutput);
     } catch (err) {

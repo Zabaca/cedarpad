@@ -24,7 +24,7 @@ const Env = z.object({
   HELD_CHAT_CANVAS: z.string().min(1),
   HELD_VOICE_CANVAS: z.string().min(1),
   HELD_MEMBER_CANVAS: z.string().min(1),
-  HELD_PERSON_CANVAS: z.string().min(1),
+  HELD_RESTORE_CANVAS: z.string().min(1),
   HELD_BURST_CANVAS: z.string().min(1),
   HELD_GUEST_AUTHOR: z.string().min(1),
 });
@@ -100,13 +100,19 @@ if (env.HELD_PHASE === 'held') {
   out.memberWrite = await control.call('write_component', { module: 'ByMember', source: source('ByMember') });
   out.memberCall = await control.placeAndCall('ByMember');
 
-  // The one whole rewrite that takes a held Component: a signed-in member's own request on
-  // the bridge's door, not an agent's. A guest's turn writes a module; the member's own PUT
-  // replaces it; a member's turn then imports and runs the MEMBER's text.
-  out.personGuestWrite = await guestTurn(env.HELD_PERSON_CANVAS).call('write_component', { module: 'Taken', source: source('PersonGuest') });
-  out.personAgentPut = await door(env.HELD_PERSON_CANVAS, 'PUT', '/api/components/Taken', asMembersAgent, { source: source('PersonAgent') });
-  out.personOwnPut = await door(env.HELD_PERSON_CANVAS, 'PUT', '/api/components/Taken', asMember, { source: source('PersonMember') });
-  out.personMemberCalls = await memberTurn(env.HELD_PERSON_CANVAS).placeAndCall('Taken');
+  // What a member's side can do about a held Component short of approving it: bring back a
+  // version a member wrote. A member's turn writes a module; a guest's turn writes over it; a
+  // save over that is refused at the door whoever sends it (a member's own request and a
+  // member's outside agent alike); restoring the member's version lifts the hold, and a
+  // member's turn then imports and runs the MEMBER's text.
+  const restoring = memberTurn(env.HELD_RESTORE_CANVAS);
+  out.restoreMemberWrite = await restoring.call('write_component', { module: 'Taken', source: source('RestoreMember') });
+  out.restoreGuestWrite = await guestTurn(env.HELD_RESTORE_CANVAS).call('write_component', { module: 'Taken', source: source('RestoreGuest') });
+  out.restoreAgentPut = await door(env.HELD_RESTORE_CANVAS, 'PUT', '/api/components/Taken', asMembersAgent, { source: source('RestoreAgent') });
+  out.restoreOwnPut = await door(env.HELD_RESTORE_CANVAS, 'PUT', '/api/components/Taken', asMember, { source: source('RestoreOwn') });
+  out.restoreHeldCall = await restoring.placeAndCall('Taken');
+  out.restoreMembersVersion = await restoring.call('restore_component', { module: 'Taken', version: 1 });
+  out.restoreMemberCalls = await restoring.placeAndCall('Taken');
 
   // Chat. A member wrote one module here; then a guest's turn writes another, places it and
   // calls it; then the guest's turn and a member's turn each call the member's module, which

@@ -40,13 +40,13 @@ type Steps = Record<string, Answer> & {
   burstFile?: string;
   renderedFile?: string;
   renderMissingLeftAFile?: boolean;
-} & Partial<Record<'personAgentPut' | 'personOwnPut' | 'memberDoorEdit' | 'agentDoorRead' | 'agentDoorWrite' | 'unattributedDoorWrite' | 'render' | 'renderMissing', DoorAnswer>>;
+} & Partial<Record<'restoreAgentPut' | 'restoreOwnPut' | 'memberDoorEdit' | 'agentDoorRead' | 'agentDoorWrite' | 'unattributedDoorWrite' | 'render' | 'renderMissing', DoorAnswer>>;
 
 let db: ReturnType<typeof makeDb>;
 let edge: ReturnType<typeof Bun.serve>;
 let scratch: string;
 let mark: string;
-let canvases: { chat: string; voice: string; member: string; person: string; burst: string };
+let canvases: { chat: string; voice: string; member: string; restore: string; burst: string };
 
 beforeAll(async () => {
   const client = createClient({ url: ':memory:' });
@@ -62,7 +62,7 @@ beforeAll(async () => {
     chat: await canvas('Chat'),
     voice: await canvas('Voice'),
     member: await canvas('Member'),
-    person: await canvas('Person'),
+    restore: await canvas('Restore'),
     burst: await canvas('Burst'),
   };
   edge = Bun.serve({
@@ -97,7 +97,7 @@ async function container(phase: 'held' | 'approved'): Promise<Steps> {
       HELD_CHAT_CANVAS: canvases.chat,
       HELD_VOICE_CANVAS: canvases.voice,
       HELD_MEMBER_CANVAS: canvases.member,
-      HELD_PERSON_CANVAS: canvases.person,
+      HELD_RESTORE_CANVAS: canvases.restore,
       HELD_BURST_CANVAS: canvases.burst,
       HELD_GUEST_AUTHOR: GUEST,
     },
@@ -174,17 +174,21 @@ describe('a held Component and the server', () => {
         expect(held[step]?.text, step).toContain('the voice agent, in a huddle a guest had joined');
       }
 
-      // A signed-in member's own whole write is the one rewrite that takes a held Component:
-      // refused to that member's agent, accepted from the member, and what then runs is the
-      // member's text.
-      expect(held.personGuestWrite?.isError).toBe(false);
-      expect(held.personAgentPut?.status).toBe(400);
-      // (502, like every accepted write here: the write landed, and there is no sync room in
-      // this process to tell open pages to reload. A refused write is a 400.)
-      expect(held.personOwnPut?.status).toBe(502);
-      expect(await store().held(key(canvases.person, 'Taken'))).toBeNull();
-      expect((await store().history(key(canvases.person, 'Taken'))).map((v) => v.createdBy)).toEqual(['u_member', GUEST]);
-      expect(held.personMemberCalls).toMatchObject({ isError: false });
+      // Short of approving, the hold lifts one way: restoring a version a member wrote. A save
+      // over the held Component is refused whoever sends it, a member's own request included
+      // (a refused write is a 400), nothing of the guest's ran meanwhile, and after the
+      // restore what runs is the member's text.
+      expect(held.restoreMemberWrite?.isError).toBe(false);
+      expect(held.restoreGuestWrite?.isError).toBe(false);
+      for (const step of ['restoreAgentPut', 'restoreOwnPut'] as const) {
+        expect(held[step]?.status, step).toBe(400);
+        expect(held[step]?.text, step).toContain('Approve button');
+      }
+      expect(held.restoreHeldCall?.isError).toBe(true);
+      expect(held.restoreMembersVersion?.isError).toBe(false);
+      expect(await store().held(key(canvases.restore, 'Taken'))).toBeNull();
+      expect((await store().history(key(canvases.restore, 'Taken'))).map((v) => v.createdBy)).toEqual(['u_member', GUEST, 'u_member']);
+      expect(held.restoreMemberCalls).toMatchObject({ isError: false });
 
       // Twelve overlapping saves to one component: all accepted, twelve versions, and the file
       // on disk is the text of the LAST version the store holds, not of an earlier one.
@@ -200,9 +204,9 @@ describe('a held Component and the server', () => {
       expect(JSON.parse(held.renderMissing?.text ?? '{}')).toEqual({ ok: true, rendered: false });
       expect(held.renderMissingLeftAFile).toBe(false);
 
-      // What ran in the container's process: the control and the member's own rewrite, and
-      // nothing a guest's side wrote.
-      expect(marks()).toEqual(['imported:ByMember', 'ran:ByMember', 'imported:PersonMember', 'ran:PersonMember']);
+      // What ran in the container's process: the control and the member's restored version,
+      // and nothing a guest's side wrote.
+      expect(marks()).toEqual(['imported:ByMember', 'ran:ByMember', 'imported:RestoreMember', 'ran:RestoreMember']);
     },
     120_000,
   );

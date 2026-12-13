@@ -58,6 +58,12 @@ describe('a placed instance of a held Component', () => {
     expect(view.container.textContent).toContain('Card (version 4) was written by a guest (share link 0123456789ab)');
     expect(view.container.textContent).toContain('It has not run in your browser');
     expect(view.container.querySelector('[data-action="approve"]')?.textContent).toBe('Approve and run');
+    // What approving gives, said plainly beside the button: the member's own access, and no
+    // further approval needed for what the approved code does next.
+    const means = view.container.querySelector('[data-approve-means]')?.textContent ?? '';
+    expect(means).toContain("with that member's own access to cedarpad");
+    expect(means).toContain('can approve its later versions by itself');
+    expect(means).toContain('Approve only code from someone you trust');
     expect(view.container.querySelector('[data-action="read"]')?.textContent).toBe('Read the code first');
     // Nothing of the code is on the page until the member asks for it.
     expect(view.container.querySelector('[data-held-source]')).toBeNull();

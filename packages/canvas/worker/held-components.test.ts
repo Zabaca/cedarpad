@@ -218,10 +218,11 @@ describe('what lifts the hold', () => {
     expect(await store.history(key)).toHaveLength(1);
   });
 
-  // An agent that has read the guest's text can write it back, so a write that says only WHO
-  // (a member's turn, a member's outside agent, a writer with no author at all) does not take
-  // a held Component. Nothing is written, and the reason says what a person can do.
-  test("no agent's write takes it, on a member's turn or with no author at all", async () => {
+  // A writer that has read the guest's text can write it back, so no write takes a held
+  // Component unless it is the guest's side writing again: not a member's turn, a member's
+  // outside agent, a member's own request, or a writer with no author at all. Nothing is
+  // written, and the reason says what a person can do.
+  test("no write takes it: with a member's id or with no author at all", async () => {
     const { store, serve } = await setup();
     const key = { workspaceId: WS, canvasId: CV, name: 'Card' };
     for (const userId of ['u_ada', null]) {
@@ -235,16 +236,29 @@ describe('what lifts the hold', () => {
     expect(await serve(url())).not.toBeNull();
   });
 
-  test("a signed-in member's own whole rewrite takes it, and a guest writing over a member holds it again", async () => {
-    const { store, serve } = await setup();
+  // The contract carries no way to say "this one is allowed": a field that claims so is not
+  // part of a write, so nothing a container sends can talk the store into it.
+  test('there is no flag on a write that lets one through', async () => {
+    const { store } = await setup();
     const key = { workspaceId: WS, canvasId: CV, name: 'Card' };
-    await store.write({ ...key, source: MEMBER_SOURCE, userId: 'u_ada', person: true });
+    const claimed = { ...key, source: MEMBER_SOURCE, userId: 'u_ada', person: true, approved: true, force: true };
+    await expect(store.write(claimed)).rejects.toBeInstanceOf(HeldComponentError);
+    expect(await store.held(key)).toEqual({ by: GUEST, rev: 1 });
+  });
+
+  test('restoring a version a member wrote lifts it, and a guest writing over a member holds it again', async () => {
+    const { store, serve } = await setup('u_ada'); // v1, a member's
+    const key = { workspaceId: WS, canvasId: CV, name: 'Card' };
+    await store.write({ ...key, source: LATER_GUEST_SOURCE, userId: GUEST });
+    expect(await store.held(key)).toEqual({ by: GUEST, rev: 2 });
+    expect(await store.restore({ ...key, version: 1, userId: 'u_kim' })).toEqual({ rev: 3 });
     expect(await store.held(key)).toBeNull();
     expect(await serve(url())).toBeNull();
-    // Not held any more, so an agent's write on a member's turn is an ordinary write again.
+    expect((await store.history(key)).map((v) => v.createdBy)).toEqual(['u_kim', GUEST, 'u_ada']);
+    // Not held any more, so a write on a member's turn is an ordinary write again.
     await store.write({ ...key, source: MEMBER_SOURCE, userId: 'u_ada' });
     await store.write({ ...key, source: GUEST_SOURCE, userId: GUEST });
-    expect(await store.held(key)).toEqual({ by: GUEST, rev: 4 });
+    expect(await store.held(key)).toEqual({ by: GUEST, rev: 5 });
   });
 
   test('a guest still writes over their own held Component, and it stays held', async () => {
@@ -267,7 +281,7 @@ describe('what lifts the hold', () => {
   test('a member restoring a version a guest wrote brings it back held', async () => {
     const { store, serve } = await setup();
     const key = { workspaceId: WS, canvasId: CV, name: 'Card' };
-    await store.write({ ...key, source: MEMBER_SOURCE, userId: 'u_ada', person: true });
+    expect(await store.approve({ ...key, rev: 1, userId: 'u_ada' })).toEqual({ rev: 2 });
     expect(await serve(url())).toBeNull();
     expect(await store.restore({ ...key, version: 1, userId: 'u_ada' })).toEqual({ rev: 3 });
     expect(await store.read(key)).toBe(GUEST_SOURCE);
@@ -446,7 +460,7 @@ describe('the approval route', () => {
 
   test('approving what a member wrote is a 409 and writes nothing', async () => {
     const { store, key, approve } = await world();
-    await store.write({ ...key, source: MEMBER_SOURCE, userId: 'u_owner', person: true });
+    expect((await approve('u_owner')).status).toBe(200); // version 2 is now a member's
     expect((await approve('u_member', { rev: 2 })).status).toBe(409);
     expect(await store.history(key)).toHaveLength(2);
   });
