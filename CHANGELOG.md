@@ -39,6 +39,13 @@ from the site.
 
 <!-- Releases below, newest first. The /release skill prepends each one here. -->
 
+## [0.5.3] - 2026-12-13
+
+### Security
+- **A skill is instructions only.** A skill your agent saves or you upload is kept as text for the agent to read, with a short list of descriptive header fields. Anything else in its header is left out when it is saved, and skills saved earlier are treated the same way when they load.
+- **A guest's conversation stays on the canvas they were invited to.** Someone on a share link can still ask the agent to read and draw on that canvas, but can no longer have it save a skill, share a component with the workspace or write to another chat.
+- **The voice agent follows the same rule when a guest is in the huddle.** With a guest present, Cedar works on that canvas only and will not change a component the rest of the workspace shares.
+
 ## [0.5.2] - 2026-11-10
 
 ### Security
