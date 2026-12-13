@@ -39,6 +39,14 @@ from the site.
 
 <!-- Releases below, newest first. The /release skill prepends each one here. -->
 
+## [0.5.5] - 2026-12-13
+
+### Security
+- **A component a guest builds waits for a member before it runs for members.** When someone on a share link writes or changes a component, by editing it, through the agent in their conversation or by asking Cedar in a huddle, they see and use it as before. Members see a card that says who wrote it and which version it is, with a button to read its code and an Approve button. It runs for members once one of them approves that version, and a later change by a guest waits again.
+- **Until then the canvas agent leaves it alone.** It does not run component commands on that canvas and cannot read, change, replace or share the component. A member approves it or restores a version a member wrote.
+- **Approve only code from someone you trust.** An approved component runs with each member's own access to cedarpad, like one a member wrote. The card says so, and lets you read the code first.
+- **A conversation a guest started stays theirs.** If a member sends a message into it, what the agent builds there waits for approval like anything else the guest built.
+
 ## [0.5.4] - 2026-12-13
 
 ### Security
