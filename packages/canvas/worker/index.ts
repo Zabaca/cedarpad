@@ -129,8 +129,8 @@ export interface Env {
   // admin.cedarpad.com refuses everything (503).
   ACCESS_TEAM_DOMAIN?: string;
   ACCESS_AUD?: string;
-  // PostHog project key for edge usage events (worker/analytics.ts). Production-only var;
-  // unset (preview, local dev, tests) ⇒ nothing is sent.
+  // PostHog project key for edge usage events (worker/analytics.ts). Top-level var, so local dev
+  // holds it too; worker/analytics.ts sends only when WEB_ORIGIN is the production origin.
   POSTHOG_KEY?: string;
 }
 
