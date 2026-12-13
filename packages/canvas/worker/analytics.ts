@@ -63,14 +63,26 @@ interface WaitUntil {
   waitUntil(promise: Promise<unknown>): void;
 }
 
-/** Send one usage event in the background. A no-op without `POSTHOG_KEY` (preview, local dev). */
+/** The origin the production deploy sets as `WEB_ORIGIN` in wrangler.jsonc's top-level vars. */
+export const PRODUCTION_ORIGIN = 'https://app.cedarpad.com';
+
+/** Only the production deploy reports. `POSTHOG_KEY` lives in the top-level vars, which
+ *  `wrangler dev` (local and CI e2e) copies too, so the key alone proves nothing: the generated
+ *  dev config overrides `WEB_ORIGIN` with the local origin and the preview env sets its own, so
+ *  matching the production value is what says "this is the production deploy". */
+export function reportsUsage(env: { POSTHOG_KEY?: string; WEB_ORIGIN?: string }): string | null {
+  return env.POSTHOG_KEY && env.WEB_ORIGIN === PRODUCTION_ORIGIN ? env.POSTHOG_KEY : null;
+}
+
+/** Send one usage event in the background. A no-op unless this is the production deploy
+ *  (`reportsUsage`): preview, local dev, CI and tests send nothing. */
 export function track(
-  env: { POSTHOG_KEY?: string },
+  env: { POSTHOG_KEY?: string; WEB_ORIGIN?: string },
   ctx: WaitUntil,
   e: UsageEvent,
   send: typeof fetch = fetch,
 ): void {
-  const key = env.POSTHOG_KEY;
+  const key = reportsUsage(env);
   if (!key) return;
   try {
     const sent = send(POSTHOG_CAPTURE_URL, {

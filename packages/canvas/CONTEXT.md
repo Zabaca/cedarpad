@@ -901,7 +901,10 @@ Three places report, all to one PostHog project (US cloud), and each only from p
 - **Edge usage events** (`worker/analytics.ts`): `chat_message_sent`, `canvas_created`,
   `workspace_created`, `component_written` (app writes and the MCP write tools),
   `mcp_tool_called`, `guest_link_opened`. Sent with `ctx.waitUntil`, never awaited, never
-  throwing; only when the production-only `POSTHOG_KEY` var is set. These count use where
+  throwing; only when `WEB_ORIGIN` is the production origin and `POSTHOG_KEY` is set
+  (`reportsUsage`): the key sits in the top-level vars, so `wrangler dev` (local, CI e2e) holds it
+  too, but its generated config sets `WEB_ORIGIN` to the local origin, and preview sets its own.
+  These count use where
   ad blockers can't drop it and where the pad iframe hides it from the browser.
 
 **The no-content rule.** An event says who and where — user id, workspace id, canvas id, a
