@@ -14,6 +14,7 @@ import { readFileSync, rmSync } from 'node:fs';
 import { type CanvasImage, parseCanvasImages, runChat } from './agent.ts';
 import { chatHub, handleRequest, onSessionStart, setAuthoredStores, setCanvasRoomOpener, setChatTurnDispatcher } from './bridge.ts';
 import { createStore } from '../src/store.ts';
+import { agentCallHeaders } from '../shared/bridge-wire.ts';
 import { HUDDLE_AUTHOR } from '../shared/guest-author.ts';
 import type { RemoteCanvasStore } from '../src/remote-store.ts';
 
@@ -730,6 +731,60 @@ describe('writer routes attribute to the edge-stamped author', () => {
     expect((await marked()).status).toBe(200);
     expect((await marked('u_member')).status).toBe(200);
     expect(authors).toEqual([HUDDLE_AUTHOR, HUDDLE_AUTHOR]);
+  });
+});
+
+// Who may replace a held Component whole (worker/component-store.ts): a signed-in member's own
+// request, and nothing an agent sends. The bridge's write door is the only place that can
+// tell the two apart, and it says so to the store with `person`. Everything else that writes
+// (a PATCH edit, an agent connected from outside, the voice agent, a guest) never carries it.
+describe("only a member's own whole write is a person's", () => {
+  const MOD = `ZzPerson${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
+  const componentsRoot = new URL('../src/canvas-default/components/', import.meta.url).pathname;
+  let seen: Array<{ author: string | null; person: boolean }> = [];
+  let restore: () => void = () => {};
+  beforeEach(() => {
+    seen = [];
+    restore = setAuthoredStores({
+      components: (author, person = false) => {
+        seen.push({ author, person });
+        return null;
+      },
+      skills: () => null,
+    });
+  });
+  afterEach(() => restore());
+  afterAll(() => rmSync(`${componentsRoot}${MOD}.tsx`, { force: true }));
+
+  const send = (method: 'PUT' | 'PATCH', headers: Record<string, string>) =>
+    handleRequest(
+      new Request(`http://localhost/api/components/${MOD}`, {
+        method,
+        headers: { 'content-type': 'application/json', ...headers },
+        body: JSON.stringify(method === 'PUT' ? { source: 'export const v = 1;' } : { old_string: 'v = 1', new_string: 'v = 1' }),
+      }),
+    );
+
+  test("a member's own PUT is a person's write", async () => {
+    expect((await send('PUT', { 'x-canvas-author': 'u_ada' })).status).toBe(200);
+    expect(seen).toEqual([{ author: 'u_ada', person: true }]);
+  });
+
+  test.each([
+    ["a member's agent connected from outside (the MCP door, with the headers the edge builds for it)", agentCallHeaders('u_ada'), 'u_ada'],
+    ['a caller with no author (the voice agent, a headless run)', {}, null],
+    ['the voice agent once a guest is in the room, whatever author it sends', { 'x-canvas-author': 'u_ada', 'x-huddle-guest': '1' }, HUDDLE_AUTHOR],
+    ["an author that is a guest's mark", { 'x-canvas-author': 'guest:0123456789ab' }, 'guest:0123456789ab'],
+  ] as const)('%s is not', async (_who, headers, author) => {
+    expect((await send('PUT', headers)).status).toBe(200);
+    expect(seen).toEqual([{ author, person: false }]);
+  });
+
+  test("a member's PATCH edit is not: it keeps the rest of the text", async () => {
+    expect((await send('PUT', { 'x-canvas-author': 'u_ada' })).status).toBe(200);
+    seen = [];
+    expect((await send('PATCH', { 'x-canvas-author': 'u_ada' })).status).toBe(200);
+    expect(seen).toEqual([{ author: 'u_ada', person: false }]);
   });
 });
 

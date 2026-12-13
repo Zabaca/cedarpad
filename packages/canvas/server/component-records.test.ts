@@ -19,6 +19,7 @@ import {
   promoteComponent,
   readComponent,
   componentRecordsOver,
+  renderComponent,
   restoreComponent,
   writeComponent,
   writeDataFile,
@@ -664,5 +665,94 @@ describe('with no edge in front of the container, the filesystem is all there is
 
     expect(existsSync(filePath(SH))).toBe(false);
     expect(readFileSync(sharedPath(SH), 'utf8')).toBe('v1');
+  });
+});
+
+// A save is two steps: the Record, then the file. The pad is served the file and
+// `call_component` imports it, while WHO wrote the Record decides whether a member is served
+// it at all (worker/held-components.ts), so the two must not end up a version apart.
+describe('saves to one component do not overlap', () => {
+  /**
+   * A store whose answers come back out of order: every write is committed when it is asked,
+   * in the order asked, but the FIRST caller hears back last. That is two saves arriving
+   * together over the network. Unserialized, the second save's file lands first and the
+   * first save's file lands over it, a version behind the Record.
+   */
+  function outOfOrder() {
+    const { records, stored } = fakeRecords();
+    let asked = 0;
+    const slow: ComponentRecords = {
+      ...records,
+      write: async (tier, canvasId, module, source) => {
+        const first = asked++ === 0;
+        await records.write(tier, canvasId, module, source);
+        await new Promise((r) => setTimeout(r, first ? 40 : 0));
+      },
+    };
+    return { records: slow, stored };
+  }
+
+  test('two writes at once: the file ends as the last version the store holds', async () => {
+    const { records, stored } = outOfOrder();
+    await Promise.all([writeComponent('Card', 'export const v = 1;', CANVAS, records), writeComponent('Card', 'export const v = 2;', CANVAS, records)]);
+
+    expect(await stored('own', 'Card')).toBe('export const v = 2;');
+    expect(readFileSync(filePath('Card'), 'utf8')).toBe('export const v = 2;');
+  });
+
+  test('an edit and a write at once: the edit is of what the write left, or lands before it, never over it from a stale read', async () => {
+    const { records, stored } = outOfOrder();
+    await writeComponent('Card', 'export const v = 1;', CANVAS, records);
+    await Promise.all([
+      editComponent('Card', 'v = 1', 'v = 10', CANVAS, false, records),
+      writeComponent('Card', 'export const w = 2;', CANVAS, records),
+    ]);
+    const final = await stored('own', 'Card');
+    expect(final).toBe('export const w = 2;');
+    expect(readFileSync(filePath('Card'), 'utf8')).toBe(final as string);
+  });
+
+  test('a failed save does not hold the next one up', async () => {
+    const { records, stored } = fakeRecords();
+    const failing: ComponentRecords = { ...records, write: async () => Promise.reject(new Error('the workspace store refused this write')) };
+    const [first] = await Promise.allSettled([writeComponent('Card', 'v1', CANVAS, failing), writeComponent('Card', 'export const v = 2;', CANVAS, records)]);
+    expect(first.status).toBe('rejected');
+    expect(await stored('own', 'Card')).toBe('export const v = 2;');
+    expect(readFileSync(filePath('Card'), 'utf8')).toBe('export const v = 2;');
+  });
+
+  test('different components do not wait on each other', async () => {
+    const { records } = fakeRecords();
+    let release: () => void = () => {};
+    const stuck: ComponentRecords = { ...records, write: () => new Promise<void>((r) => (release = r)) };
+    const held = writeComponent('Stuck', 'export const v = 1;', CANVAS, stuck);
+    await writeComponent('Free', 'export const v = 1;', CANVAS, records);
+    expect(readFileSync(filePath('Free'), 'utf8')).toBe('export const v = 1;');
+    release();
+    await held;
+  });
+});
+
+describe('renderComponent writes the file again from the Record', () => {
+  test('whatever is on disk ends as the text the store holds', async () => {
+    const { records } = fakeRecords();
+    await writeComponent('Card', 'export const v = 1;', CANVAS, records);
+    writeFileSync(filePath('Card'), 'export const v = "a version behind";');
+
+    expect(await renderComponent('Card', CANVAS, records)).toBe(true);
+    expect(readFileSync(filePath('Card'), 'utf8')).toBe('export const v = 1;');
+  });
+
+  test('no Record: nothing is written and the answer says so; no store: the same', async () => {
+    const { records } = fakeRecords();
+    expect(await renderComponent('Nothing', CANVAS, records)).toBe(false);
+    expect(await renderComponent('Nothing', CANVAS, null)).toBe(false);
+    expect(existsSync(filePath('Nothing'))).toBe(false);
+  });
+
+  test('a name that is not a module name is refused before the store is asked', async () => {
+    const { records, calls } = fakeRecords();
+    await expect(renderComponent('../escape', CANVAS, records)).rejects.toThrow();
+    expect(calls).toEqual([]);
   });
 });

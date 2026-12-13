@@ -8,7 +8,7 @@
 // the store meet.
 
 import { leadingComment } from '../shared/component-description.ts';
-import { isOutsideAuthor } from '../shared/guest-author.ts';
+import { describeOutsideAuthor, isOutsideAuthor } from '../shared/guest-author.ts';
 import type { ComponentCatalogEntry } from '../shared/platform-rpc.ts';
 import { BASE_COMPONENTS } from './base-manifest.generated.ts';
 import type { RecordStore } from './record-store.ts';
@@ -41,11 +41,14 @@ export async function componentCatalog(
       // Data files share the table with Components (`kind`); they are siblings a Component
       // imports, never something to place, so they are not in the library.
       if (row.kind !== 'component') continue;
+      // A held Component is listed, with who it is waiting on, and without its own leading
+      // comment: that line is text a guest wrote, and this list is read by members' agents.
+      const heldBy = isOutsideAuthor(row.updatedBy) ? row.updatedBy : null;
       add({
         name: row.name,
-        description: leadingComment(row.source),
+        description: heldBy ? `Waiting for a member's approval (written by ${describeOutsideAuthor(heldBy)}).` : leadingComment(row.source),
         tier,
-        ...(isOutsideAuthor(row.updatedBy) ? { heldBy: row.updatedBy } : {}),
+        ...(heldBy ? { heldBy } : {}),
       });
     }
   }

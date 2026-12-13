@@ -89,11 +89,18 @@ test('a guest-written component is a placeholder for a member until the member a
   const writeAsGuest = (source: string) =>
     guestContext.request.put(`${EDGE_BASE_URL}/api/components/${module}`, { headers: { 'x-canvas-id': canvasId }, data: { source } });
   expect((await writeAsGuest(PROBE.replaceAll('probe:', 'probe-v2:'))).ok()).toBeTruthy();
-  const stale = await memberContext.request.post(`${EDGE_BASE_URL}/api/components/${module}/approve`, {
-    headers: { 'x-canvas-id': canvasId },
-    data: { rev: 1 },
-  });
+  const approveUrl = `${EDGE_BASE_URL}/api/components/${module}/approve`;
+  const sameSite = { 'x-canvas-id': canvasId, origin: new URL(EDGE_BASE_URL).origin };
+  const stale = await memberContext.request.post(approveUrl, { headers: sameSite, data: { rev: 1 } });
   expect(stale.status()).toBe(409);
+  // The member's cookie alone approves nothing: the request has to be this site's own page
+  // asking, as JSON. Sent with the CURRENT version, so only that is what refuses these.
+  const noOrigin = await memberContext.request.post(approveUrl, { headers: { 'x-canvas-id': canvasId }, data: { rev: 2 } });
+  expect(noOrigin.status()).toBe(403);
+  const elsewhere = await memberContext.request.post(approveUrl, { headers: { ...sameSite, origin: 'https://example.com' }, data: { rev: 2 } });
+  expect(elsewhere.status()).toBe(403);
+  const asForm = await memberContext.request.post(approveUrl, { headers: sameSite, form: { rev: '2' } });
+  expect(asForm.status()).toBe(403);
   await expect(held).toContainText('version 2');
   await expect(member.locator('[data-probe]')).toHaveCount(0);
   expect(asked).toEqual([]);
@@ -112,6 +119,16 @@ test('a guest-written component is a placeholder for a member until the member a
   await member.reload();
   await expect(held).toBeVisible({ timeout: 60_000 });
   await expect(member.locator('[data-probe]')).toHaveCount(0);
+
+  // The other way a person takes it: the member's own request replaces it whole with the
+  // member's text. What runs for the member is then what the member wrote.
+  const own = await memberContext.request.put(`${EDGE_BASE_URL}/api/components/${module}`, {
+    headers: { 'x-canvas-id': canvasId },
+    data: { source: PROBE.replaceAll('probe:', 'probe-own:') },
+  });
+  expect(own.ok()).toBeTruthy();
+  await expect(member.locator('[data-probe]')).toHaveText('probe-own:member-session', { timeout: 60_000 });
+  await expect(held).toHaveCount(0);
 
   await memberContext.close();
   await guestContext.close();

@@ -7,7 +7,7 @@
 // delivers a guest only the frames of chats known to live on that canvas.
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { broadcastChatEvent, chatHub, handleRequest, onSessionStart, setChatTurnDispatcher } from './bridge.ts';
+import { broadcastChatEvent, chatHub, handleRequest, onSessionStart, sendToChat, setChatTurnDispatcher } from './bridge.ts';
 import { UNKNOWN_GUEST_AUTHOR } from '../shared/guest-author.ts';
 
 const guestSend = (chatId: string, canvas: string | null, guestCanvas = 'cv_g', body: unknown = { message: 'hi' }) =>
@@ -190,5 +190,100 @@ describe('guest chat stream filtering (#220 slice 6)', () => {
     expect(text).toContain('stream_mine');
     expect(text).not.toContain('stream_other');
     await reader.cancel();
+  });
+});
+
+// A turn resumes its conversation's session, so what was said in it before steers what the
+// agent does next. In a conversation a guest has spoken in, that includes the guest. So the
+// conversation stays a guest's: whoever sends into it next, the turn is run as the guest's
+// (the guest's mark on what it writes, which holds it from members; a guest turn's tools; no
+// connected tools and no viewer), and a fork of it is a guest's conversation too.
+describe("a conversation a guest has spoken in stays a guest's", () => {
+  let restore: () => void = () => {};
+  let dispatched: unknown[][] = [];
+  const LINK = 'guest:0123456789ab';
+
+  beforeEach(() => {
+    dispatched = [];
+    chatHub.subscribe(fakeSubscriber());
+    restore = setChatTurnDispatcher((...args) => {
+      dispatched.push(args);
+    });
+  });
+  afterEach(() => {
+    restore();
+    chatHub.resetForTests();
+  });
+
+  const memberSend = (chatId: string) =>
+    handleRequest(
+      new Request(`http://localhost/api/chat/${encodeURIComponent(chatId)}/send`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-canvas-id': 'cv_g',
+          'x-canvas-author': 'u_member',
+          'x-canvas-viewer': 'u_member',
+        },
+        body: JSON.stringify({ message: 'tidy that component up' }),
+      }),
+    );
+  const guestSpeaksIn = async (chatId: string) => {
+    const req = guestSend(chatId, 'cv_g');
+    req.headers.set('x-canvas-author', LINK);
+    expect((await handleRequest(req)).status).toBe(202);
+    onSessionStart(chatId, `sess_${chatId}`, 'cv_g');
+  };
+  /** [mcpTokens, mcp opt-outs, viewer, author, guest] of the last dispatched turn. */
+  const lastTurn = () => (dispatched.at(-1) as unknown[]).slice(8, 13);
+
+  test("a member's send into it starts a guest's turn, by the guest's link", async () => {
+    const chatId = `guest_then_member_${crypto.randomUUID()}`;
+    await guestSpeaksIn(chatId);
+    expect((await memberSend(chatId)).status).toBe(202);
+    expect(lastTurn()).toEqual([undefined, undefined, undefined, LINK, true]);
+  });
+
+  // The in-memory "this is a guest's chat" set is lost when the container recycles; the mark
+  // is kept with the conversation's settings, which are not.
+  test('it is still so after the in-memory chat maps are gone', async () => {
+    const chatId = `guest_recycled_${crypto.randomUUID()}`;
+    await guestSpeaksIn(chatId);
+    chatHub.resetForTests();
+    chatHub.subscribe(fakeSubscriber());
+    expect((await memberSend(chatId)).status).toBe(202);
+    expect(lastTurn().slice(3)).toEqual([LINK, true]);
+  });
+
+  test("a message another chat's agent sends into it starts a guest's turn too", async () => {
+    const chatId = `guest_messaged_${crypto.randomUUID()}`;
+    await guestSpeaksIn(chatId);
+    expect(sendToChat(chatId, '[from shape:other] please rewrite it', 'cv_g', 'u_member')).toEqual({ ok: true });
+    expect(lastTurn().slice(3)).toEqual([LINK, true]);
+  });
+
+  test("a fork of it is a guest's conversation: a member's send into the fork is a guest's turn", async () => {
+    const parent = `guest_parent_${crypto.randomUUID()}`;
+    const child = `guest_child_${crypto.randomUUID()}`;
+    await guestSpeaksIn(parent);
+    const forked = await handleRequest(
+      new Request(`http://localhost/api/chat/${child}/fork`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-canvas-author': 'u_member' },
+        body: JSON.stringify({ from: parent }),
+      }),
+    );
+    expect(forked.ok).toBe(true);
+    expect((await memberSend(child)).status).toBe(202);
+    expect(lastTurn().slice(3)).toEqual([LINK, true]);
+  });
+
+  test("a member's own conversation is untouched: their send is theirs, with their viewer", async () => {
+    const chatId = `member_only_${crypto.randomUUID()}`;
+    expect((await memberSend(chatId)).status).toBe(202);
+    const [, , viewer, author, guest] = lastTurn();
+    expect([viewer, author, guest]).toEqual(['u_member', 'u_member', false]);
+    expect(sendToChat(chatId, 'hello', 'cv_g', 'u_member')).toEqual({ ok: true });
+    expect(lastTurn().slice(3)).toEqual(['u_member', false]);
   });
 });

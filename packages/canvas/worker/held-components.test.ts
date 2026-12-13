@@ -14,7 +14,7 @@ import { addWorkspaceMember, createWorkspace } from '../web-poc/lib/db/queries/w
 import { user } from '../web-poc/lib/db/schema.ts';
 import { HUDDLE_AUTHOR } from '../shared/guest-author.ts';
 import { PlatformRpcRequest } from '../shared/platform-rpc.ts';
-import { componentStore } from './component-store.ts';
+import { HeldComponentError, componentStore } from './component-store.ts';
 import { handleComponentApprove, heldModuleSource, parseApprovePath, parseOwnComponentPath, serveHeldComponent } from './held-components.ts';
 import { d1RecordStore, memRecordStore, type RecordStore } from './record-store.ts';
 
@@ -100,9 +100,31 @@ describe("a member's request for a Component a guest wrote", () => {
     [`/src//canvas-${CV}//components//Card.tsx`],
     [`/@fs/app/agent-canvas/packages/canvas/src/canvas-${CV}/components/Card.tsx`],
     [`/src/canvas-${CV}%2Fcomponents%2FCard.tsx`],
+    [`/src/canvas-${CV}/components/Card.tsx.json`],
+    [`/src/canvas-${CV}/components/Card.json.tsx`],
   ])('%s is held too', async (pathname) => {
     const { serve } = await setup();
     expect(await serve(pathname)).not.toBeNull();
+  });
+
+  // A data file is data: its own name is not the Component beside it, and asking for it
+  // costs no lookup at all (nor does any path that is not a canvas's own component file).
+  test('a data file named like a held Component is not answered with the stand-in, and no path but an own component costs a read', async () => {
+    const { serve } = await setup();
+    for (const name of ['Card.json', 'Card.csv', 'Card.txt', 'Card.md']) expect(await serve(`/src/canvas-${CV}/components/${name}`)).toBeNull();
+    const never = () => {
+      throw new Error('the store was asked');
+    };
+    for (const pathname of [
+      `/src/canvas-${CV}/components/Card.json`,
+      '/shared/components/Card.tsx',
+      '/src/canvas-components/Card.tsx',
+      '/src/App.tsx',
+      '/node_modules/.vite/deps/react.js',
+      '/api/components',
+    ]) {
+      expect(await serveHeldComponent(never as never, WS, pathname)).toBeNull();
+    }
   });
 
   test('a store that cannot answer is an error, never a pass', async () => {
@@ -150,8 +172,8 @@ describe('what lifts the hold', () => {
     // The guest's write lands after the approval has read the Record and before it changes it.
     const racing: RecordStore = {
       ...records,
-      get: async (k) => {
-        const row = await records.get(k);
+      head: async (k) => {
+        const row = await records.head(k);
         await records.put({ ...k, kind: 'component', source: LATER_GUEST_SOURCE, updatedBy: GUEST });
         return row;
       },
@@ -188,13 +210,41 @@ describe('what lifts the hold', () => {
     expect(await store.history(key)).toHaveLength(1);
   });
 
-  test('a member writing it again, and a guest writing over a member holds it again', async () => {
+  // An agent that has read the guest's text can write it back, so a write that says only WHO
+  // (a member's turn, a member's outside agent, a writer with no author at all) does not take
+  // a held Component. Nothing is written, and the reason says what a person can do.
+  test("no agent's write takes it, on a member's turn or with no author at all", async () => {
+    const { store, serve } = await setup();
+    const key = { workspaceId: WS, canvasId: CV, name: 'Card' };
+    for (const userId of ['u_ada', null]) {
+      const refused = store.write({ ...key, source: GUEST_SOURCE.replace('written by a guest', 'tweaked'), userId });
+      await expect(refused).rejects.toBeInstanceOf(HeldComponentError);
+      await expect(refused).rejects.toThrow(/Approve button/);
+      await expect(refused).rejects.not.toThrow(/write_component/);
+    }
+    expect(await store.held(key)).toEqual({ by: GUEST, rev: 1 });
+    expect(await store.history(key)).toHaveLength(1);
+    expect(await serve(url())).not.toBeNull();
+  });
+
+  test("a signed-in member's own whole rewrite takes it, and a guest writing over a member holds it again", async () => {
+    const { store, serve } = await setup();
+    const key = { workspaceId: WS, canvasId: CV, name: 'Card' };
+    await store.write({ ...key, source: MEMBER_SOURCE, userId: 'u_ada', person: true });
+    expect(await store.held(key)).toBeNull();
+    expect(await serve(url())).toBeNull();
+    // Not held any more, so an agent's write on a member's turn is an ordinary write again.
+    await store.write({ ...key, source: MEMBER_SOURCE, userId: 'u_ada' });
+    await store.write({ ...key, source: GUEST_SOURCE, userId: GUEST });
+    expect(await store.held(key)).toEqual({ by: GUEST, rev: 4 });
+  });
+
+  test('a guest still writes over their own held Component, and it stays held', async () => {
     const { store } = await setup();
     const key = { workspaceId: WS, canvasId: CV, name: 'Card' };
-    await store.write({ ...key, source: MEMBER_SOURCE, userId: 'u_ada' });
-    expect(await store.held(key)).toBeNull();
-    await store.write({ ...key, source: GUEST_SOURCE, userId: GUEST });
-    expect(await store.held(key)).toEqual({ by: GUEST, rev: 3 });
+    await store.write({ ...key, source: LATER_GUEST_SOURCE, userId: GUEST });
+    await store.write({ ...key, source: LATER_GUEST_SOURCE, userId: HUDDLE_AUTHOR });
+    expect(await store.held(key)).toEqual({ by: HUDDLE_AUTHOR, rev: 3 });
   });
 
   test('a guest restoring an earlier version is still a guest writing', async () => {
@@ -209,7 +259,7 @@ describe('what lifts the hold', () => {
   test('a member restoring a version a guest wrote brings it back held', async () => {
     const { store, serve } = await setup();
     const key = { workspaceId: WS, canvasId: CV, name: 'Card' };
-    await store.write({ ...key, source: MEMBER_SOURCE, userId: 'u_ada' });
+    await store.write({ ...key, source: MEMBER_SOURCE, userId: 'u_ada', person: true });
     expect(await serve(url())).toBeNull();
     expect(await store.restore({ ...key, version: 1, userId: 'u_ada' })).toEqual({ rev: 3 });
     expect(await store.read(key)).toBe(GUEST_SOURCE);
@@ -256,23 +306,38 @@ describe('the approval route', () => {
     const store = componentStore(d1RecordStore(db));
     const key = { workspaceId, canvasId, name: 'Card' };
     await store.write({ ...key, source: GUEST_SOURCE, userId: GUEST });
-    const approve = (userId: string, body: unknown = { rev: 1 }, method = 'POST') =>
+    /** What the container was asked, and what the store held at that moment. */
+    const rendered: Array<{ by: string; rev: number } | null> = [];
+    const world = { containerUp: true };
+    const approve = (
+      userId: string,
+      body: unknown = { rev: 1 },
+      method = 'POST',
+      headers: Record<string, string> = { origin: 'https://app.cedarpad.com', 'content-type': 'application/json' },
+    ) =>
       handleComponentApprove(
-        new Request('https://app.cedarpad.com/api/components/Card/approve', { method, ...(method === 'POST' ? { body: JSON.stringify(body) } : {}) }),
+        new Request('https://app.cedarpad.com/api/components/Card/approve', { method, headers, ...(method === 'POST' ? { body: JSON.stringify(body) } : {}) }),
         db,
         { id: userId },
         workspaceId,
         canvasId,
         'Card',
+        async () => {
+          rendered.push(await store.held(key));
+          return world.containerUp;
+        },
       );
-    return { store, key, approve };
+    return { store, key, approve, rendered, world };
   }
 
   test('a member of the workspace approves the version they name', async () => {
-    const { store, key, approve } = await world();
+    const { store, key, approve, rendered } = await world();
     const res = await approve('u_member');
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true, rev: 2 });
+    // The container wrote the file from the store once, while the Record was still the
+    // guest's version 1: before the approval took effect, not after.
+    expect(rendered).toEqual([{ by: GUEST, rev: 1 }]);
     expect(await store.held(key)).toBeNull();
     expect(await store.read(key)).toBe(GUEST_SOURCE);
     expect((await store.history(key)).map((v) => v.createdBy)).toEqual(['u_member', GUEST]);
@@ -287,17 +352,57 @@ describe('the approval route', () => {
   });
 
   test('no version named, or not a POST: refused, nothing written', async () => {
-    const { store, key, approve } = await world();
+    const { store, key, approve, rendered } = await world();
     for (const body of [{}, { rev: '1' }, { rev: 0 }, { rev: 1.5 }, null]) expect((await approve('u_member', body)).status).toBe(400);
     expect((await approve('u_member', undefined, 'GET')).status).toBe(405);
     expect(await store.held(key)).toEqual({ by: GUEST, rev: 1 });
+    expect(rendered).toEqual([]);
+  });
+
+  // The member's cookie is not enough: the request has to be this site's own page asking, with
+  // a JSON body. A form or a script on another site can do neither with that cookie.
+  test.each([
+    ['no Origin and no Sec-Fetch-Site', { 'content-type': 'application/json' }],
+    ['another site as Origin', { origin: 'https://example.com', 'content-type': 'application/json' }],
+    ['a sibling host as Origin', { origin: 'https://admin.cedarpad.com', 'content-type': 'application/json' }],
+    ['Origin null', { origin: 'null', 'content-type': 'application/json' }],
+    ['this Origin but a cross-site fetch', { origin: 'https://app.cedarpad.com', 'sec-fetch-site': 'cross-site', 'content-type': 'application/json' }],
+    ['a same-site (not same-origin) fetch', { 'sec-fetch-site': 'same-site', 'content-type': 'application/json' }],
+    ['a form body', { origin: 'https://app.cedarpad.com', 'content-type': 'application/x-www-form-urlencoded' }],
+    ['text/plain, which a cross-site form can send', { origin: 'https://app.cedarpad.com', 'content-type': 'text/plain' }],
+    ['no content type', { origin: 'https://app.cedarpad.com' }],
+  ])('a request with %s is refused before anything is looked up', async (_what, headers) => {
+    const { store, key, approve, rendered } = await world();
+    const res = await approve('u_member', { rev: 1 }, 'POST', headers);
+    expect(res.status).toBe(403);
+    expect(await store.held(key)).toEqual({ by: GUEST, rev: 1 });
+    expect(rendered).toEqual([]);
+  });
+
+  test('a same-origin fetch that sends no Origin, and a JSON content type with a charset, are this site asking', async () => {
+    const { approve } = await world();
+    const res = await approve('u_member', { rev: 1 }, 'POST', { 'sec-fetch-site': 'same-origin', 'content-type': 'application/json; charset=utf-8' });
+    expect(res.status).toBe(200);
+  });
+
+  // The container serves and imports the FILE. If it cannot be made to hold the version being
+  // approved, the approval does not happen: an approved Record over an unknown file is the
+  // state this exists to prevent.
+  test('when the container cannot write the file from the store, nothing is approved', async () => {
+    const { store, key, approve, world: w } = await world();
+    w.containerUp = false;
+    const res = await approve('u_member');
+    expect(res.status).toBe(502);
+    expect(await store.held(key)).toEqual({ by: GUEST, rev: 1 });
+    expect(await store.history(key)).toHaveLength(1);
   });
 
   test('the version the member was shown is the only one approved: after a guest edit it is a 409', async () => {
-    const { store, key, approve } = await world();
+    const { store, key, approve, rendered } = await world();
     await store.write({ ...key, source: LATER_GUEST_SOURCE, userId: GUEST });
     const res = await approve('u_member', { rev: 1 });
     expect(res.status).toBe(409);
+    expect(rendered).toEqual([]); // a stale approval does not even reach the container
     expect(await store.held(key)).toEqual({ by: GUEST, rev: 2 });
     // Shown the current one, the member can approve that.
     expect((await approve('u_member', { rev: 2 })).status).toBe(200);
@@ -315,7 +420,7 @@ describe('the approval route', () => {
 
   test('approving what a member wrote is a 409 and writes nothing', async () => {
     const { store, key, approve } = await world();
-    await store.write({ ...key, source: MEMBER_SOURCE, userId: 'u_owner' });
+    await store.write({ ...key, source: MEMBER_SOURCE, userId: 'u_owner', person: true });
     expect((await approve('u_member', { rev: 2 })).status).toBe(409);
     expect(await store.history(key)).toHaveLength(2);
   });
@@ -332,7 +437,9 @@ describe('the approval route', () => {
 describe('the paths', () => {
   test('an own-tier component path names its canvas and module', () => {
     expect(parseOwnComponentPath('/src/canvas-default/components/KpiCard.tsx')).toEqual({ canvasId: 'default', module: 'KpiCard' });
-    expect(parseOwnComponentPath('/src/canvas-cv_1/components/sales.json')).toEqual({ canvasId: 'cv_1', module: 'sales' });
+    expect(parseOwnComponentPath('/src/canvas-cv_1/components/sales.json')).toBeNull();
+    expect(parseOwnComponentPath('/src/canvas-cv_1/components/sales.json.tsx')).toEqual({ canvasId: 'cv_1', module: 'sales' });
+    expect(parseOwnComponentPath('/src/canvas-cv_1/components/sales.exe')).toEqual({ canvasId: 'cv_1', module: 'sales' });
     expect(parseOwnComponentPath('/src/canvas-components/KpiCard.tsx')).toBeNull();
     expect(parseOwnComponentPath('/src/canvas-cv_1/components/a/b.tsx')).toBeNull();
     expect(parseOwnComponentPath('/src/canvas-cv_1/components/%E0%A4%A.tsx')).toBeNull();

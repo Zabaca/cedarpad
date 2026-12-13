@@ -29,7 +29,7 @@ import {
 import { serveWorkspace } from './sandbox-runtime.ts';
 import type { Env } from './index.ts';
 import { MCP_WRITE_TOOLS, track } from './analytics.ts';
-import { CANVAS_AUTHOR_HEADER, CANVAS_ID_HEADER, DATA_MAX_BYTES, HEADLESS_SEND_HEADER } from '../shared/bridge-wire.ts';
+import { CANVAS_AUTHOR_HEADER, CANVAS_ID_HEADER, DATA_MAX_BYTES, HEADLESS_SEND_HEADER, agentCallHeaders } from '../shared/bridge-wire.ts';
 
 // The inbound MCP server (ADR-0013 train 3, #177): cedarpad's ONLY programmatic surface.
 // Edge-hosted, stateless per request (workers isolate), OAuth on Better Auth — the bearer
@@ -77,9 +77,10 @@ export function handleMcp(request: Request, env: Env, ctx: ExecutionContext): Pr
           headers: {
             ...(init?.body !== undefined ? { 'content-type': 'application/json' } : {}),
             ...(init?.headers ?? {}),
-            // Edge-built, so the edge's own word: the OAuth token's user is the author of any
-            // Record this call lands (attribution only — CANVAS_AUTHOR_HEADER).
-            [CANVAS_AUTHOR_HEADER]: session.userId,
+            // Edge-built, so the edge's own word, and last so nothing a tool passes replaces
+            // it: the OAuth token's user is the author of any Record this call lands
+            // (attribution only), and the caller is that member's agent, not the member.
+            ...agentCallHeaders(session.userId),
           },
           ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
         });

@@ -77,9 +77,12 @@ describe('loadCommands and a held Component', () => {
 
   test('a held module is refused before it is imported: nothing in it runs', async () => {
     const resolve = ownFixture('ByGuest', marked);
-    await expect(loadCommands('ByGuest', CANVAS, resolve, library({ name: 'ByGuest', tier: 'own', heldBy: 'guest:0123456789ab' }))).rejects.toThrow(
-      /written by a guest \(share link 0123456789ab\) that no member has approved/,
-    );
+    const refused = loadCommands('ByGuest', CANVAS, resolve, library({ name: 'ByGuest', tier: 'own', heldBy: 'guest:0123456789ab' }));
+    await expect(refused).rejects.toThrow(/written by a guest \(share link 0123456789ab\) that no member has approved/);
+    // What it is told to do is a person's click or a member's own version: never to write
+    // the module again, which is how an agent would make the guest's text a member's.
+    await expect(refused).rejects.toThrow(/Approve button/);
+    await expect(refused).rejects.not.toThrow(/write_component/);
     expect(ran()).toBe(false);
   });
 

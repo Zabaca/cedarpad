@@ -46,7 +46,7 @@ export async function loadCommands(
     const held = (await library(canvasId)).find((c) => c.tier === 'own' && c.heldBy);
     if (held?.heldBy) {
       throw new Error(
-        `<${module}> cannot run its commands yet: this canvas has a component (${held.name}) written by ${describeOutsideAuthor(held.heldBy)} that no member has approved. A member approves it on the canvas, or replaces it with write_component; use set_component_data meanwhile.`,
+        `<${module}> cannot run its commands yet: this canvas has a component (${held.name}) written by ${describeOutsideAuthor(held.heldBy)} that no member has approved. A member approves it with the Approve button on its card on the canvas, or restore_component brings back a version a member wrote; use set_component_data meanwhile.`,
       );
     }
   }

@@ -28,6 +28,8 @@ export type RecordRow = RecordKey & {
   deletedAt: Date | null;
 };
 
+export type RecordHead = Pick<RecordRow, 'kind' | 'rev' | 'updatedBy'>;
+
 export type RecordVersionRow = RecordKey & {
   version: number;
   source: string;
@@ -64,6 +66,10 @@ export interface RecordStore {
   reattribute(key: RecordKey, rev: number, updatedBy: string): Promise<RecordRow | null>;
   /** The live Record, or null when it never existed or is soft-deleted. */
   get(key: RecordKey): Promise<RecordRow | null>;
+  /** The live Record WITHOUT its source: what kind it is, its rev and who wrote that rev. For
+   *  a question about who wrote it, asked on every request for a Component's module, the
+   *  source (up to megabytes) is the one column that must not come along. */
+  head(key: RecordKey): Promise<RecordHead | null>;
   /** Every live Record in one tier of one workspace, by name. */
   list(scope: RecordScope): Promise<RecordRow[]>;
   /** A Record's history, newest first. Survives a soft delete. */
@@ -140,6 +146,10 @@ export const memRecordStore = (): RecordStore => {
     get: async (key) => {
       const row = rows.get(keyOf(key));
       return row && row.deletedAt === null ? row : null;
+    },
+    head: async (key) => {
+      const row = rows.get(keyOf(key));
+      return row && row.deletedAt === null ? { kind: row.kind, rev: row.rev, updatedBy: row.updatedBy } : null;
     },
     list: async (scope) =>
       [...rows.values()]
@@ -253,6 +263,15 @@ export const d1RecordStore = (db: Database): RecordStore => {
     get: async (key) => {
       const row = await rowOf(key);
       return row && row.deletedAt === null ? row : null;
+    },
+
+    head: async (key) => {
+      const [row] = await db
+        .select({ kind: componentRecords.kind, rev: componentRecords.rev, updatedBy: componentRecords.updatedBy })
+        .from(componentRecords)
+        .where(and(keyWhere(key), isNull(componentRecords.deletedAt)))
+        .limit(1);
+      return row ? { kind: row.kind, rev: row.rev, updatedBy: row.updatedBy } : null;
     },
 
     list: async (scope) =>

@@ -818,19 +818,28 @@ and reconnect/resume are the sync protocol's job now, not ours. What remains our
   imports into its own page, and a member's page carries the member's session, so a held
   Component is kept out of it: the edge answers a member's request for the module with a
   stand-in (`worker/held-components.ts`) and the member sees a placeholder that says who wrote
-  it, with one button. The server keeps out of it too: `call_component` imports nothing from a
-  canvas's own library while that library holds one (`server/component-commands.ts`), and a
-  held Component cannot be promoted. Guests are served the real module, so the people a link
-  invited still see what they built, with a session that reaches that canvas only. The hold
-  lifts when a member approves it (`POST /api/components/:module/approve`, edge-served, members
-  only, no agent tool and no platform RPC verb: that version's source put again as that member,
-  so the history shows who wrote it and who let it run) or when a member, or a member's turn,
-  writes the Component again. An approval is of ONE version, the one the member's page was shown
-  the placeholder for (the stand-in carries its `rev` and the approval names it back): if the
-  Component has changed since, nothing is approved, and a guest's edit after an approval is
-  held again. Nothing short of those two makes a guest's text a member's: a member's edit in
-  place of a held Component is refused, and restoring a version a non-member wrote brings it
-  back as that non-member's. A
+  it, with one button. The edge asks the store AFTER the container has answered, because a
+  write reaches the store before the container's disk. The server keeps out of it too:
+  `call_component` imports nothing from a canvas's own library while that library holds one
+  (`server/component-commands.ts`), and a held Component cannot be promoted. Guests are served
+  the real module, so the people a link invited still see what they built, with a session that
+  reaches that canvas only. The hold lifts in three ways, each a PERSON's act or a member's
+  own text: a member approves it (`POST /api/components/:module/approve`, members only,
+  same-site JSON only, no agent tool and no platform RPC verb: that version's source put again
+  as that member, so the history shows who wrote it and who let it run); a signed-in member's
+  own request replaces it whole (`person` on the write, which only the bridge's door sets, for
+  a request the edge stamped a member on and that came through no agent); or a version a
+  member wrote is restored. No agent's write lifts it, on anyone's turn: a turn's
+  `write_component` and `edit_component`, the MCP door and the voice agent are refused over a
+  held Component, and no agent but a guest's own is shown its source or its leading comment,
+  because an agent that has read the text can write it back. An approval is of ONE version,
+  the one the member's page was shown the placeholder for (the stand-in carries its `rev` and
+  the approval names it back): if the Component has changed since, nothing is approved, and a
+  guest's edit after an approval is held again. Before the approval is recorded the container
+  writes the module's file again from the store, so the file it serves is that version.
+  Restoring a version a non-member wrote brings it back as that non-member's. **A conversation
+  a guest has spoken in stays a guest's** (`ChatMeta.guest`): a member's send into it, a fork
+  of it, or an agent's message to it starts a guest's turn, whose Components are held. A
   version from before authors carried these marks has no author and is not held. _Avoid_:
   "sandboxed" (a held Component is not run at all for members; an approved one runs like any
   other).

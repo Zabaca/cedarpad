@@ -14,10 +14,13 @@
 // reaches that canvas and nothing else.
 //
 // It lifts when a member approves the Component (`handleComponentApprove`, a member-attributed
-// version of the same source) or when a member, or a member's turn, writes it again.
+// version of the same source), when a signed-in member's own request replaces it whole, or
+// when a version a member wrote is restored. No agent's write lifts it
+// (`worker/component-store.ts`).
 
 import { z } from 'zod';
 
+import { DATA_FILE_NAME_RE } from '../shared/bridge-wire.ts';
 import type { Database } from '../web-poc/lib/db/index.ts';
 import { getWorkspace } from '../web-poc/lib/db/queries/workspaces.ts';
 import { resolveCanvas } from './access.ts';
@@ -31,9 +34,11 @@ import { DEFAULT_CANVAS_ID } from './shell-routing.ts';
  *  (`src/component-loader.ts`): a held module must not be reachable by spelling its path
  *  another way, and answering a placeholder for a path that is not quite a module costs
  *  nothing. */
-const OWN_COMPONENT_FILE = /(?:^|\/)canvas-([A-Za-z0-9][A-Za-z0-9_-]*)\/components\/([A-Za-z][A-Za-z0-9_-]*)(?:\.[^/]*)?$/;
+const OWN_COMPONENT_FILE = /(?:^|\/)canvas-([A-Za-z0-9][A-Za-z0-9_-]*)\/components\/([A-Za-z][A-Za-z0-9_-]*)((?:\.[^/]*)?)$/;
 
-/** Pure: the own-tier Component a request path could name, else null. */
+/** Pure: the own-tier Component a request path could name, else null. A data file's own name
+ *  (`Sales.json`, the closed set of extensions a data file may have) names the data file, not
+ *  the Component `Sales` beside it: data is not code, is not held, and costs no lookup. */
 export function parseOwnComponentPath(pathname: string): { canvasId: string; module: string } | null {
   let path: string;
   try {
@@ -42,7 +47,8 @@ export function parseOwnComponentPath(pathname: string): { canvasId: string; mod
     return null;
   }
   const m = OWN_COMPONENT_FILE.exec(path.replace(/\\/g, '/').replace(/\/{2,}/g, '/'));
-  return m ? { canvasId: m[1] as string, module: m[2] as string } : null;
+  if (!m || DATA_FILE_NAME_RE.test(`${m[2]}${m[3]}`)) return null;
+  return { canvasId: m[1] as string, module: m[2] as string };
 }
 
 /** The module a member is served for a held Component. It imports the pad's own placeholder
@@ -56,9 +62,14 @@ export function heldModuleSource(info: { module: string; canvasId: string; by: s
 }
 
 /**
- * The answer to a member's GET, when it names a held Component; null when the request should
- * go on to the container as usual. A store failure is NOT caught: a request that cannot be
- * judged is not proxied.
+ * The answer to a member's GET, when it names a held Component; null when what the container
+ * answered may go to the member. A store failure is NOT caught: a request that cannot be
+ * judged is not answered with the container's response.
+ *
+ * Asked AFTER the container has answered (`worker/index.ts`), not before. A write reaches the
+ * store before it reaches the container's disk, so by the time the container has read a file
+ * a guest wrote, the store already says a guest wrote it. Asked before, a guest's write could
+ * land between the question and the container reading the file.
  */
 export async function serveHeldComponent(
   /** Opened only for a path that names a Component, so every other request costs nothing. */
@@ -89,6 +100,18 @@ export function parseApprovePath(pathname: string): string | null {
 
 const ApproveBody = z.object({ rev: z.number().int().positive() });
 
+/** The request is this site's own page asking, with a JSON body: the two things a form or a
+ *  script on another site cannot both do with a member's cookie. The cookie is SameSite=Lax,
+ *  which already keeps it off another site's POST; this does not rest on that alone. */
+function fromThisSiteAsJson(request: Request): boolean {
+  const origin = request.headers.get('origin');
+  const site = request.headers.get('sec-fetch-site');
+  if (origin === null && site === null) return false;
+  if (origin !== null && origin !== new URL(request.url).origin) return false;
+  if (site !== null && site !== 'same-origin') return false;
+  return (request.headers.get('content-type') ?? '').split(';')[0]?.trim().toLowerCase() === 'application/json';
+}
+
 /**
  * A member approves ONE version of a held Component on a canvas they can open. Members only,
  * and decided here, not by who is shown a button: the caller is a verified member session
@@ -96,6 +119,11 @@ const ApproveBody = z.object({ rev: z.number().int().positive() });
  * login page), never a turn's agent (no tool reaches it) and never the container (the platform
  * RPC has no such verb). 404s a canvas the caller may not read, like every edge route; 409
  * when the Component is no longer at the version the member named.
+ *
+ * `render` asks the workspace's container to write the module's file again from the store.
+ * It runs BEFORE the approval is recorded and must succeed: the container serves and imports
+ * the file, not the Record, so the file is made to be the version being approved first. A
+ * write that lands after that changes the Record's version, and the approval is then refused.
  */
 export async function handleComponentApprove(
   request: Request,
@@ -104,8 +132,10 @@ export async function handleComponentApprove(
   workspaceId: string,
   canvasId: string,
   module: string,
+  render: () => Promise<boolean>,
 ): Promise<Response> {
   if (request.method !== 'POST') return Response.json({ error: 'method not allowed' }, { status: 405 });
+  if (!fromThisSiteAsJson(request)) return Response.json({ error: 'forbidden' }, { status: 403 });
   const reachable =
     canvasId === DEFAULT_CANVAS_ID
       ? (await getWorkspace(db, workspaceId, user.id)) !== null
@@ -113,13 +143,21 @@ export async function handleComponentApprove(
   if (!reachable) return Response.json({ error: 'canvas not found' }, { status: 404 });
   const body = ApproveBody.safeParse(await request.json().catch(() => null));
   if (!body.success) return Response.json({ error: 'name the version to approve: { rev }' }, { status: 400 });
+  const notWaiting = () => Response.json({ error: 'this component is not waiting for approval' }, { status: 409 });
+  const changed = () =>
+    Response.json({ error: 'this component changed after you opened it; reload the canvas to see the current one' }, { status: 409 });
   try {
-    const result = await componentStore(d1RecordStore(db)).approve({ workspaceId, canvasId, name: module, rev: body.data.rev, userId: user.id });
-    if ('rev' in result) return Response.json({ ok: true, rev: result.rev });
-    if (result.refused === 'changed') {
-      return Response.json({ error: 'this component changed after you opened it; reload the canvas to see the current one' }, { status: 409 });
+    const store = componentStore(d1RecordStore(db));
+    const key = { workspaceId, canvasId, name: module };
+    const held = await store.held(key);
+    if (!held) return notWaiting();
+    if (held.rev !== body.data.rev) return changed();
+    if (!(await render().catch(() => false))) {
+      return Response.json({ error: 'the workspace could not be reached to prepare this component; try again' }, { status: 502 });
     }
-    return Response.json({ error: 'this component is not waiting for approval' }, { status: 409 });
+    const result = await store.approve({ ...key, rev: body.data.rev, userId: user.id });
+    if ('rev' in result) return Response.json({ ok: true, rev: result.rev });
+    return result.refused === 'changed' ? changed() : notWaiting();
   } catch (e) {
     return Response.json({ error: (e as Error).message }, { status: 400 });
   }

@@ -667,26 +667,26 @@ export default {
       );
     }
 
-    // A member approves a held Component (worker/held-components.ts). Edge-served: it is a
+    // A member approves a held Component (worker/held-components.ts). Edge-answered: it is a
     // decision about what may run in members' browsers, so it belongs to the side that knows
-    // who is a member, and no container is woken for it.
+    // who is a member. The container is asked one thing first, to write the module's file
+    // again from the store, so the file it serves is the version being approved.
     const approveModule = parseApprovePath(url.pathname);
     if (approveModule !== null) {
-      return handleComponentApprove(
-        request,
-        createDbForWorker(env as unknown as Bindings),
-        user,
-        workspaceId,
-        request.headers.get(CANVAS_ID_HEADER) ?? DEFAULT_CANVAS_ID,
-        approveModule,
-      );
-    }
-
-    // A held Component is answered here with a placeholder and never proxied: a member's
-    // browser does not import code a guest wrote until a member has approved it.
-    if (request.method === 'GET') {
-      const held = await serveHeldComponent(() => d1RecordStore(createDbForWorker(env as unknown as Bindings)), workspaceId, url.pathname);
-      if (held) return held;
+      const approveCanvas = request.headers.get(CANVAS_ID_HEADER) ?? DEFAULT_CANVAS_ID;
+      const render = async () =>
+        (
+          await serveWorkspace(
+            new Request(`${url.origin}/api/components/${encodeURIComponent(approveModule)}/render`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', [CANVAS_ID_HEADER]: approveCanvas, [CANVAS_AUTHOR_HEADER]: user.id },
+              body: '{}',
+            }),
+            env,
+            coords,
+          )
+        ).ok;
+      return handleComponentApprove(request, createDbForWorker(env as unknown as Bindings), user, workspaceId, approveCanvas, approveModule, render);
     }
 
     // Container debug routes, gated like everything else here: `/__recycle` destroys the
@@ -724,6 +724,16 @@ export default {
     }
 
     const res = await serveWorkspace(proxied, env, coords);
+    // A held Component: the member is answered a placeholder in place of what the container
+    // just served, which their browser never sees (worker/held-components.ts says why this is
+    // asked after the container answered and not before).
+    if (request.method === 'GET') {
+      const held = await serveHeldComponent(() => d1RecordStore(createDbForWorker(env as unknown as Bindings)), workspaceId, url.pathname);
+      if (held) {
+        await res.body?.cancel().catch(() => {});
+        return held;
+      }
+    }
     const usage = res.ok ? proxiedRequestEvent(request.method, url.pathname, request.headers.get(CANVAS_ID_HEADER)) : null;
     if (usage) {
       track(env, ctx, { event: usage.event, distinctId: user.id, properties: { workspace_id: workspaceId, ...usage.properties } });

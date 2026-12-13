@@ -19,6 +19,15 @@ import { serviceToken, verifyServiceToken } from './service-token.ts';
  * container process, which has no Better Auth cookie. */
 export const PLATFORM_RPC_PATH = '/api/platform-rpc';
 
+/**
+ * Sent on every call by a container that marks what a guest writes and holds it back from its
+ * own imports (`shared/guest-author.ts`). A container from before that sends nothing, and
+ * until it is replaced the edge refuses it the writes a guest could be behind
+ * (`worker/platform-rpc.ts`): a release replaces the edge first, and a held Component in a
+ * container that does not know the word would still be imported there.
+ */
+export const HOLDS_GUEST_WRITES_HEADER = 'x-holds-guest-writes';
+
 /** The HMAC message. Key separation: the bearer is derived from a key rather than being it,
  * so this credential can never be replayed as anything else. */
 const TOKEN_LABEL = 'platform-rpc/v1';
@@ -117,6 +126,10 @@ export const ComponentWriteInput = z.object({
   userId: z.string().min(1).nullable(),
   name: ComponentName,
   source: z.string().refine((s) => s.trim().length > 0, 'source must be non-empty'),
+  /** The write is a signed-in member's own request (the edge stamped who, and it did not come
+   *  through an agent), replacing the text whole. The one write besides an approval that may
+   *  take a held Component (`worker/component-store.ts`); absent for every agent's. */
+  person: z.boolean().optional(),
 });
 export type ComponentWriteInput = z.infer<typeof ComponentWriteInput>;
 

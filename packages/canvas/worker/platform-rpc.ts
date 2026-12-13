@@ -8,6 +8,7 @@ import {
   type ComponentWriteOutput,
   type DataReadOutput,
   type DataWriteOutput,
+  HOLDS_GUEST_WRITES_HEADER,
   PlatformRpcRequest,
   type SkillListOutput,
   type SkillWriteOutput,
@@ -16,7 +17,9 @@ import {
 import { workspaceKey } from '../shared/workspace-key.ts';
 import { workspaceOfCanvas } from './canvas-workspace.ts';
 import { componentCatalog } from './component-catalog.ts';
-import { componentStore } from './component-store.ts';
+import { HeldComponentError, componentStore } from './component-store.ts';
+import { isOutsideAuthor } from '../shared/guest-author.ts';
+import { listShareLinks } from '../web-poc/lib/db/queries/share-links.ts';
 import { dataStore } from './data-store.ts';
 import { d1RecordStore } from './record-store.ts';
 import { d1SkillFileStore } from './skill-file-store.ts';
@@ -110,6 +113,34 @@ async function workspaceExists(db: Database, workspaceId: string): Promise<boole
  */
 const tierCanvas = (tier: 'own' | 'shared', canvasId: string): string | null => (tier === 'shared' ? null : canvasId);
 
+/**
+ * The release window. The edge is replaced first and each workspace's container after it (on
+ * its next request, or by its own deploy step), and a container from before 0.5.4 neither
+ * marks what a guest's turn writes nor keeps a held Component out of its own imports. So until
+ * a container says it does (HOLDS_GUEST_WRITES_HEADER), the edge refuses it every Component
+ * write a guest could be behind: one that carries a guest's mark, and one with no author on a
+ * canvas that has a live link a guest can author through. Nothing lands, in the store or (the
+ * store being written first) on that container's disk. A member's write is always attributed
+ * and is not touched.
+ */
+async function guestWriteFromOlderContainer(
+  request: Request,
+  db: Database,
+  workspaceId: string,
+  canvasId: string,
+  userId: string | null,
+): Promise<Response | null> {
+  if (request.headers.get(HOLDS_GUEST_WRITES_HEADER) === '1') return null;
+  const couldBeAGuests =
+    isOutsideAuthor(userId) ||
+    (userId === null &&
+      (await listShareLinks(db, canvasId)).some(
+        (l) => l.workspaceId === workspaceId && l.revokedAt === null && (l.guestChat || l.guestEditSource || l.guestHuddle),
+      ));
+  if (!couldBeAGuests) return null;
+  return Response.json({ error: 'this workspace is being updated and cannot save this component yet; try again in a few minutes' }, { status: 409 });
+}
+
 /** `POST /api/platform-rpc` — the named operations, nothing else. */
 export async function handlePlatformRpc(request: Request, env: PlatformRpcEnv, deps: PlatformRpcDeps): Promise<Response> {
   const secret = env.BETTER_AUTH_SECRET;
@@ -127,20 +158,29 @@ export async function handlePlatformRpc(request: Request, env: PlatformRpcEnv, d
   // rule and the non-empty rule are IN the contract, so a bad payload is a 400 here and never
   // something the store has to be trusted to catch. What is left is ownership, then the write.
   if (parsed.data.op === 'component.write') {
-    const { workspaceId, canvasId, tier, userId, name, source } = parsed.data.input;
+    const { workspaceId, canvasId, tier, userId, name, source, person } = parsed.data.input;
     if (!(await canvasBelongsToWorkspace(deps.db, workspaceId, canvasId))) {
       return Response.json({ error: 'forbidden' }, { status: 403 });
     }
-    // Deliberately NOT caught: a store failure must reach the container as a non-2xx so the
-    // tool call fails and the agent retries. Swallowing it here is the 2026-07-29 shape.
-    const { rev } = await componentStore(d1RecordStore(deps.db)).write({
-      workspaceId,
-      canvasId: tierCanvas(tier, canvasId),
-      name,
-      source,
-      userId,
-    });
-    return Response.json({ rev } satisfies ComponentWriteOutput);
+    const updating = await guestWriteFromOlderContainer(request, deps.db, workspaceId, canvasId, userId);
+    if (updating) return updating;
+    // A store FAILURE is deliberately not caught: it must reach the container as a non-2xx so
+    // the tool call fails and the agent retries. Swallowing it here is the 2026-07-29 shape.
+    // A held Component is not a failure but a refusal with a reason, so that one is answered.
+    try {
+      const { rev } = await componentStore(d1RecordStore(deps.db)).write({
+        workspaceId,
+        canvasId: tierCanvas(tier, canvasId),
+        name,
+        source,
+        userId,
+        person,
+      });
+      return Response.json({ rev } satisfies ComponentWriteOutput);
+    } catch (err) {
+      if (err instanceof HeldComponentError) return Response.json({ error: err.message }, { status: 409 });
+      throw err;
+    }
   }
 
   if (parsed.data.op === 'component.read') {
@@ -182,6 +222,8 @@ export async function handlePlatformRpc(request: Request, env: PlatformRpcEnv, d
     if (!(await canvasBelongsToWorkspace(deps.db, workspaceId, canvasId))) {
       return Response.json({ error: 'forbidden' }, { status: 403 });
     }
+    const updating = await guestWriteFromOlderContainer(request, deps.db, workspaceId, canvasId, userId);
+    if (updating) return updating;
     // Store failures are, as above, deliberately NOT caught. A version that does not exist is
     // a different thing entirely — the caller asked for something that was never written — so
     // it is an answer with a status, not an exception, and above all not a silent success.

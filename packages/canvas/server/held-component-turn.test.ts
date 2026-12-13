@@ -32,12 +32,21 @@ const PACKAGE_DIR = fileURLToPath(new URL('..', import.meta.url));
 const MIGRATIONS_DIR = fileURLToPath(new URL('../web-poc/lib/db/migrations', import.meta.url));
 
 type Answer = { text: string; isError: boolean };
+type DoorAnswer = { status: number; text: string };
+type Steps = Record<string, Answer> & {
+  voiceWriteStatus?: number;
+  voiceCallStatus?: number;
+  burstStatuses?: number[];
+  burstFile?: string;
+  renderedFile?: string;
+  renderMissingLeftAFile?: boolean;
+} & Partial<Record<'personAgentPut' | 'personOwnPut' | 'memberDoorEdit' | 'agentDoorRead' | 'agentDoorWrite' | 'unattributedDoorWrite' | 'render' | 'renderMissing', DoorAnswer>>;
 
 let db: ReturnType<typeof makeDb>;
 let edge: ReturnType<typeof Bun.serve>;
 let scratch: string;
 let mark: string;
-let canvases: { chat: string; voice: string; member: string };
+let canvases: { chat: string; voice: string; member: string; person: string; burst: string };
 
 beforeAll(async () => {
   const client = createClient({ url: ':memory:' });
@@ -49,7 +58,13 @@ beforeAll(async () => {
   }
   db = makeDb(client);
   const canvas = async (name: string) => (await canvasRegistry.create(db, { workspaceId: WORKSPACE, name })).id;
-  canvases = { chat: await canvas('Chat'), voice: await canvas('Voice'), member: await canvas('Member') };
+  canvases = {
+    chat: await canvas('Chat'),
+    voice: await canvas('Voice'),
+    member: await canvas('Member'),
+    person: await canvas('Person'),
+    burst: await canvas('Burst'),
+  };
   edge = Bun.serve({
     port: 0,
     fetch: (req) =>
@@ -68,9 +83,7 @@ afterAll(() => {
 });
 
 /** The container's half, as a process with this test's edge in front of it. */
-async function container(
-  phase: 'held' | 'approved',
-): Promise<Record<string, Answer> & { voiceWriteStatus?: number; voiceCallStatus?: number; memberDoorEditStatus?: number }> {
+async function container(phase: 'held' | 'approved'): Promise<Steps> {
   const child = Bun.spawn([process.execPath, 'server/held-component-turn.driver.ts'], {
     cwd: PACKAGE_DIR,
     env: {
@@ -84,6 +97,8 @@ async function container(
       HELD_CHAT_CANVAS: canvases.chat,
       HELD_VOICE_CANVAS: canvases.voice,
       HELD_MEMBER_CANVAS: canvases.member,
+      HELD_PERSON_CANVAS: canvases.person,
+      HELD_BURST_CANVAS: canvases.burst,
       HELD_GUEST_AUTHOR: GUEST,
     },
     stdout: 'pipe',
@@ -120,12 +135,31 @@ describe('a held Component and the server', () => {
         expect(held[step]?.isError, step).toBe(true);
         expect(held[step]?.text, step).toContain('that no member has approved');
       }
-      // A member's turn did not make it a member's by editing it or by restoring it: the edit
-      // is refused, the restore lands as the guest's, and every version is still the guest's.
+      // No agent made it a member's. The edit and the whole rewrite are refused on a member's
+      // turn, at the door for a member's outside agent and for a caller with no author, and
+      // each is told what a PERSON can do, never to write it again.
       expect(held.chatGuestEdit?.isError).toBe(false);
-      expect(held.chatMemberEditsGuests?.isError).toBe(true);
-      expect(held.chatMemberEditsGuests?.text).toContain("waiting for a member's approval");
-      expect(held.memberDoorEditStatus).toBe(409);
+      for (const step of ['chatMemberEditsGuests', 'chatMemberWritesGuests'] as const) {
+        expect(held[step]?.isError, step).toBe(true);
+        expect(held[step]?.text, step).toContain("waiting for a member's approval");
+        expect(held[step]?.text, step).toContain('Approve button');
+        expect(held[step]?.text, step).not.toContain('write_component');
+      }
+      for (const step of ['memberDoorEdit', 'agentDoorWrite', 'unattributedDoorWrite'] as const) {
+        expect(held[step]?.status, step).toBe(400);
+        expect(held[step]?.text, step).toContain('Approve button');
+      }
+      // Nor is its source shown to any agent but the guest's own, so it cannot be copied
+      // under another name: the refusal carries none of the module's text.
+      expect(held.chatGuestReadsOwn).toMatchObject({ isError: false });
+      expect(held.chatGuestReadsOwn?.text).toContain('appendFileSync');
+      expect(held.chatMemberReadsGuests?.isError).toBe(true);
+      expect(held.chatMemberReadsGuests?.text).toContain('not shown to an agent');
+      expect(held.chatMemberReadsGuests?.text).not.toContain('appendFileSync');
+      expect(held.agentDoorRead?.status).toBe(409);
+      expect(held.agentDoorRead?.text).not.toContain('appendFileSync');
+      // The restore lands as the guest's, and every version is still the guest's: three, so
+      // none of the refused writes left one.
       expect(held.chatMemberRestoresGuests?.isError).toBe(false);
       expect(await store().held(key(canvases.chat, 'ByGuest'))).toEqual({ by: GUEST, rev: 3 }); // written, edited, restored
       expect((await store().history(key(canvases.chat, 'ByGuest'))).map((v) => v.createdBy)).toEqual([GUEST, GUEST, GUEST]);
@@ -140,8 +174,35 @@ describe('a held Component and the server', () => {
         expect(held[step]?.text, step).toContain('the voice agent, in a huddle a guest had joined');
       }
 
-      // What ran in the container's process: the control, and nothing else.
-      expect(marks()).toEqual(['imported:ByMember', 'ran:ByMember']);
+      // A signed-in member's own whole write is the one rewrite that takes a held Component:
+      // refused to that member's agent, accepted from the member, and what then runs is the
+      // member's text.
+      expect(held.personGuestWrite?.isError).toBe(false);
+      expect(held.personAgentPut?.status).toBe(400);
+      // (502, like every accepted write here: the write landed, and there is no sync room in
+      // this process to tell open pages to reload. A refused write is a 400.)
+      expect(held.personOwnPut?.status).toBe(502);
+      expect(await store().held(key(canvases.person, 'Taken'))).toBeNull();
+      expect((await store().history(key(canvases.person, 'Taken'))).map((v) => v.createdBy)).toEqual(['u_member', GUEST]);
+      expect(held.personMemberCalls).toMatchObject({ isError: false });
+
+      // Twelve overlapping saves to one component: all accepted, twelve versions, and the file
+      // on disk is the text of the LAST version the store holds, not of an earlier one.
+      expect(held.burstStatuses).toEqual(Array(12).fill(502));
+      const burst = await store().read(key(canvases.burst, 'Burst'));
+      expect(await store().history(key(canvases.burst, 'Burst'))).toHaveLength(12);
+      expect(held.burstFile).toBe(burst as string);
+      // Writing the file again from the store (what an approval asks first) puts the store's
+      // text back over whatever was on disk, and makes no file for a module with no Record.
+      expect(held.render).toMatchObject({ status: 200 });
+      expect(JSON.parse(held.render?.text ?? '{}')).toEqual({ ok: true, rendered: true });
+      expect(held.renderedFile).toBe(burst as string);
+      expect(JSON.parse(held.renderMissing?.text ?? '{}')).toEqual({ ok: true, rendered: false });
+      expect(held.renderMissingLeftAFile).toBe(false);
+
+      // What ran in the container's process: the control and the member's own rewrite, and
+      // nothing a guest's side wrote.
+      expect(marks()).toEqual(['imported:ByMember', 'ran:ByMember', 'imported:PersonMember', 'ran:PersonMember']);
     },
     120_000,
   );
@@ -156,7 +217,7 @@ describe('a held Component and the server', () => {
 
       expect(approved.chatMemberCallsGuests).toMatchObject({ isError: false });
       expect(approved.voiceMemberCalls).toMatchObject({ isError: false });
-      expect(marks().slice(2)).toEqual(['imported:ChatByGuest', 'ran:ChatByGuest', 'imported:VoiceByVoice', 'ran:VoiceByVoice']);
+      expect(marks().slice(4)).toEqual(['imported:ChatByGuest', 'ran:ChatByGuest', 'imported:VoiceByVoice', 'ran:VoiceByVoice']);
     },
     120_000,
   );

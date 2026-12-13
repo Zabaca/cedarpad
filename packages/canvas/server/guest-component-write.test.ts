@@ -128,6 +128,9 @@ describe('the writes NO capability re-opens on this door', () => {
       ['/api/canvas/shapes/update', { shapes: [] }],
       ['/api/canvas/delete', { ids: [] }],
       ['/api/components/place', { module: OWN, x: 0, y: 0 }],
+      // Writing a module's file again from the store is asked by the edge, for a member's
+      // approval; no link reaches it.
+      [`/api/components/${OWN}/render`, {}],
     ] as const) {
       expect((await handleRequest(guestReq(p, 'POST', everything, body))).status).toBe(403);
     }
@@ -143,9 +146,11 @@ describe('the writes NO capability re-opens on this door', () => {
 // holds the Component back from members until one approves it (worker/held-components.ts).
 describe("a guest's write is attributed to the guest, never to a member or to nobody", () => {
   const authors: Array<string | null> = [];
+  const persons: boolean[] = [];
   const restore = setAuthoredStores({
-    components: (author) => {
+    components: (author, person = false) => {
       authors.push(author);
+      persons.push(person);
       return null;
     },
     skills: () => null,
@@ -169,5 +174,7 @@ describe("a guest's write is attributed to the guest, never to a member or to no
     await handleRequest(forged);
     expect(authors).toEqual([UNKNOWN_GUEST_AUTHOR, UNKNOWN_GUEST_AUTHOR]);
     expect(authors.every(isOutsideAuthor)).toBe(true);
+    // And never a member's own request, which is what may replace a held Component whole.
+    expect(persons.some(Boolean)).toBe(false);
   });
 });

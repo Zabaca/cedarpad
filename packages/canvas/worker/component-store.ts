@@ -19,8 +19,14 @@ export type TierMove = { workspaceId: string; canvasId: string; name: string; us
 
 export interface ComponentStore {
   /** Create or overwrite an own- or shared-tier Component. Throws on an invalid name or
-   *  an empty source — a Component write that cannot be persisted must FAIL, never lie. */
-  write(input: ComponentKey & { source: string; userId: string | null }): Promise<{ rev: number }>;
+   *  an empty source: a Component write that cannot be persisted must FAIL, never lie.
+   *
+   *  Over a HELD Component (see `held`) it throws `HeldComponentError` unless the writer is
+   *  itself a non-member (their write stays held) or `person` is set: a signed-in member's own
+   *  request, replacing the text whole. An agent's write is never that, whoever's turn it is:
+   *  an agent that has read the held text can write it back, and saving that under a member's
+   *  name would be an approval nobody gave. */
+  write(input: ComponentKey & { source: string; userId: string | null; person?: boolean }): Promise<{ rev: number }>;
   /** A Component's current source, or null when that tier holds none. */
   read(key: ComponentKey): Promise<string | null>;
   /** Every version of a Component, newest first; empty when it has none. Answers for a
@@ -64,11 +70,26 @@ export function assertComponentName(name: string): void {
   }
 }
 
+/** A write over a held Component that only a member's approval, or a member's own whole
+ *  rewrite, may make. A refusal with a reason to read, not a store failure to retry. */
+export class HeldComponentError extends Error {
+  constructor(name: string, by: string) {
+    super(
+      `component "${name}" was written by ${describeOutsideAuthor(by)} and is waiting for a member's approval, so it cannot be changed or replaced here. A member approves it with the Approve button on its card on the canvas, or restore_component brings back a version a member wrote. Do not copy its source into another component.`,
+    );
+    this.name = 'HeldComponentError';
+  }
+}
+
 export function componentStore(records: RecordStore): ComponentStore {
   return {
-    write: async ({ source, userId, ...key }) => {
+    write: async ({ source, userId, person, ...key }) => {
       assertComponentName(key.name);
       if (typeof source !== 'string' || source.trim().length === 0) throw new Error('source must be non-empty');
+      if (!person && !isOutsideAuthor(userId)) {
+        const head = await records.head(key);
+        if (head?.kind === 'component' && isOutsideAuthor(head.updatedBy)) throw new HeldComponentError(key.name, head.updatedBy);
+      }
       const row = await records.put({ ...key, kind: 'component', source, updatedBy: userId });
       return { rev: row.rev };
     },
@@ -95,7 +116,7 @@ export function componentStore(records: RecordStore): ComponentStore {
     },
     held: async (key) => {
       assertComponentName(key.name);
-      const row = await records.get(key);
+      const row = await records.head(key);
       return row && row.kind === 'component' && isOutsideAuthor(row.updatedBy) ? { by: row.updatedBy, rev: row.rev } : null;
     },
     approve: async ({ userId, rev, ...key }) => {
@@ -103,7 +124,7 @@ export function componentStore(records: RecordStore): ComponentStore {
       // An approver is a member. The edge passes a verified session's user id; a mark here
       // would be a held Component "approved" into still being held, or worse a caller error.
       if (isOutsideAuthor(userId)) throw new Error('only a member can approve a component');
-      const row = await records.get(key);
+      const row = await records.head(key);
       if (!row || row.kind !== 'component' || !isOutsideAuthor(row.updatedBy)) return { refused: 'not_held' };
       if (row.rev !== rev) return { refused: 'changed' };
       // The store changes the author only while the Record is still at `rev`, in one step

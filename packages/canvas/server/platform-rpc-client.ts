@@ -16,6 +16,7 @@ import {
   DataReadOutput,
   type DataWriteInput,
   DataWriteOutput,
+  HOLDS_GUEST_WRITES_HEADER,
   PLATFORM_RPC_PATH,
   PlatformRpcRequest,
   type SkillListInput,
@@ -96,7 +97,11 @@ export function platformRpc(config: PlatformRpcConfig): PlatformRpc | null {
   const strictFetch = async (body: PlatformRpcRequest): Promise<Response> =>
     await doFetch(`${origin}${PLATFORM_RPC_PATH}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${await platformRpcToken(secret)}` },
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${await platformRpcToken(secret)}`,
+        [HOLDS_GUEST_WRITES_HEADER]: '1',
+      },
       body: JSON.stringify(PlatformRpcRequest.parse(body)),
     });
 

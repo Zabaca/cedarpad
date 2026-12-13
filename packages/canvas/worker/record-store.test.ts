@@ -140,6 +140,31 @@ describe.each(implementations)('RecordStore (%s)', (_name, make) => {
     });
   });
 
+  // Who wrote the live Record and at which rev, without its source: the question asked on
+  // every module a member's page loads and before every write over a Component.
+  describe('the head of a Record', () => {
+    const key = (w: string) => ({ workspaceId: w, canvasId: 'cv_1', name: 'Card' });
+
+    test('kind, rev and author of the live Record, and no source', async () => {
+      const store = make();
+      const w = ws();
+      expect(await store.head(key(w))).toBeNull();
+      await store.put({ ...key(w), kind: 'component', source: 'v1', updatedBy: 'u_1' });
+      await store.put({ ...key(w), kind: 'component', source: 'v2', updatedBy: 'guest:0123456789ab' });
+      expect(await store.head(key(w))).toEqual({ kind: 'component', rev: 2, updatedBy: 'guest:0123456789ab' });
+    });
+
+    test('a deleted Record has none; another canvas or the shared tier is another Record', async () => {
+      const store = make();
+      const w = ws();
+      await store.put({ ...key(w), kind: 'component', source: 'v1', updatedBy: 'guest:0123456789ab' });
+      expect(await store.head({ ...key(w), canvasId: 'cv_2' })).toBeNull();
+      expect(await store.head({ ...key(w), canvasId: null })).toBeNull();
+      await store.softDelete(key(w));
+      expect(await store.head(key(w))).toBeNull();
+    });
+  });
+
   // What approving a held Component is made of: the author changes only while the Record is
   // still the version named, in one step, and the source that changes hands is that version's.
   describe('putting the current source again under another author, at a named rev', () => {

@@ -106,11 +106,11 @@ export interface ComponentRecords {
  * "who changed this", and a placeholder there is a history that LOOKS attributed and is not.
  * `userId` is ATTRIBUTION — the edge decides permission itself.
  */
-export function componentRecordsOver(rpc: PlatformRpc, workspaceId: string, author: string | null): ComponentRecords {
+export function componentRecordsOver(rpc: PlatformRpc, workspaceId: string, author: string | null, person = false): ComponentRecords {
   const userId = author;
   return {
     write: async (tier, canvasId, module, source) =>
-      void (await rpc.componentWrite({ workspaceId, canvasId, tier, userId, name: module, source })),
+      void (await rpc.componentWrite({ workspaceId, canvasId, tier, userId, name: module, source, ...(person ? { person: true } : {}) })),
     read: (tier, canvasId, module) => rpc.componentRead({ workspaceId, canvasId, tier, name: module }),
     history: (tier, canvasId, module) => rpc.componentHistory({ workspaceId, canvasId, tier, name: module }),
     restore: (tier, canvasId, module, version) =>
@@ -133,9 +133,47 @@ const recordsDoor = (() => {
   return rpc ? { rpc, workspaceId: env.CANVAS_WORKSPACE || 'default' } : null;
 })();
 
-/** The env-wired store whose writes are attributed to `author`; null with no edge in front. */
-export function componentRecordsFor(author: string | null): ComponentRecords | null {
-  return recordsDoor ? componentRecordsOver(recordsDoor.rpc, recordsDoor.workspaceId, author) : null;
+/** The env-wired store whose writes are attributed to `author`; null with no edge in front.
+ *  `person`: the write is a signed-in member's own request and not an agent's, which is what
+ *  lets a whole rewrite take a held Component (`worker/component-store.ts`). Only the bridge's
+ *  own door can know that, so only it ever passes it. */
+export function componentRecordsFor(author: string | null, person = false): ComponentRecords | null {
+  return recordsDoor ? componentRecordsOver(recordsDoor.rpc, recordsDoor.workspaceId, author, person) : null;
+}
+
+/**
+ * One writer at a time per module name, in this process. A write is two steps (the Record,
+ * then the file), and two of them interleaved can leave the file a version behind the Record:
+ * the second save's Record lands last while the first save's file does. The file is what the
+ * pad is served and what `call_component` imports, and who wrote the Record is what decides
+ * whether a member is served it at all, so the two must not disagree. Everything in this
+ * process that writes a component file goes through here.
+ */
+const componentLocks = new Map<string, Promise<unknown>>();
+function withComponentLock<T>(module: string, run: () => Promise<T>): Promise<T> {
+  const before = componentLocks.get(module) ?? Promise.resolve();
+  const mine = before.then(run, run);
+  const settled = mine.catch(() => {});
+  componentLocks.set(module, settled);
+  void settled.then(() => {
+    if (componentLocks.get(module) === settled) componentLocks.delete(module);
+  });
+  return mine;
+}
+
+/**
+ * Write the own-tier file of `module` again from its Record, whatever is on disk now. Asked by
+ * the edge before a member's approval takes effect (`worker/held-components.ts`), so the file
+ * a member is then served is the text of the version they approved. True when there was a
+ * Record to render. With no store in front of this process there is nothing to render from.
+ */
+export async function renderComponent(
+  module: string,
+  canvasId: string = DEFAULT_CANVAS_ID,
+  records: ComponentRecords | null = componentRecordStore,
+): Promise<boolean> {
+  fileIn(ownDir(canvasId), module); // validates the name before anything is asked
+  return withComponentLock(module, async () => (await materializeComponent(module, canvasId, records)) !== null);
 }
 
 /** The store reads and materialization go through. Null = no edge in front of this process.
@@ -215,10 +253,10 @@ export async function heldAuthorOf(
   return (await records.list(canvasId)).find((c) => c.name === module && c.tier === 'own')?.heldBy ?? null;
 }
 
-/** What a member's edit of a held Component is told. An edit keeps the rest of the text, so it
- *  would hand a member's name to code no member has approved: approving is the way to do that. */
-export const heldEditRefusal = (module: string, by: string): string =>
-  `${module} was written by ${describeOutsideAuthor(by)} and is waiting for a member's approval, so it cannot be edited in place. A member approves it on the canvas first, or write_component replaces it whole.`;
+/** What an agent is told when it asks for the source of a held Component. An agent that has
+ *  read the text can write it back under another name, and that copy would be a member's. */
+export const heldReadRefusal = (module: string, by: string): string =>
+  `${module} was written by ${describeOutsideAuthor(by)} and is waiting for a member's approval. Its source is not shown to an agent until a member approves it with the Approve button on its card on the canvas.`;
 
 /**
  * True when the module IS the workspace's shared source — which the Record decides, not the
@@ -365,12 +403,16 @@ async function resolvedTier(module: string, canvasId: string, records: Component
  * the next bad boot. The file write is best-effort by comparison: under on-demand
  * materialization it is only an HMR trigger.
  */
-export async function writeComponent(
+export function writeComponent(
   module: string,
   source: string,
   canvasId: string = DEFAULT_CANVAS_ID,
   records: ComponentRecords | null = componentRecordStore,
 ): Promise<void> {
+  return withComponentLock(module, () => writeComponentUnlocked(module, source, canvasId, records));
+}
+
+async function writeComponentUnlocked(module: string, source: string, canvasId: string, records: ComponentRecords | null): Promise<void> {
   if (typeof source !== 'string' || source.trim().length === 0) throw new Error('source must be non-empty');
   const shared = (await resolvedTier(module, canvasId, records)) === 'shared';
   const dir = shared ? SHARED_DIR : ownDir(canvasId);
@@ -438,11 +480,13 @@ export async function restoreComponent(
   // let `component_history` list a promoted module's past while the restore quietly rebuilt
   // it in the canvas's own library — a fork of the one live source, which promote exists to
   // prevent.
-  const tier = await resolvedTier(module, canvasId, records);
-  const rev = await records.restore(tier, canvasId, module, version);
-  if (rev === null) throw new Error(`no version ${version} of "${module}" — component_history lists the versions that exist`);
-  await (tier === 'shared' ? materializeSharedComponent : materializeComponent)(module, canvasId, records);
-  return rev;
+  return withComponentLock(module, async () => {
+    const tier = await resolvedTier(module, canvasId, records);
+    const rev = await records.restore(tier, canvasId, module, version);
+    if (rev === null) throw new Error(`no version ${version} of "${module}": component_history lists the versions that exist`);
+    await (tier === 'shared' ? materializeSharedComponent : materializeComponent)(module, canvasId, records);
+    return rev;
+  });
 }
 
 // Data files live NEXT TO components so vite resolves `import data from "./sales.json"`.
@@ -560,6 +604,19 @@ export async function editComponent(
   replaceAll = false,
   records: ComponentRecords | null = componentRecordStore,
 ): Promise<void> {
+  // The read and the write are one step under the module's lock, so a save that lands between
+  // them is not silently undone by this edit.
+  return withComponentLock(module, () => editComponentUnlocked(module, oldStr, newStr, canvasId, replaceAll, records));
+}
+
+async function editComponentUnlocked(
+  module: string,
+  oldStr: string,
+  newStr: string,
+  canvasId: string,
+  replaceAll: boolean,
+  records: ComponentRecords | null,
+): Promise<void> {
   const cur = await readComponent(module, canvasId, records);
   const first = cur.indexOf(oldStr);
   if (first === -1) throw new Error('old_string not found — read_component first and copy the exact text');
@@ -569,7 +626,7 @@ export async function editComponent(
   // split/join rather than a RegExp: the anchor is arbitrary source text, and escaping it
   // into a pattern is a bug waiting for the first component containing a `(` or a `$`.
   const next = replaceAll ? cur.split(oldStr).join(newStr) : cur.slice(0, first) + newStr + cur.slice(first + oldStr.length);
-  await writeComponent(module, next, canvasId, records);
+  await writeComponentUnlocked(module, next, canvasId, records);
 }
 
 /**

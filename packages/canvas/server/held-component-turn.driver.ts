@@ -9,9 +9,11 @@
 // It prints one JSON object: what each step answered. The test reads that, and a file every
 // module under test appends its name to if its top level ever runs.
 
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+
 import { z } from 'zod';
 
-import { CANVAS_ID_HEADER } from '../shared/bridge-wire.ts';
+import { AGENT_CALL_HEADER, CANVAS_AUTHOR_HEADER, CANVAS_ID_HEADER } from '../shared/bridge-wire.ts';
 import { createStore } from '../src/store.ts';
 import { createCanvasToolDefs } from './agent.ts';
 import { handleRequest } from './bridge.ts';
@@ -22,6 +24,8 @@ const Env = z.object({
   HELD_CHAT_CANVAS: z.string().min(1),
   HELD_VOICE_CANVAS: z.string().min(1),
   HELD_MEMBER_CANVAS: z.string().min(1),
+  HELD_PERSON_CANVAS: z.string().min(1),
+  HELD_BURST_CANVAS: z.string().min(1),
   HELD_GUEST_AUTHOR: z.string().min(1),
 });
 const env = Env.parse(process.env);
@@ -72,6 +76,21 @@ const memberTurn = (canvasId: string) => turn(canvasId, 'u_member', false);
 const voice = (canvasId: string, method: string, path: string, body: unknown) =>
   handleRequest(new Request(`http://localhost${path}`, { method, headers: huddleBridgeHeaders(canvasId, { seen: true }), body: JSON.stringify(body) }));
 
+/** A call on the bridge's door with the headers the edge would have put on it. */
+const door = async (canvasId: string, method: string, path: string, headers: Record<string, string>, body?: unknown) => {
+  const res = await handleRequest(
+    new Request(`http://localhost${path}`, {
+      method,
+      headers: { 'content-type': 'application/json', [CANVAS_ID_HEADER]: canvasId, ...headers },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    }),
+  );
+  return { status: res.status, text: await res.text() };
+};
+const asMember = { [CANVAS_AUTHOR_HEADER]: 'u_member' };
+const asMembersAgent = { ...asMember, [AGENT_CALL_HEADER]: '1' };
+const fileOf = (canvasId: string, module: string) => `src/canvas-${canvasId}/components/${module}.tsx`;
+
 const out: Record<string, unknown> = {};
 
 if (env.HELD_PHASE === 'held') {
@@ -80,6 +99,14 @@ if (env.HELD_PHASE === 'held') {
   const control = memberTurn(env.HELD_MEMBER_CANVAS);
   out.memberWrite = await control.call('write_component', { module: 'ByMember', source: source('ByMember') });
   out.memberCall = await control.placeAndCall('ByMember');
+
+  // The one whole rewrite that takes a held Component: a signed-in member's own request on
+  // the bridge's door, not an agent's. A guest's turn writes a module; the member's own PUT
+  // replaces it; a member's turn then imports and runs the MEMBER's text.
+  out.personGuestWrite = await guestTurn(env.HELD_PERSON_CANVAS).call('write_component', { module: 'Taken', source: source('PersonGuest') });
+  out.personAgentPut = await door(env.HELD_PERSON_CANVAS, 'PUT', '/api/components/Taken', asMembersAgent, { source: source('PersonAgent') });
+  out.personOwnPut = await door(env.HELD_PERSON_CANVAS, 'PUT', '/api/components/Taken', asMember, { source: source('PersonMember') });
+  out.personMemberCalls = await memberTurn(env.HELD_PERSON_CANVAS).placeAndCall('Taken');
 
   // Chat. A member wrote one module here; then a guest's turn writes another, places it and
   // calls it; then the guest's turn and a member's turn each call the member's module, which
@@ -94,17 +121,19 @@ if (env.HELD_PHASE === 'held') {
   // An edit by the guest is a write by the guest too.
   out.chatGuestEdit = await guest.call('edit_component', { module: 'ByGuest', old_string: 'n: 1', new_string: 'n: 2' });
   out.chatGuestCallsAfterEdit = await guest.placeAndCall('ByGuest');
-  // A member's turn cannot make the guest's text a member's short of approving it: not by an
-  // edit in place, and not by restoring a version the guest wrote.
-  out.chatMemberEditsGuests = await memberTurn(env.HELD_CHAT_CANVAS).call('edit_component', { module: 'ByGuest', old_string: 'n: 2', new_string: 'n: 3' });
-  const patched = await handleRequest(
-    new Request('http://localhost/api/components/ByGuest', {
-      method: 'PATCH',
-      headers: { 'content-type': 'application/json', [CANVAS_ID_HEADER]: env.HELD_CHAT_CANVAS, 'x-canvas-author': 'u_member' },
-      body: JSON.stringify({ old_string: 'n: 2', new_string: 'n: 3' }),
-    }),
-  );
-  out.memberDoorEditStatus = patched.status;
+  // No agent makes the guest's text a member's, on a member's turn or anyone's: not by an
+  // edit in place, not by writing the same text back whole (the turn, a member's agent
+  // connected from outside, a caller with no author), not by reading it to copy it under
+  // another name, and not by restoring a version the guest wrote.
+  const member = memberTurn(env.HELD_CHAT_CANVAS);
+  out.chatMemberReadsGuests = await member.call('read_component', { module: 'ByGuest' });
+  out.chatGuestReadsOwn = await guest.call('read_component', { module: 'ByGuest' });
+  out.chatMemberEditsGuests = await member.call('edit_component', { module: 'ByGuest', old_string: 'n: 2', new_string: 'n: 3' });
+  out.chatMemberWritesGuests = await member.call('write_component', { module: 'ByGuest', source: source('ChatByGuest').replace('n: 1', 'n: 3') });
+  out.memberDoorEdit = await door(env.HELD_CHAT_CANVAS, 'PATCH', '/api/components/ByGuest', asMember, { old_string: 'n: 2', new_string: 'n: 3' });
+  out.agentDoorRead = await door(env.HELD_CHAT_CANVAS, 'GET', '/api/components/ByGuest', asMembersAgent);
+  out.agentDoorWrite = await door(env.HELD_CHAT_CANVAS, 'PUT', '/api/components/ByGuest', asMembersAgent, { source: source('ChatByGuest').replace('n: 1', 'n: 3') });
+  out.unattributedDoorWrite = await door(env.HELD_CHAT_CANVAS, 'PUT', '/api/components/ByGuest', {}, { source: source('ChatByGuest').replace('n: 1', 'n: 3') });
   out.chatMemberRestoresGuests = await memberTurn(env.HELD_CHAT_CANVAS).call('restore_component', { module: 'ByGuest', version: 1 });
   out.chatMemberCallsAfterRestore = await memberTurn(env.HELD_CHAT_CANVAS).placeAndCall('ByGuest');
 
@@ -117,6 +146,20 @@ if (env.HELD_PHASE === 'held') {
   out.voiceCallStatus = called.status;
   out.voiceMemberCalls = await memberTurn(env.HELD_VOICE_CANVAS).placeAndCall('ByVoice');
   out.voiceGuestCalls = await guestTurn(env.HELD_VOICE_CANVAS).placeAndCall('ByVoice');
+
+  // Saves to one component that overlap. Each is two steps (the Record, then the file); the
+  // test compares the file left on disk with the last version the store holds.
+  const versions = Array.from({ length: 12 }, (_, i) => `export default function Burst() { return null; } // save ${i}\n`);
+  const saved = await Promise.all(versions.map((v) => voice(env.HELD_BURST_CANVAS, 'PUT', '/api/components/Burst', { source: v })));
+  out.burstStatuses = saved.map((r) => r.status);
+  out.burstFile = readFileSync(fileOf(env.HELD_BURST_CANVAS, 'Burst'), 'utf8');
+  // And the file written again from the store, as the edge asks before an approval: whatever
+  // is on disk, it ends as the store's text.
+  writeFileSync(fileOf(env.HELD_BURST_CANVAS, 'Burst'), 'export default () => "not what the store holds";\n');
+  out.render = await door(env.HELD_BURST_CANVAS, 'POST', '/api/components/Burst/render', asMember, {});
+  out.renderedFile = readFileSync(fileOf(env.HELD_BURST_CANVAS, 'Burst'), 'utf8');
+  out.renderMissing = await door(env.HELD_BURST_CANVAS, 'POST', '/api/components/NeverWritten/render', asMember, {});
+  out.renderMissingLeftAFile = existsSync(fileOf(env.HELD_BURST_CANVAS, 'NeverWritten'));
 } else {
   // After a member approved both: the same calls now import and run.
   out.chatMemberCallsGuests = await memberTurn(env.HELD_CHAT_CANVAS).placeAndCall('ByGuest');

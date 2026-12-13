@@ -28,6 +28,7 @@ import {
   CANVAS_VIEWER_HEADER,
   CreateShapesBody,
   DeleteShapesBody,
+  AGENT_CALL_HEADER,
   EditComponentBody,
   GUEST_CANVAS_HEADER,
   GUEST_CAPS_HEADER,
@@ -54,9 +55,9 @@ import { TranscriptStore } from './transcript-store.ts';
 import { type CanvasImage, type ChatEvent, createCanvasTools, parseCanvasImages, runChat } from './agent.ts';
 import { MCP_TOKENS_HEADER, McpSelectionSchema, applyMcpSelection, decodeMcpTokens, mcpDisallowedTools } from './mcp-registry.ts';
 import { adoptFromShared, promoteToShared } from './component-share-ops.ts';
-import { componentRecordsFor, editComponent, heldAuthorOf, heldEditRefusal, isShared, listComponentDetails, readComponent, writeComponent, writeDataFile } from './components.ts';
+import { componentRecordsFor, editComponent, heldAuthorOf, heldReadRefusal, isShared, renderComponent, listComponentDetails, readComponent, writeComponent, writeDataFile } from './components.ts';
 import { readGuestCapabilities, type GuestCapabilities } from '../shared/guest-capabilities.ts';
-import { HUDDLE_AUTHOR, UNKNOWN_GUEST_AUTHOR, isGuestAuthor } from '../shared/guest-author.ts';
+import { HUDDLE_AUTHOR, UNKNOWN_GUEST_AUTHOR, isGuestAuthor, isOutsideAuthor } from '../shared/guest-author.ts';
 import { type TurnDeps, runTurn } from './turn.ts';
 import type { ChatFrame } from '../shared/chat-wire.ts';
 import { SkillName, UploadSkillInput } from '../shared/skills-wire.ts';
@@ -191,6 +192,24 @@ function guestMayWrite(caps: GuestCapabilities, path: string, method: string): b
  * loads. Default-deny like `guestMayWrite`: the three writes the worker's tools make are
  * listed, and the shared tier is refused where the module is known (the component PUT below).
  */
+/**
+ * A signed-in member's own request, as far as this door can know: the edge stamped a member as
+ * its author (it strips a client's copy and writes its own, on writes only), no guest stamp is
+ * on it, and it did not come through an agent (the MCP door marks its calls; the voice worker
+ * and a turn's tools carry no edge-stamped author at all). This is the only caller whose whole
+ * rewrite may take a held Component (`worker/component-store.ts`).
+ */
+function isPersonsOwn(req: Request): boolean {
+  const author = req.headers.get(CANVAS_AUTHOR_HEADER);
+  return (
+    !!author &&
+    !isOutsideAuthor(author) &&
+    !req.headers.has(GUEST_CANVAS_HEADER) &&
+    !req.headers.has(HUDDLE_GUEST_HEADER) &&
+    !req.headers.has(AGENT_CALL_HEADER)
+  );
+}
+
 function huddleGuestMayWrite(path: string, method: string): boolean {
   if (method === 'POST') return path === BRIDGE_ROUTES.shapesCreate || path === BRIDGE_ROUTES.componentsPlace;
   const source = /^\/api\/components\/([^/]+)$/.exec(path);
@@ -472,8 +491,22 @@ export function sendToChat(targetChatId: string, message: string, canvasId?: str
   const effort = meta.effort && meta.effort !== 'default' ? meta.effort : undefined;
   // The SENDER's canvas routes the turn (the target card was validated against that store);
   // the recycled-away hub canvas binding is the fallback, not the source of truth.
-  dispatchChatTurn(targetChatId, message, meta.sessionId, [], meta.model, false, effort, canvasId ?? chatHub.canvasOf(targetChatId), undefined, undefined, undefined, author ?? undefined);
+  const as = asConversationOwner(targetChatId, author ?? undefined, false);
+  dispatchChatTurn(targetChatId, message, meta.sessionId, [], meta.model, false, effort, canvasId ?? chatHub.canvasOf(targetChatId), undefined, undefined, undefined, as.author, as.guest);
   return { ok: true };
+}
+
+/**
+ * Whose turn a send into `chatId` starts. A turn resumes the conversation's session, so
+ * everything said in it before steers what the agent does next. In a conversation a guest has
+ * spoken in, that includes the guest: a member's message there (their own send, or their
+ * agent's send_message) starts a turn the guest's words still shape. So it runs as the
+ * guest's: the guest's mark on what it writes (held from members), a guest turn's tools, and
+ * none of the workspace's connected tools.
+ */
+function asConversationOwner(chatId: string, author: string | undefined, guest: boolean): { author: string | undefined; guest: boolean } {
+  const mark = chatMeta.get(chatId).guest;
+  return mark ? { author: mark, guest: true } : { author, guest };
 }
 
 // Test seam: swap the turn's agent (`turnDeps.runChat`) on the live deps object. The
@@ -883,10 +916,27 @@ export async function handleRequest(req: Request): Promise<Response> {
       }
       return inRoom(canvasId, (store) => ({ ok: true, name, reloaded: bumpAllComponents(store, nextComponentRev(store)) }));
     }
+    // POST /api/components/:module/render: write the module's file again from its Record. The
+    // edge asks for it before a member's approval takes effect (worker/held-components.ts), so
+    // what a member is then served is the text they approved and not a file left a version
+    // behind. It only ever copies the store's text to disk, so who asks does not matter; a
+    // guest's link and the voice worker's guest mark do not reach it (both default-deny).
+    const renderRoute = /^\/api\/components\/([^/]+)\/render$/.exec(path);
+    if (renderRoute && req.method === 'POST') {
+      try {
+        return json({ ok: true, rendered: await renderComponent(decodeURIComponent(renderRoute[1] as string), canvasIdFrom(req, url)) });
+      } catch (e) {
+        return json({ error: (e as Error).message }, 502);
+      }
+    }
     const componentRoute = /^\/api\/components\/([^/]+)$/.exec(path);
     if (componentRoute && req.method === 'GET') {
       const module = decodeURIComponent(componentRoute[1] as string);
       try {
+        // A member's agent connected from outside is not shown the source of a held Component
+        // (the in-canvas agent's read_component refuses the same way, server/agent.ts).
+        const heldBy = req.headers.has(AGENT_CALL_HEADER) ? await heldAuthorOf(module, canvasIdFrom(req, url)) : null;
+        if (heldBy) return json({ error: heldReadRefusal(module, heldBy) }, 409);
         return json({ module, source: await readComponent(module, canvasIdFrom(req, url)) });
       } catch (e) {
         return json({ error: (e as Error).message }, 404);
@@ -904,7 +954,7 @@ export async function handleRequest(req: Request): Promise<Response> {
       const parsed = WriteComponentBody.safeParse(await readBody(req));
       if (!parsed.success) return json({ error: wireError(parsed.error) }, 400);
       try {
-        await writeComponent(module, parsed.data.source, canvasId, authoredStores.components(authorOf(req)));
+        await writeComponent(module, parsed.data.source, canvasId, authoredStores.components(authorOf(req), isPersonsOwn(req)));
       } catch (e) {
         return json({ error: (e as Error).message }, 400);
       }
@@ -925,10 +975,6 @@ export async function handleRequest(req: Request): Promise<Response> {
       const module = decodeURIComponent(componentRoute[1] as string);
       const parsed = EditComponentBody.safeParse(await readBody(req));
       if (!parsed.success) return json({ error: wireError(parsed.error) }, 400);
-      // Only a member's request gets this far (see above), and a member does not edit a held
-      // Component in place: the rest of its text would become theirs without their approval.
-      const heldBy = await heldAuthorOf(module, canvasId);
-      if (heldBy) return json({ error: heldEditRefusal(module, heldBy) }, 409);
       try {
         await editComponent(
           module,
@@ -1014,7 +1060,14 @@ export async function handleRequest(req: Request): Promise<Response> {
           return json({ error: 'member_conversation_view_only', chatId }, 403);
         }
         chatHub.markGuestChat(chatId);
+        // Kept with the conversation, and across a recycle: whoever sends into it next, its
+        // turns are a guest's (`asConversationOwner`).
+        if (chatMeta.get(chatId).guest !== authorOf(req)) {
+          chatMeta.set(chatId, { guest: authorOf(req) ?? UNKNOWN_GUEST_AUTHOR });
+          void sink.flush('chatMeta');
+        }
       }
+      const as = asConversationOwner(chatId, authorOf(req) ?? undefined, !!guestCanvas);
       if (requestCanvasId) chatHub.bindCanvas(chatId, requestCanvasId);
       // ADR-0013 train 2 (#176): the workspace's connected external-MCP tokens, set by the edge
       // (worker/index.ts) on this send only. The chat's own MCP selection
@@ -1035,20 +1088,21 @@ export async function handleRequest(req: Request): Promise<Response> {
         forkSession,
         effort,
         requestCanvasId,
-        guestCanvas ? undefined : mcpTokens,
-        guestCanvas ? undefined : mcpDisallowedTools(mcpSelection),
+        as.guest ? undefined : mcpTokens,
+        as.guest ? undefined : mcpDisallowedTools(mcpSelection),
         // A guest is never a select_page target: their per-browser identity lives in
         // localStorage and never reaches the edge, so there is no id here to match a
         // subscriber against. Explicit rather than incidental — it must stay undefined
         // even if the edge later learns to stamp something for guests.
-        guestCanvas ? undefined : viewer,
+        as.guest ? undefined : viewer,
         // Who this turn is by, for the Records it lands. A guest send is by the link's mark
         // (`authorOf`), never a member: a Component its agent writes is held from members.
-        authorOf(req) ?? undefined,
+        // So is a member's send into a conversation a guest has spoken in.
+        as.author,
         // A guest's turn gets the canvas-scoped tools only (GUEST_DENIED_TOOLS, server/agent.ts).
         // Its own argument, never read off the missing author: the voice agent and a headless
         // send have no author either, and they are not guests.
-        !!guestCanvas,
+        as.guest,
       );
       return json({ ok: true }, 202);
     }
@@ -1080,7 +1134,8 @@ export async function handleRequest(req: Request): Promise<Response> {
       const childId = decodeURIComponent(forkRoute[1] as string);
       const body = await readBody(req);
       const parent = chatMeta.get(typeof body.from === 'string' ? body.from : '');
-      chatMeta.set(childId, { sessionId: parent.sessionId, model: parent.model, effort: parent.effort, forkNext: !!parent.sessionId });
+      // A fork resumes its parent's session, so a guest's conversation forks into a guest's.
+      chatMeta.set(childId, { sessionId: parent.sessionId, model: parent.model, effort: parent.effort, forkNext: !!parent.sessionId, ...(parent.guest ? { guest: parent.guest } : {}) });
       await sink.flush('chatMeta');
       return json({ ok: true });
     }

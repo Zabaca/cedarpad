@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { createClient } from '@libsql/client';
 import { makeDb } from '../web-poc/lib/db/index.ts';
 import * as canvasRegistry from '../web-poc/lib/db/queries/canvases.ts';
+import { createShareLink, revokeShareLink } from '../web-poc/lib/db/queries/share-links.ts';
 import { createWorkspace } from '../web-poc/lib/db/queries/workspaces.ts';
 import { user } from '../web-poc/lib/db/schema.ts';
 import { DATA_MAX_BYTES } from '../shared/bridge-wire.ts';
@@ -16,12 +17,15 @@ import {
   ComponentWriteOutput,
   DataReadOutput,
   DataWriteOutput,
+  HOLDS_GUEST_WRITES_HEADER,
   PLATFORM_RPC_PATH,
+  PlatformRpcRequest,
   SkillListOutput,
   SkillWriteOutput,
   platformRpcToken,
 } from '../shared/platform-rpc.ts';
 import { workspaceKey } from '../shared/workspace-key.ts';
+import { componentStore } from './component-store.ts';
 import { handlePlatformRpc } from './platform-rpc.ts';
 import { d1RecordStore } from './record-store.ts';
 import { d1SkillFileStore } from './skill-file-store.ts';
@@ -884,5 +888,105 @@ describe('platform RPC: component.restore', () => {
       );
       expect(res.status).toBe(400);
     }
+  });
+});
+
+// Held Components at the container's door (shared/guest-author.ts). Two rules live here,
+// because this is the one place every write from every container passes:
+//  1. a held Component is not taken by a write that only says who (any agent's); the refusal
+//     is an answer with its reason, not a store failure;
+//  2. during a release the edge is new before each container is, and a container from before
+//     0.5.4 neither marks a guest's writes nor keeps a held Component out of its own imports,
+//     so until a container says it does, the writes a guest could be behind are refused.
+describe('platform RPC: held Components', () => {
+  const GUEST = 'guest:0123456789ab';
+  const SOURCE = 'export default () => null;';
+  /** One call. `aware`: the container says it holds what a guest writes (0.5.4 on). */
+  const call = async (db: Awaited<ReturnType<typeof freshDb>>, body: unknown, aware = true) =>
+    handlePlatformRpc(
+      new Request(`https://app.cedarpad.com${PLATFORM_RPC_PATH}`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${await bearerFor(namedWorkspace(body))}`, ...(aware ? { [HOLDS_GUEST_WRITES_HEADER]: '1' } : {}) },
+        body: JSON.stringify(body),
+      }),
+      { BETTER_AUTH_SECRET: SECRET } as never,
+      { db },
+    );
+  const write = (canvasId: string, userId: string | null, extra: Record<string, unknown> = {}) => ({
+    op: 'component.write' as const,
+    input: { workspaceId: 'ws_a', canvasId, tier: 'own', userId, name: 'Card', source: SOURCE, ...extra },
+  });
+  const heldBy = async (db: Awaited<ReturnType<typeof freshDb>>, canvasId: string) =>
+    (await componentStore(d1RecordStore(db)).held({ workspaceId: 'ws_a', canvasId, name: 'Card' }))?.by ?? null;
+
+  test("an agent's write over a held Component is a 409 with what a person can do; a member's own request takes it", async () => {
+    const db = await freshDb();
+    const canvasId = await registerCanvas(db, 'ws_a');
+    expect((await call(db, write(canvasId, GUEST))).status).toBe(200);
+
+    for (const userId of ['u_1', null]) {
+      const refused = await call(db, write(canvasId, userId));
+      expect(refused.status).toBe(409);
+      const reason = ((await refused.json()) as { error: string }).error;
+      expect(reason).toContain('Approve button');
+      expect(reason).not.toContain('write_component');
+    }
+    expect(await heldBy(db, canvasId)).toBe(GUEST);
+
+    expect((await call(db, write(canvasId, 'u_1', { person: true }))).status).toBe(200);
+    expect(await heldBy(db, canvasId)).toBeNull();
+  });
+
+  test('the container says so, not the edge: `person` is part of the contract and nothing else is taken for it', () => {
+    expect(PlatformRpcRequest.safeParse(write('cv', 'u_1', { person: 'yes' })).success).toBe(false);
+    expect(PlatformRpcRequest.safeParse(write('cv', 'u_1', { person: true })).success).toBe(true);
+  });
+
+  describe('a container from before 0.5.4 (it does not say it holds what a guest writes)', () => {
+    const link = (db: Awaited<ReturnType<typeof freshDb>>, canvasId: string, options: { guestChat?: boolean; guestEditSource?: boolean; guestHuddle?: boolean }) =>
+      createShareLink(db, { canvasId, workspaceId: 'ws_a', createdBy: 'u_1', guestChat: false, ...options });
+
+    test("a write that carries a guest's mark is refused: it would land held, in a container that would still import it", async () => {
+      const db = await freshDb();
+      const canvasId = await registerCanvas(db, 'ws_a');
+      const res = await call(db, write(canvasId, GUEST), false);
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as { error: string }).error).toContain('being updated');
+      expect(await componentStore(d1RecordStore(db)).read({ workspaceId: 'ws_a', canvasId, name: 'Card' })).toBeNull();
+    });
+
+    test.each([['guestChat'], ['guestEditSource'], ['guestHuddle']] as const)(
+      'a write with no author is refused on a canvas with a live %s link: that container does not say when a guest is behind it',
+      async (option) => {
+        const db = await freshDb();
+        const canvasId = await registerCanvas(db, 'ws_a');
+        await link(db, canvasId, { [option]: true });
+        expect((await call(db, write(canvasId, null), false)).status).toBe(409);
+        expect(await componentStore(d1RecordStore(db)).read({ workspaceId: 'ws_a', canvasId, name: 'Card' })).toBeNull();
+        // The same write from a container that marks guests is an ordinary unattributed one.
+        expect((await call(db, write(canvasId, null), true)).status).toBe(200);
+      },
+    );
+
+    test('a restore is a write and is refused the same way', async () => {
+      const db = await freshDb();
+      const canvasId = await registerCanvas(db, 'ws_a');
+      expect((await call(db, write(canvasId, 'u_1'))).status).toBe(200);
+      await link(db, canvasId, { guestChat: true });
+      const restore = { op: 'component.restore', input: { workspaceId: 'ws_a', canvasId, tier: 'own', userId: null, name: 'Card', version: 1 } };
+      expect((await call(db, restore, false)).status).toBe(409);
+      expect(await componentStore(d1RecordStore(db)).history({ workspaceId: 'ws_a', canvasId, name: 'Card' })).toHaveLength(1);
+    });
+
+    test("a member's write goes through, and so does an unattributed one where no guest can author", async () => {
+      const db = await freshDb();
+      const canvasId = await registerCanvas(db, 'ws_a');
+      const revoked = await link(db, canvasId, { guestChat: true });
+      await revokeShareLink(db, revoked.id);
+      await link(db, canvasId, {}); // a view-and-interact link: nothing a guest can author through
+      await link(db, await registerCanvas(db, 'ws_a'), { guestChat: true }); // another canvas's link
+      expect((await call(db, write(canvasId, 'u_1'), false)).status).toBe(200);
+      expect((await call(db, write(canvasId, null), false)).status).toBe(200);
+    });
   });
 });

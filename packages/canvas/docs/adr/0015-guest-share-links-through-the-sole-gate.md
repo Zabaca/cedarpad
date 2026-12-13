@@ -79,15 +79,27 @@ session, which reaches more than the one canvas the guest was invited to. So a c
 current version a guest wrote (or the huddle's voice agent once a guest has been in the room,
 since it cannot tell whose voice asked) is **held**: guests are served it as before, a member
 is served a placeholder naming who wrote it, and the server does not import it, until a member
-approves it or replaces it.
+approves it, replaces it themselves, or restores a version a member wrote.
 
 - **Decided at the edge**, like every guest rule here: it is the one door every module request
   passes and the only side that knows whether the request is a member's.
 - **Approval is a member's act**: an edge route no guest allowlist reaches, no agent has a
   tool for and the container has no verb for. An approved component runs like any member's.
+- **No agent lifts the hold.** An agent that has read a guest's text can write it back, so an
+  agent's write over a held component is refused on anyone's turn (in the canvas, through the
+  MCP door, by voice), and no agent but the guest's own is shown its source. A whole rewrite
+  takes it only as a signed-in member's own request. A conversation a guest has spoken in
+  stays a guest's, whoever sends into it next, for the same reason.
 - **Approval is of one version.** The member approves the version their page was shown a
   placeholder for. A guest's edit before the approval lands makes it a refusal, and one after
-  it is held again, so what runs for members is always a text a member said yes to.
+  it is held again, so what runs for members is always a text a member said yes to. The
+  container writes the file again from the store before the approval is recorded, and the edge
+  asks who wrote a module after the container has answered, so the file served and the
+  version approved cannot disagree.
+- **A release replaces the edge before the containers.** Until a container says it marks what
+  a guest writes, the edge refuses it the component writes a guest could be behind
+  (`worker/platform-rpc.ts`), so nothing a guest writes lands in a container that would not
+  hold it.
 - **Not isolation.** Running every authored component in a frame of its own, with no session
   and a narrow bridge to the pad, would remove the need to approve anything. It is a rebuild of
   how components load and render, and it is the intended end state; the hold is what closes

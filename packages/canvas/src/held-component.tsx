@@ -101,8 +101,8 @@ export function HeldCard({
       </span>
       <span style={{ color: 'var(--muted)' }}>
         Approve it only if you trust whoever wrote it. Once approved it runs for every member who opens this canvas, with the
-        same access to cedarpad that the member has. To look first, ask the canvas agent to read it; to drop it, ask the
-        agent to restore the version before it.
+        same access to cedarpad that the member has. To drop it instead, delete this card, or ask the canvas agent to
+        restore an earlier version that a member wrote.
       </span>
       <div>
         <button type="button" disabled={busy} onClick={() => void onClick()}>

@@ -160,7 +160,10 @@ describe("a held Component and a member's browser", () => {
   const asMember = (path: string, init?: RequestInit) =>
     worker.fetch(new Request(`https://app.cedarpad.com${path}`, { ...init, headers: { cookie: 'cs_workspace=ws_1', ...(init?.headers as Record<string, string>) } }), env);
 
-  test('the module is answered at the edge with the stand-in, and the container is never asked', async () => {
+  // The store is asked after the container has answered (a write reaches the store before
+  // the container's disk), and what the container answered is dropped: none of it is in what
+  // the member receives.
+  test("the module is answered with the stand-in, and nothing of the container's answer reaches the member", async () => {
     session = { user: { id: 'u_1' } };
     queryRows = [heldRecord('ws_1', 'cv_1')];
     served = [];
@@ -170,7 +173,17 @@ describe("a held Component and a member's browser", () => {
     const body = await res.text();
     expect(body).toContain('heldStub(');
     expect(body).not.toContain('written by a guest');
-    expect(served).toEqual([]);
+    expect(body).not.toContain('pad-html');
+    expect(served).toHaveLength(1);
+  });
+
+  test('a data file beside it, a shared module and a platform module are proxied without a lookup', async () => {
+    session = { user: { id: 'u_1' } };
+    queryRows = [heldRecord('ws_1', 'cv_1')]; // every lookup would answer "held"
+    for (const path of ['/src/canvas-cv_1/components/Card.json', '/shared/components/Card.tsx', '/src/canvas-components/Card.tsx']) {
+      expect(await (await asMember(path)).text()).toBe('pad-html');
+    }
+    queryRows = [];
   });
 
   test("a member's own Component is proxied to the container as before", async () => {
@@ -189,12 +202,32 @@ describe("a held Component and a member's browser", () => {
     canvasRecord = { workspaceId: 'ws_1' };
     queryRows = [heldRecord('ws_1', 'cv_1')];
     served = [];
-    const res = await asMember('/api/components/Card/approve', { method: 'POST', headers: { 'x-canvas-id': 'cv_1' }, body: JSON.stringify({ rev: 1 }) });
+    const res = await asMember('/api/components/Card/approve', { method: 'POST', headers: { 'x-canvas-id': 'cv_1', origin: 'https://app.cedarpad.com', 'content-type': 'application/json' }, body: JSON.stringify({ rev: 1 }) });
     queryRows = [];
     expect(res.status).toBe(200);
     // The stub database answers every statement with the one row above, so the new rev is not
     // judged here: worker/held-components.test.ts does that against a real one.
     expect(await res.json()).toMatchObject({ ok: true });
+    // The one thing the container is asked: to write that module's file from the store.
+    expect(servedReqs.slice(-1)).toEqual([{ path: '/api/components/Card/render', method: 'POST' }]);
+    expect(served).toHaveLength(1);
+  });
+
+  test('an approval another site sends with the member\'s cookie is refused, and the container is not asked', async () => {
+    session = { user: { id: 'u_1' } };
+    workspaceRecord = { id: 'ws_1' };
+    canvasRecord = { workspaceId: 'ws_1' };
+    queryRows = [heldRecord('ws_1', 'cv_1')];
+    served = [];
+    for (const headers of [
+      { 'x-canvas-id': 'cv_1', origin: 'https://example.com', 'content-type': 'application/json' },
+      { 'x-canvas-id': 'cv_1', origin: 'https://app.cedarpad.com', 'content-type': 'text/plain' },
+      { 'x-canvas-id': 'cv_1', 'content-type': 'application/json' },
+    ]) {
+      const res = await asMember('/api/components/Card/approve', { method: 'POST', headers, body: JSON.stringify({ rev: 1 }) });
+      expect(res.status).toBe(403);
+    }
+    queryRows = [];
     expect(served).toEqual([]);
   });
 
@@ -204,7 +237,7 @@ describe("a held Component and a member's browser", () => {
     session = null;
     queryRows = [heldRecord('ws_1', 'cv_1')];
     served = [];
-    const res = await asMember('/api/components/Card/approve', { method: 'POST', headers: { 'x-canvas-id': 'cv_1' }, body: JSON.stringify({ rev: 1 }) });
+    const res = await asMember('/api/components/Card/approve', { method: 'POST', headers: { 'x-canvas-id': 'cv_1', origin: 'https://app.cedarpad.com', 'content-type': 'application/json' }, body: JSON.stringify({ rev: 1 }) });
     queryRows = [];
     expect(res.status).not.toBe(200);
     expect(await res.text()).not.toContain('"ok":true');
@@ -216,7 +249,7 @@ describe("a held Component and a member's browser", () => {
     workspaceRecord = { id: 'ws_1' };
     canvasRecord = null;
     queryRows = [heldRecord('ws_1', 'cv_1')];
-    const res = await asMember('/api/components/Card/approve', { method: 'POST', headers: { 'x-canvas-id': 'cv_1' }, body: JSON.stringify({ rev: 1 }) });
+    const res = await asMember('/api/components/Card/approve', { method: 'POST', headers: { 'x-canvas-id': 'cv_1', origin: 'https://app.cedarpad.com', 'content-type': 'application/json' }, body: JSON.stringify({ rev: 1 }) });
     queryRows = [];
     expect(res.status).toBe(404);
   });
@@ -414,7 +447,7 @@ describe('guest session gate (#220)', () => {
     served = [];
     const module = await guestFetch('/src/canvas-cv_g/components/Card.tsx?r=1&n=1');
     expect(await module.text()).toBe('pad-html');
-    const approve = await guestFetch('/api/components/Card/approve', { method: 'POST', headers: { 'x-canvas-id': 'cv_g' }, body: JSON.stringify({ rev: 1 }) });
+    const approve = await guestFetch('/api/components/Card/approve', { method: 'POST', headers: { 'x-canvas-id': 'cv_g', origin: 'https://app.cedarpad.com', 'content-type': 'application/json' }, body: JSON.stringify({ rev: 1 }) });
     expect(approve.headers.get('content-type') ?? '').toContain('text/html'); // login page
     expect(served).toHaveLength(1);
     queryRows = [];
@@ -427,7 +460,7 @@ describe('guest session gate (#220)', () => {
     shareLinkRow = { id: 'sl_live', canvasId: 'cv_g', guestChat: true, guestHuddle: true, guestEditCanvas: true, guestEditSource: true } as never;
     queryRows = [heldRecord('ws_g', 'cv_g')];
     served = [];
-    const approve = await guestFetch('/api/components/Card/approve', { method: 'POST', headers: { 'x-canvas-id': 'cv_g' }, body: JSON.stringify({ rev: 1 }) });
+    const approve = await guestFetch('/api/components/Card/approve', { method: 'POST', headers: { 'x-canvas-id': 'cv_g', origin: 'https://app.cedarpad.com', 'content-type': 'application/json' }, body: JSON.stringify({ rev: 1 }) });
     expect(approve.headers.get('content-type') ?? '').toContain('text/html'); // login page
     expect(await approve.text()).not.toContain('"ok":true');
     expect(served).toEqual([]);

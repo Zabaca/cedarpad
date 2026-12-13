@@ -61,6 +61,16 @@ export const HUDDLE_CANVAS_HEADER = 'x-huddle-canvas';
 /** The agent's edge-minted LiveKit room token (signing keys never enter the container). */
 export const HUDDLE_AGENT_TOKEN_HEADER = 'x-huddle-agent-token';
 export const LIVEKIT_URL_HEADER = 'x-livekit-url';
+/** Stamped by the edge on a bridge call it makes for an AGENT a member connected from outside
+ *  (the MCP door, worker/mcp-server.ts). Such a call carries the member's id as its author,
+ *  like the member's own request does, and this is what tells the two apart: only a member's
+ *  own request may replace a held Component whole or read its source (shared/guest-author.ts).
+ *  It only ever narrows, so nothing is gained by sending it from outside. */
+export const AGENT_CALL_HEADER = 'x-canvas-agent';
+/** What the edge puts on a bridge call it makes for a member's outside agent: whose Records
+ *  the call lands, and that an agent is the caller. One function, so the side that stamps and
+ *  the side that reads (server/bridge.ts) cannot come to mean different things. */
+export const agentCallHeaders = (userId: string): Record<string, string> => ({ [CANVAS_AUTHOR_HEADER]: userId, [AGENT_CALL_HEADER]: '1' });
 /** The room identity the EDGE mints for a guest's huddle token is this prefix and the link id
  *  (worker/huddle.ts). A member's is their user id. LiveKit takes an identity from the signed
  *  token only, so a participant cannot choose theirs: this is how the agent worker knows a

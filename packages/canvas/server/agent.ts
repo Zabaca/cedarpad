@@ -27,7 +27,7 @@ import {
   setComponentDataOp,
   updateShapesOp,
 } from '../src/canvas-ops.ts';
-import { componentHistory, componentRecordsFor, editComponent, heldAuthorOf, heldEditRefusal, isShared, isSharedDataFile, listComponents, readComponent, restoreComponent, writeComponent, writeDataFile } from './components.ts';
+import { componentHistory, componentRecordsFor, editComponent, heldAuthorOf, heldReadRefusal, isShared, isSharedDataFile, listComponents, readComponent, restoreComponent, writeComponent, writeDataFile } from './components.ts';
 import { adoptFromShared, promoteToShared } from './component-share-ops.ts';
 import { callComponent } from './component-commands.ts';
 import { UNKNOWN_GUEST_AUTHOR, isGuestAuthor } from '../shared/guest-author.ts';
@@ -416,6 +416,11 @@ export function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureVi
         { module: z.string().describe('Component name, e.g. "MarkdownCard" (no extension).') },
         async ({ module }) => {
           try {
+            // A guest's turn reads what the guest's side wrote. No other turn is shown the
+            // source of a held Component: what an agent has read it can write again, under
+            // this name (the store refuses that) or under a new one (nothing could).
+            const heldBy = guest ? null : await heldAuthorOf(module, canvasId);
+            if (heldBy) return result({ text: `Error: ${heldReadRefusal(module, heldBy)}`, isError: true });
             return result({ text: await readComponent(module, canvasId) });
           } catch (e) {
             return result({ text: `Error: ${(e as Error).message}`, isError: true });
@@ -488,10 +493,6 @@ export function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureVi
           try {
             const refused = await sharedRefusedToGuest(module);
             if (refused) return refused;
-            // A guest's edit of their own held Component stays a guest's. A member's turn does
-            // not edit one in place: that would make the rest of the text a member's.
-            const heldBy = guest ? null : await heldAuthorOf(module, canvasId);
-            if (heldBy) return result({ text: `Error: ${heldEditRefusal(module, heldBy)}`, isError: true });
             await editComponent(module, old_string, new_string, canvasId, replace_all, records);
             const reloaded = await reloadAfterAuthor(module);
             return result({ text: `Edited ${module}.tsx${reloaded ? ` (reloaded ${reloaded} placed instance(s)/canvas(es))` : ''}.${heldNote}` });
