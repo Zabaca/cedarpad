@@ -115,7 +115,7 @@ const tierCanvas = (tier: 'own' | 'shared', canvasId: string): string | null => 
 
 /**
  * The release window. The edge is replaced first and each workspace's container after it (on
- * its next request, or by its own deploy step), and a container from before 0.5.4 neither
+ * its next request, or by its own deploy step), and a container from before 0.5.5 neither
  * marks what a guest's turn writes nor keeps a held Component out of its own imports. So until
  * a container says it does (HOLDS_GUEST_WRITES_HEADER), the edge refuses it every Component
  * write a guest could be behind: one that carries a guest's mark, and one with no author on a

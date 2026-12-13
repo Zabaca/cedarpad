@@ -896,12 +896,12 @@ describe('platform RPC: component.restore', () => {
 //  1. a held Component is not taken by a write that only says who (any agent's); the refusal
 //     is an answer with its reason, not a store failure;
 //  2. during a release the edge is new before each container is, and a container from before
-//     0.5.4 neither marks a guest's writes nor keeps a held Component out of its own imports,
+//     0.5.5 neither marks a guest's writes nor keeps a held Component out of its own imports,
 //     so until a container says it does, the writes a guest could be behind are refused.
 describe('platform RPC: held Components', () => {
   const GUEST = 'guest:0123456789ab';
   const SOURCE = 'export default () => null;';
-  /** One call. `aware`: the container says it holds what a guest writes (0.5.4 on). */
+  /** One call. `aware`: the container says it holds what a guest writes (0.5.5 on). */
   const call = async (db: Awaited<ReturnType<typeof freshDb>>, body: unknown, aware = true) =>
     handlePlatformRpc(
       new Request(`https://app.cedarpad.com${PLATFORM_RPC_PATH}`, {
@@ -942,7 +942,7 @@ describe('platform RPC: held Components', () => {
     expect(PlatformRpcRequest.safeParse(write('cv', 'u_1', { person: true })).success).toBe(true);
   });
 
-  describe('a container from before 0.5.4 (it does not say it holds what a guest writes)', () => {
+  describe('a container from before 0.5.5 (it does not say it holds what a guest writes)', () => {
     const link = (db: Awaited<ReturnType<typeof freshDb>>, canvasId: string, options: { guestChat?: boolean; guestEditSource?: boolean; guestHuddle?: boolean }) =>
       createShareLink(db, { canvasId, workspaceId: 'ws_a', createdBy: 'u_1', guestChat: false, ...options });
 
