@@ -80,10 +80,10 @@ export type CanvasView = z.infer<typeof CanvasView>;
 
 /**
  * Resolve the active workspace for a request from the `cs_workspace` cookie (set by
- * /w/:id), enforcing access (owner-OR-member — #179; `default` has a seeded row and is
+ * /w/:id), enforcing access (owner-OR-member, #179; `default` has a seeded row and is
  * checked like any other). Returns the workspace id to scope by, or null when the
- * selection is unknown/inaccessible (⇒ the caller 404s). Shared with the edge Inbox
- * list (worker/inbox.ts), which scopes to the same active workspace as `/api/canvases`.
+ * selection is unknown/inaccessible (⇒ the caller 404s). The cookie is unsigned, so this
+ * lookup is the whole check: the container proxy (worker/index.ts) resolves through here.
  */
 export async function activeWorkspaceId(request: Request, database: Database, user: GateUser): Promise<string | null> {
   const selected = readWorkspaceCookie(request.headers.get('cookie')) ?? DEFAULT_WORKSPACE_ID;
@@ -129,13 +129,10 @@ export async function handleCanvasesApi(
     if (request.method === 'GET') {
       // Canvas pairing: the Inbox attach panel lists the CONVERSATION's workspace, which may
       // differ from the rail's cs_workspace cookie — an explicit ?workspace= wins for the
-      // read, ownership-checked exactly like the cookie. Mutations below never honor it.
+      // read, ownership-checked exactly like the cookie (`default` included: it has a seeded
+      // row, so naming it is no way around membership). Mutations below never honor it.
       const named = new URL(request.url).searchParams.get('workspace');
-      const listWorkspaceId = named
-        ? named === DEFAULT_WORKSPACE_ID || (await getWorkspace(database, named, user.id))
-          ? named
-          : null
-        : workspaceId;
+      const listWorkspaceId = named ? ((await getWorkspace(database, named, user.id)) ? named : null) : workspaceId;
       if (!listWorkspaceId) return Response.json({ error: 'workspace not found' }, { status: 404 });
       // Owner-ness for the LIST is judged against the listed workspace (it may differ
       // from the cookie's), so the manage-not-read rows show in the right place.

@@ -25,6 +25,7 @@ let servedGuestCanvasHeaders: Array<string | null> = [];
 let servedViewerHeaders: Array<string | null> = [];
 let servedAuthorHeaders: Array<string | null> = [];
 let servedPassive: boolean[] = [];
+let servedContainer: SandboxCoords[] = [];
 let assets: string[] = [];
 let mcpTokensByWorkspace: Record<string, Record<string, string>> = {};
 
@@ -40,7 +41,10 @@ mock.module('./sandbox-runtime.ts', () => ({
     servedAuthorHeaders.push(req.headers.get('x-canvas-author'));
     return new Response('pad-html');
   },
-  serveCanvasContainer: () => new Response('container'),
+  serveCanvasContainer: (_req: Request, _env: unknown, coords: SandboxCoords) => {
+    servedContainer.push(coords);
+    return new Response('container');
+  },
 }));
 mock.module('./auth-gate.ts', () => ({
   ...realAuthGate,
@@ -375,6 +379,7 @@ beforeEach(() => {
   served = [];
   servedReqs = [];
   servedMcpTokenHeaders = [];
+  servedContainer = [];
   assets = [];
   mcpTokensByWorkspace = {};
 });
@@ -453,6 +458,7 @@ describe('GET / — the Shell SPA, served from ASSETS without waking the contain
   // The catch-all fallthrough is what lets the container's vite dev server serve the pad's
   // modules. `/assets/*` is the shell's prefix; vite's are `/src/*`, `/@vite/*`, `/node_modules/*`.
   test('the container’s vite paths still fall through to serveWorkspace', async () => {
+    workspaceRecord = { id: 'default' };
     await GET('/src/main.tsx');
 
     expect(assets).toEqual([]);
@@ -596,6 +602,7 @@ describe('dispatch order regressions', () => {
     expect(servedPassive).toEqual([true]);
     servedPassive = [];
     session = { user: { id: 'u_1' } };
+    workspaceRecord = { id: 'default' };
     await GET('/api/chat/chat_1/transcript');
     expect(servedPassive).toEqual([false]);
   });
@@ -606,6 +613,10 @@ describe('dispatch order regressions', () => {
 const POST = (path: string) => worker.fetch(new Request(`https://app.cedarpad.com${path}`, { method: 'POST' }), env);
 
 describe('the same-origin chat send attaches the workspace’s connected MCP tokens (ADR-0013 train 2)', () => {
+  beforeEach(() => {
+    workspaceRecord = { id: 'default' };
+  });
+
   test('a connected token attaches x-mcp-tokens to the proxied send', async () => {
     mcpTokensByWorkspace = { default: { ledgerbot: 'tok_default' } };
     await POST('/api/chat/chat_1/send');
@@ -628,6 +639,10 @@ describe('the same-origin chat send attaches the workspace’s connected MCP tok
 // stamped on a send (and the canvas stream), stripped everywhere else, and a client-sent value
 // always loses — a member must not be able to aim an agent at a colleague's view.
 describe('the edge owns x-canvas-viewer', () => {
+  beforeEach(() => {
+    workspaceRecord = { id: 'default' };
+  });
+
   const SEND = (headers: Record<string, string>) =>
     worker.fetch(new Request('https://app.cedarpad.com/api/chat/chat_1/send', { method: 'POST', headers }), env);
 
@@ -650,6 +665,10 @@ describe('the edge owns x-canvas-viewer', () => {
 // x-canvas-author is who a write is BY (attribution for the Record it lands). The edge is its
 // only writer: stamped on every member write, and a client-sent value always loses.
 describe('the edge owns x-canvas-author', () => {
+  beforeEach(() => {
+    workspaceRecord = { id: 'default' };
+  });
+
   test('a member write carries the gated user as author, whatever the client claimed', async () => {
     servedAuthorHeaders = [];
     await worker.fetch(
@@ -666,6 +685,131 @@ describe('the edge owns x-canvas-author', () => {
       env,
     );
     expect(servedAuthorHeaders).toEqual([null]);
+  });
+});
+
+// The cs_workspace cookie is a SELECTION, not a credential: it is unsigned, and no cookie at
+// all selects `default`. The container is identity-blind (shared/bridge-wire.ts), so the
+// proxy at the bottom of the Worker is the only place that can ask whether THIS session may
+// reach the workspace it names. One case per family of request that travels that proxy.
+describe('the container proxy serves only a workspace the session belongs to', () => {
+  // Access by (workspace, user), the shape of the real lookup, so a test can hold a session
+  // that belongs to one workspace while its cookie names another.
+  const MEMBERS: Record<string, string[]> = { ws_mine: ['u_1'], ws_theirs: ['u_2'], default: ['u_2'] };
+  const byMembership: typeof realGetWorkspace = (_db, workspaceId, userId) =>
+    Promise.resolve((MEMBERS[workspaceId]?.includes(userId) ? { id: workspaceId } : null) as never);
+  let previous: typeof realGetWorkspace;
+  beforeAll(() => {
+    previous = getWorkspaceImpl;
+    getWorkspaceImpl = byMembership;
+  });
+  afterAll(() => {
+    getWorkspaceImpl = previous;
+  });
+
+  const as = (cookie: string | null, path: string, init: RequestInit = {}) =>
+    worker.fetch(
+      new Request(`https://app.cedarpad.com${path}`, {
+        ...init,
+        headers: { ...(init.headers as Record<string, string>), ...(cookie ? { cookie: `cs_workspace=${cookie}` } : {}) },
+      }),
+      env,
+    );
+
+  const FAMILIES: Array<[string, string, RequestInit]> = [
+    ['the pad’s modules', '/src/main.tsx', {}],
+    ['a canvas read', '/api/canvas', { headers: { 'x-canvas-id': 'cv_theirs' } }],
+    ['a canvas write', '/api/canvas/shapes/create', { method: 'POST', headers: { 'x-canvas-id': 'cv_theirs' } }],
+    ['a component’s source', '/api/components/Card', { headers: { 'x-canvas-id': 'cv_theirs' } }],
+    ['a component write', '/api/components/Card', { method: 'PUT', headers: { 'x-canvas-id': 'cv_theirs' } }],
+    ['a data file write', '/api/components/data/sales.json', { method: 'PUT', headers: { 'x-canvas-id': 'cv_theirs' } }],
+    ['the chat stream', '/api/chat/stream', { headers: { accept: 'text/event-stream' } }],
+    ['a chat transcript', '/api/chat/chat_1/transcript', {}],
+    ['a chat send', '/api/chat/chat_1/send', { method: 'POST' }],
+    ['a skill upload', '/api/skills/notes', { method: 'PUT' }],
+    ['the voice worker poke', '/api/huddle/ensure', { method: 'POST' }],
+    ['the canvas screenshot stream', '/api/canvas/stream', { headers: { accept: 'text/event-stream' } }],
+  ];
+
+  for (const [what, path, init] of FAMILIES) {
+    test(`${what}: a cookie naming another workspace is 404 and never proxied`, async () => {
+      const res = await as('ws_theirs', path, init);
+      expect(res.status).toBe(404);
+      expect(served).toEqual([]);
+    });
+
+    test(`${what}: no cookie does not fall back to a \`default\` the session is not in`, async () => {
+      const res = await as(null, path, init);
+      expect(res.status).toBe(404);
+      expect(served).toEqual([]);
+    });
+
+    test(`${what}: the session’s own workspace is proxied to that workspace’s container`, async () => {
+      const res = await as('ws_mine', path, init);
+      expect(res.status).toBe(200);
+      expect(served).toEqual([resolve({ id: 'ws_mine' })]);
+    });
+  }
+
+  test('a cookie naming a workspace that does not exist is 404, never proxied', async () => {
+    const res = await as('ws_nowhere', '/api/canvas');
+    expect(res.status).toBe(404);
+    expect(served).toEqual([]);
+  });
+
+  test('another workspace’s connected MCP tokens are never read out for a send it is refused', async () => {
+    mcpTokensByWorkspace = { ws_theirs: { ledgerbot: 'tok_theirs' }, default: { ledgerbot: 'tok_default' } };
+    await as('ws_theirs', '/api/chat/chat_1/send', { method: 'POST' });
+    await as(null, '/api/chat/chat_1/send', { method: 'POST' });
+    expect(servedMcpTokenHeaders).toEqual([]);
+  });
+
+  test('the container debug routes are refused the same way', async () => {
+    for (const path of ['/__recycle', '/__bootlog']) {
+      expect((await as('ws_theirs', path)).status).toBe(404);
+      expect((await as(null, path)).status).toBe(404);
+    }
+    expect(servedContainer).toEqual([]);
+    expect(await (await as('ws_mine', '/__recycle')).text()).toBe('container');
+    expect(servedContainer).toEqual([resolve({ id: 'ws_mine' })]);
+  });
+
+  test('a member of `default` with no cookie still lands on the legacy container', async () => {
+    session = { user: { id: 'u_2' } };
+    const res = await as(null, '/src/main.tsx');
+    expect(res.status).toBe(200);
+    expect(served).toEqual([resolve(DEFAULT_WORKSPACE)]);
+  });
+
+  // A guest's workspace is the one its link's canvas lives in, carried in the SIGNED guest
+  // cookie. The selection cookie is not consulted on that path at all.
+  test('a guest link pins its canvas’s workspace: the cookie cannot point it at another', async () => {
+    session = null;
+    shareLinkRow = { id: 'sl_live', canvasId: 'cv_g' };
+    const guestCookie = await mintGuestCookie('test-secret-at-least-32-characters-long!!', {
+      linkId: 'sl_live',
+      canvasId: 'cv_g',
+      workspaceId: 'ws_g',
+      guestChat: false,
+    });
+    const guest = (path: string, headers: Record<string, string> = {}) =>
+      worker.fetch(
+        new Request(`https://app.cedarpad.com${path}`, {
+          headers: { ...headers, cookie: `cs_guest=${guestCookie}; cs_workspace=ws_theirs` },
+        }),
+        env,
+      );
+
+    expect(await (await guest('/api/components', { 'x-canvas-id': 'cv_g' })).text()).toBe('pad-html');
+    expect(await (await guest('/src/main.tsx')).text()).toBe('pad-html');
+    expect(served).toEqual([resolve({ id: 'ws_g' }), resolve({ id: 'ws_g' })]);
+
+    served = [];
+    // Naming a canvas of the workspace the cookie points at gets the login page, not a proxy.
+    const other = await guest('/api/components', { 'x-canvas-id': 'cv_theirs' });
+    expect(other.status).toBe(401);
+    expect(await guest('/w/ws_theirs/canvas/cv_theirs/pad').then((r) => r.status)).toBe(401);
+    expect(served).toEqual([]);
   });
 });
 

@@ -13,7 +13,7 @@ import { handleMcp, handleOAuthDiscovery } from './mcp-server.ts';
 import { DEFAULT_WORKSPACE, coordsForWorkspace, resolve, type SandboxCoords } from './sandbox-resolver.ts';
 import { handleAdminHost, isAdminHost } from './admin-page.ts';
 import { serveCanvasContainer, serveWorkspace } from './sandbox-runtime.ts';
-import { handleCanvasesApi, handleRecordPurgeApi, handleWorkspacesApi, renderLogin } from './shell.ts';
+import { activeWorkspaceId, handleCanvasesApi, handleRecordPurgeApi, handleWorkspacesApi, renderLogin } from './shell.ts';
 import { PLATFORM_RPC_PATH } from '../shared/platform-rpc.ts';
 import { handlePlatformRpc, platformRpcDeps } from './platform-rpc.ts';
 import { handleMcpReadApi, handleMcpTokenApi } from './mcp-tokens-api.ts';
@@ -620,12 +620,30 @@ export default {
       });
     }
 
-    // Which workspace to serve: the cookie set by /w/:id above (ownership already
-    // checked at set-time), defaulting to the legacy workspace when unset — so direct
-    // asset/API hits with no selection behave exactly as today.
-    const selected = readWorkspaceCookie(request.headers.get('cookie'));
+    // The workspace-wide Component inventory (the Components stage). Spans canvases, which
+    // is the whole point: the palette and gallery below are scoped to the canvas you have
+    // open, so a Component generated on another canvas is invisible until you go looking.
+    // Answered ahead of the selection check below because it can name its own workspace.
+    if (url.pathname === INVENTORY_PATH) {
+      // `?workspace=` wins over the cookie, matching `/api/canvases`. The rail knows which
+      // workspace it is showing; the cookie is a separate piece of state that can lag it,
+      // and an inventory answered for a DIFFERENT workspace than the one on screen would
+      // put the wrong Components in front of a delete button. Access is re-checked inside
+      // either way, so naming a workspace is never a way into one.
+      const named = url.searchParams.get('workspace');
+      const cookieWorkspace = readWorkspaceCookie(request.headers.get('cookie')) ?? DEFAULT_WORKSPACE_ID;
+      return handleComponentInventory(request, env, createDbForWorker(env as unknown as Bindings), user, named || cookieWorkspace);
+    }
 
-    const workspaceId = selected ?? DEFAULT_WORKSPACE_ID;
+    // Which workspace to serve: the one the cs_workspace cookie names (set by /w/:id above),
+    // or the legacy workspace when it is unset. The cookie is a SELECTION, never a credential:
+    // it is unsigned, so the caller can put any id in it, and no cookie at all selects
+    // `default`. Access is therefore looked up here on every request (owner-OR-member, #179,
+    // `default` included), exactly as every route above looks it up. Without access the answer
+    // is 404 and nothing is proxied: the container does not know who is asking, so this is
+    // the only place the question can be asked.
+    const workspaceId = await activeWorkspaceId(request, createDbForWorker(env as unknown as Bindings), user);
+    if (!workspaceId) return new Response('workspace not found', { status: 404 });
     const coords = coordsForWorkspace(workspaceId);
 
     // The component LIBRARY LISTING (ADR-0022, #363) — edge-served like the marts above, and
@@ -642,19 +660,6 @@ export default {
         workspaceId,
         request.headers.get(CANVAS_ID_HEADER) ?? DEFAULT_CANVAS_ID,
       );
-    }
-
-    // The workspace-wide Component inventory (the Components stage). Spans canvases, which
-    // is the whole point: the palette and gallery above are scoped to the canvas you have
-    // open, so a Component generated on another canvas is invisible until you go looking.
-    if (url.pathname === INVENTORY_PATH) {
-      // `?workspace=` wins over the cookie, matching `/api/canvases`. The rail knows which
-      // workspace it is showing; the cookie is a separate piece of state that can lag it,
-      // and an inventory answered for a DIFFERENT workspace than the one on screen would
-      // put the wrong Components in front of a delete button. Access is re-checked inside
-      // either way, so naming a workspace is never a way into one.
-      const named = url.searchParams.get('workspace');
-      return handleComponentInventory(request, env, createDbForWorker(env as unknown as Bindings), user, named || workspaceId);
     }
 
     // Container debug routes, gated like everything else here: `/__recycle` destroys the

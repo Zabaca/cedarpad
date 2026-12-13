@@ -372,6 +372,25 @@ describe('handleCanvasesApi — GET ?workspace= override (the Inbox attach panel
     expect(res.status).toBe(404);
   });
 
+  // `default` is a workspace like any other: naming it is checked against the caller's own
+  // access, so a signed-in user outside it cannot read its canvas list by asking for it.
+  test('?workspace=default is 404 to a user who is not in the default workspace', async () => {
+    await canvasRegistry.create(database, { workspaceId: 'default', name: 'DefaultBoard' });
+    const outsider = { id: 'u_outside_default' };
+    for (const cookie of [undefined, 'cs_workspace=default']) {
+      const res = await handleCanvasesApi(
+        new Request('https://x/api/canvases?workspace=default', cookie ? { headers: { cookie } } : undefined),
+        database,
+        outsider,
+      );
+      expect(res.status).toBe(404);
+    }
+    // ...and a member still lists it by name.
+    const mine = await handleCanvasesApi(new Request('https://x/api/canvases?workspace=default'), database, USER);
+    expect(mine.status).toBe(200);
+    expect((await readJson(mine)).canvases.map((c: { name: string }) => c.name)).toContain('DefaultBoard');
+  });
+
   test('POST ignores ?workspace= — mutations stay cookie-scoped', async () => {
     const ws = await createWorkspace(database, { name: 'MutWs', ownerUserId: USER.id });
     const res = await handleCanvasesApi(

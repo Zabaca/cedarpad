@@ -108,6 +108,10 @@ workspace's canvases belong to that workspace (D1 rows carry `workspace_id`). Th
 `workspace_id` is the **platform** workspace (the `workspaces` registry / the `cs_workspace`
 cookie the Shell sets; agents pass `x-workspace-id`), **not** the Better Auth organization.
 Absent a selection, requests fall back to the legacy `default` workspace.
+The cookie is a **selection, never a credential**: it is unsigned, so the edge looks up the
+session's own access (owner or member) to the selected workspace on every request it proxies to a
+container, the `default` fallback included, and answers 404 without it. A guest has no selection
+at all: their workspace is the one their link's canvas lives in.
 
 **Repos and GitHub auth** — _retired 2026-10-09_. A workspace no longer connects GitHub or
 checks repos out: the canvas never changes code, so nothing in it needs a repository. Its
