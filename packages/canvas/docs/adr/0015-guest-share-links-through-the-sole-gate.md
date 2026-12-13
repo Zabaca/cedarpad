@@ -90,6 +90,10 @@ approves it, replaces it themselves, or restores a version a member wrote.
   MCP door, by voice), and no agent but the guest's own is shown its source. A whole rewrite
   takes it only as a signed-in member's own request. A conversation a guest has spoken in
   stays a guest's, whoever sends into it next, for the same reason.
+- **A member reads before approving; an agent does not.** The placeholder shows the held
+  version's source to a signed-in member as plain text, fetched from an edge route that
+  answers only a member's own page, so the approval is not made blind. No agent is on the
+  way to that text: the container has no such route.
 - **Approval is of one version.** The member approves the version their page was shown a
   placeholder for. A guest's edit before the approval lands makes it a refusal, and one after
   it is held again, so what runs for members is always a text a member said yes to. The

@@ -832,7 +832,11 @@ and reconnect/resume are the sync protocol's job now, not ours. What remains our
   member wrote is restored. No agent's write lifts it, on anyone's turn: a turn's
   `write_component` and `edit_component`, the MCP door and the voice agent are refused over a
   held Component, and no agent but a guest's own is shown its source or its leading comment,
-  because an agent that has read the text can write it back. An approval is of ONE version,
+  because an agent that has read the text can write it back. A MEMBER reads it before
+  approving, in the placeholder card: `GET /api/components/:module/held-source?rev=` is
+  answered at the edge from the store, to a member's own page only, as `text/plain` with
+  `nosniff`, and the card shows it as text in a read-only block (never rendered or imported),
+  with its size and the lines changed since the newest earlier version that ran for members. An approval is of ONE version,
   the one the member's page was shown the placeholder for (the stand-in carries its `rev` and
   the approval names it back): if the Component has changed since, nothing is approved, and a
   guest's edit after an approval is held again. Before the approval is recorded the container

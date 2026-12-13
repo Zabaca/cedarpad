@@ -780,6 +780,15 @@ describe("only a member's own whole write is a person's", () => {
     expect(seen).toEqual([{ author, person: false }]);
   });
 
+  // The text of a held version is answered to a member at the edge (worker/held-components.ts).
+  // This door, where every agent's calls land, has no such route under any caller's headers.
+  test('the bridge has no route that returns a held version for the approval card', async () => {
+    for (const headers of [{}, { 'x-canvas-author': 'u_ada' }, agentCallHeaders('u_ada')]) {
+      const res = await handleRequest(new Request(`http://localhost/api/components/${MOD}/held-source?rev=1`, { headers }));
+      expect(res.status).toBe(404);
+    }
+  });
+
   test("a member's PATCH edit is not: it keeps the rest of the text", async () => {
     expect((await send('PUT', { 'x-canvas-author': 'u_ada' })).status).toBe(200);
     seen = [];

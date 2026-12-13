@@ -46,6 +46,15 @@ export interface ComponentStore {
    *  or its current version is a member's. Non-null means held: not served to a member's
    *  browser as code, and not imported by the server. */
   held(key: ComponentKey): Promise<{ by: string; rev: number } | null>;
+  /** What a member is shown before deciding: the text of a held Component at the version
+   *  they are asked to approve (`rev`, the one their page was shown the placeholder for), and
+   *  `base`, the newest earlier version that ran for members (written or approved by a member,
+   *  or from before authors were marked), which is what approving would replace for them.
+   *  Refused like an approval: `not_held`, or `changed` when the Component has moved on.
+   *  Text only, for a person to read. Nothing here is for an agent (`shared/guest-author.ts`). */
+  heldSource(
+    input: ComponentKey & { rev: number },
+  ): Promise<{ by: string; rev: number; source: string; base: { version: number; source: string } | null } | { refused: 'not_held' | 'changed' }>;
   /** A member takes ONE version of a held Component as their own: that version's source is
    *  put again, by them, so the history shows who wrote it and who let it run. The member
    *  names the version they were shown (`rev`), and only its source can become theirs: if the
@@ -118,6 +127,19 @@ export function componentStore(records: RecordStore): ComponentStore {
       assertComponentName(key.name);
       const row = await records.head(key);
       return row && row.kind === 'component' && isOutsideAuthor(row.updatedBy) ? { by: row.updatedBy, rev: row.rev } : null;
+    },
+    heldSource: async ({ rev, ...key }) => {
+      assertComponentName(key.name);
+      const row = await records.head(key);
+      if (!row || row.kind !== 'component' || !isOutsideAuthor(row.updatedBy)) return { refused: 'not_held' };
+      if (row.rev !== rev) return { refused: 'changed' };
+      // Newest first. A version is never rewritten, so one that lands after the read above
+      // changes nothing about the two looked for here.
+      const versions = await records.listVersions(key);
+      const shown = versions.find((v) => v.version === rev);
+      if (!shown) return { refused: 'changed' };
+      const base = versions.find((v) => v.version < rev && !isOutsideAuthor(v.createdBy)) ?? null;
+      return { by: row.updatedBy, rev, source: shown.source, base: base && { version: base.version, source: base.source } };
     },
     approve: async ({ userId, rev, ...key }) => {
       assertComponentName(key.name);

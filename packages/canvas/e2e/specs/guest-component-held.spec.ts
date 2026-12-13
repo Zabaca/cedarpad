@@ -77,6 +77,28 @@ test('a guest-written component is a placeholder for a member until the member a
   await expect(member.locator('[data-probe]')).toHaveCount(0);
   expect(asked).toEqual([]);
 
+  // Approving is not done blind: the member reads the held version first, in the card, as
+  // text. Its JSX is shown as characters (no probe element appears) and still nothing ran.
+  await held.getByRole('button', { name: 'Read the code first' }).click();
+  const code = held.locator('[data-held-source]');
+  await expect(code).toContainText("useState('probe:pending')");
+  await expect(code).toContainText('<div data-probe="">{seen}</div>');
+  await expect(held.locator('[data-held-source-size]')).toContainText('Version 1:');
+  await expect(member.locator('[data-probe]')).toHaveCount(0);
+  expect(asked).toEqual([]);
+  // That text is a member's to read: plain text from the edge, to this site's own page only,
+  // and not to the guest's session through this door.
+  const sourceUrl = `${EDGE_BASE_URL}/api/components/${module}/held-source?rev=1`;
+  const asPage = { 'x-canvas-id': canvasId, 'sec-fetch-site': 'same-origin' };
+  const read = await memberContext.request.get(sourceUrl, { headers: asPage });
+  expect(read.status()).toBe(200);
+  expect(read.headers()['content-type']).toBe('text/plain; charset=utf-8');
+  expect(read.headers()['x-content-type-options']).toBe('nosniff');
+  expect(await read.text()).toBe(PROBE);
+  expect((await memberContext.request.get(sourceUrl, { headers: { 'x-canvas-id': canvasId } })).status()).toBe(403);
+  const guestRead = await guestContext.request.get(sourceUrl, { headers: asPage });
+  expect(await guestRead.text()).not.toContain('probe:pending');
+
   // No guest reaches the approval, whatever the page shows them.
   const guestApprove = await guestContext.request.post(`${EDGE_BASE_URL}/api/components/${module}/approve`, {
     headers: { 'x-canvas-id': canvasId },
@@ -88,7 +110,10 @@ test('a guest-written component is a placeholder for a member until the member a
   // is no longer the current one, approves nothing.
   const writeAsGuest = (source: string) =>
     guestContext.request.put(`${EDGE_BASE_URL}/api/components/${module}`, { headers: { 'x-canvas-id': canvasId }, data: { source } });
-  expect((await writeAsGuest(PROBE.replaceAll('probe:', 'probe-v2:'))).ok()).toBeTruthy();
+  // This version also carries, in a comment, text that would be markup and script if the card
+  // ever put the source on the page as anything but text.
+  const BREAKOUT = `// </pre></div><script>window.__heldRan = 1</script><img src=x onerror="window.__heldRan = 1">`;
+  expect((await writeAsGuest(`${PROBE.replaceAll('probe:', 'probe-v2:')}${BREAKOUT}\n`)).ok()).toBeTruthy();
   const approveUrl = `${EDGE_BASE_URL}/api/components/${module}/approve`;
   const sameSite = { 'x-canvas-id': canvasId, origin: new URL(EDGE_BASE_URL).origin };
   const stale = await memberContext.request.post(approveUrl, { headers: sameSite, data: { rev: 1 } });
@@ -104,6 +129,15 @@ test('a guest-written component is a placeholder for a member until the member a
   await expect(held).toContainText('version 2');
   await expect(member.locator('[data-probe]')).toHaveCount(0);
   expect(asked).toEqual([]);
+  // The card moved to version 2, so what was read of version 1 is gone; read again. The
+  // comment is shown as its characters, inside the block, and made nothing on the page.
+  await held.getByRole('button', { name: 'Read the code first' }).click();
+  await expect(code).toContainText(BREAKOUT);
+  await expect(code).toContainText('probe-v2:pending');
+  await expect(held.locator('img, script, iframe')).toHaveCount(0);
+  await expect(held.locator('[data-held-source]')).toHaveCount(1);
+  expect(await member.evaluate(() => (window as { __heldRan?: number }).__heldRan)).toBeUndefined();
+  await expect(member.locator('[data-probe]')).toHaveCount(0);
 
   // Shown the current version, approving is the member's decision to let it run, for
   // members, as a member.

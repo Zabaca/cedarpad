@@ -15,7 +15,15 @@ import { user } from '../web-poc/lib/db/schema.ts';
 import { HUDDLE_AUTHOR } from '../shared/guest-author.ts';
 import { PlatformRpcRequest } from '../shared/platform-rpc.ts';
 import { HeldComponentError, componentStore } from './component-store.ts';
-import { handleComponentApprove, heldModuleSource, parseApprovePath, parseOwnComponentPath, serveHeldComponent } from './held-components.ts';
+import {
+  handleComponentApprove,
+  handleHeldSource,
+  heldModuleSource,
+  parseApprovePath,
+  parseHeldSourcePath,
+  parseOwnComponentPath,
+  serveHeldComponent,
+} from './held-components.ts';
 import { d1RecordStore, memRecordStore, type RecordStore } from './record-store.ts';
 
 const WS = 'ws_1';
@@ -282,54 +290,72 @@ describe('what lifts the hold', () => {
 
 // The approval door itself, against a real platform data layer built from the migrations: who
 // may approve is decided here from the verified session's user, not from who is shown a button.
-describe('the approval route', () => {
-  const MIGRATIONS_DIR = fileURLToPath(new URL('../web-poc/lib/db/migrations', import.meta.url));
-  async function freshDb() {
-    const client = createClient({ url: ':memory:' });
-    for (const f of readdirSync(MIGRATIONS_DIR).filter((n) => n.endsWith('.sql')).sort()) {
-      for (const part of readFileSync(`${MIGRATIONS_DIR}/${f}`, 'utf8').split('--> statement-breakpoint')) {
-        const stmt = part.split('\n').filter((l) => !l.trim().startsWith('--')).join('\n').trim();
-        if (stmt) await client.execute(stmt);
-      }
+const MIGRATIONS_DIR = fileURLToPath(new URL('../web-poc/lib/db/migrations', import.meta.url));
+async function freshDb() {
+  const client = createClient({ url: ':memory:' });
+  for (const f of readdirSync(MIGRATIONS_DIR).filter((n) => n.endsWith('.sql')).sort()) {
+    for (const part of readFileSync(`${MIGRATIONS_DIR}/${f}`, 'utf8').split('--> statement-breakpoint')) {
+      const stmt = part.split('\n').filter((l) => !l.trim().startsWith('--')).join('\n').trim();
+      if (stmt) await client.execute(stmt);
     }
-    return makeDb(client);
   }
+  return makeDb(client);
+}
 
-  /** A workspace with an owner and a member, a canvas in it holding a guest's Card, and an
-   *  account that belongs to neither. */
-  async function world() {
-    const db = await freshDb();
-    for (const id of ['u_owner', 'u_member', 'u_stranger']) await db.insert(user).values({ id, name: id, email: `${id}@example.com` });
-    const workspaceId = (await createWorkspace(db, { name: 'W', ownerUserId: 'u_owner' })).id;
-    await addWorkspaceMember(db, { workspaceId, userId: 'u_member' });
-    const canvasId = (await canvasRegistry.create(db, { workspaceId, name: 'Invited', createdBy: 'u_owner' })).id;
-    const store = componentStore(d1RecordStore(db));
-    const key = { workspaceId, canvasId, name: 'Card' };
-    await store.write({ ...key, source: GUEST_SOURCE, userId: GUEST });
-    /** What the container was asked, and what the store held at that moment. */
-    const rendered: Array<{ by: string; rev: number } | null> = [];
-    const world = { containerUp: true };
-    const approve = (
-      userId: string,
-      body: unknown = { rev: 1 },
-      method = 'POST',
-      headers: Record<string, string> = { origin: 'https://app.cedarpad.com', 'content-type': 'application/json' },
-    ) =>
-      handleComponentApprove(
-        new Request('https://app.cedarpad.com/api/components/Card/approve', { method, headers, ...(method === 'POST' ? { body: JSON.stringify(body) } : {}) }),
-        db,
-        { id: userId },
-        workspaceId,
-        canvasId,
-        'Card',
-        async () => {
-          rendered.push(await store.held(key));
-          return world.containerUp;
-        },
-      );
-    return { store, key, approve, rendered, world };
-  }
+/** A workspace with an owner and a member, a canvas in it holding a guest's Card, and an
+ *  account that belongs to neither. */
+async function world() {
+  const db = await freshDb();
+  for (const id of ['u_owner', 'u_member', 'u_stranger']) await db.insert(user).values({ id, name: id, email: `${id}@example.com` });
+  const workspaceId = (await createWorkspace(db, { name: 'W', ownerUserId: 'u_owner' })).id;
+  await addWorkspaceMember(db, { workspaceId, userId: 'u_member' });
+  const canvasId = (await canvasRegistry.create(db, { workspaceId, name: 'Invited', createdBy: 'u_owner' })).id;
+  const store = componentStore(d1RecordStore(db));
+  const key = { workspaceId, canvasId, name: 'Card' };
+  await store.write({ ...key, source: GUEST_SOURCE, userId: GUEST });
+  /** What the container was asked, and what the store held at that moment. */
+  const rendered: Array<{ by: string; rev: number } | null> = [];
+  const world = { containerUp: true };
+  const approve = (
+    userId: string,
+    body: unknown = { rev: 1 },
+    method = 'POST',
+    headers: Record<string, string> = { origin: 'https://app.cedarpad.com', 'content-type': 'application/json' },
+  ) =>
+    handleComponentApprove(
+      new Request('https://app.cedarpad.com/api/components/Card/approve', { method, headers, ...(method === 'POST' ? { body: JSON.stringify(body) } : {}) }),
+      db,
+      { id: userId },
+      workspaceId,
+      canvasId,
+      'Card',
+      async () => {
+        rendered.push(await store.held(key));
+        return world.containerUp;
+      },
+    );
+  /** A member's page asking to read the held version (`sec-fetch-site` is what a browser puts
+   *  on its own page's fetch). */
+  const readSource = (
+    userId: string,
+    query = '?rev=1',
+    init: { method?: string; headers?: Record<string, string> } = {},
+  ) =>
+    handleHeldSource(
+      new Request(`https://app.cedarpad.com/api/components/Card/held-source${query}`, {
+        method: init.method ?? 'GET',
+        headers: init.headers ?? { 'sec-fetch-site': 'same-origin' },
+      }),
+      db,
+      { id: userId },
+      workspaceId,
+      canvasId,
+      'Card',
+    );
+  return { store, key, approve, rendered, world, readSource, db, workspaceId, canvasId };
+}
 
+describe('the approval route', () => {
   test('a member of the workspace approves the version they name', async () => {
     const { store, key, approve, rendered } = await world();
     const res = await approve('u_member');
@@ -431,6 +457,127 @@ describe('the approval route', () => {
     for (const op of ['component.approve', 'component.reattribute', 'component.unhold']) {
       expect(PlatformRpcRequest.safeParse({ op, input: { workspaceId: WS, canvasId: CV, name: 'Card', rev: 1, userId: 'u_ada' } }).success).toBe(false);
     }
+  });
+});
+
+// Approving blind is not approving. A member can read the held version first: its text, from
+// the store, as plain text. The same people who may approve may read, and nobody else; an
+// agent has no way to this text at all (it is answered at the edge to a member's session, and
+// the container, where every agent's calls land, has no such route and refuses the read it
+// does have: server/held-component-turn.test.ts).
+describe("reading a held Component's source before approving", () => {
+  const HOSTILE = '</pre></script><script>alert(1)</script><img src=x onerror=alert(1)>\n<!-- --> \u2028 &amp;\n';
+
+  test('a member of the workspace is answered the text of the version they name, as plain text and nothing else', async () => {
+    const { readSource } = await world();
+    for (const userId of ['u_member', 'u_owner']) {
+      const res = await readSource(userId);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe(GUEST_SOURCE);
+      expect(res.headers.get('content-type')).toBe('text/plain; charset=utf-8');
+      expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(res.headers.get('cache-control')).toBe('no-store');
+      expect(res.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+      expect(res.headers.get('x-component-version')).toBe('1');
+      expect(res.headers.get('x-component-base')).toBeNull();
+    }
+  });
+
+  // The bytes are the source's own, unchanged: it is the response's TYPE that keeps a browser
+  // from doing anything with them, and the card that shows them as text (src/held-component.test.tsx).
+  test('a source made of closing tags and script is answered byte for byte, still as plain text', async () => {
+    const { store, key, readSource } = await world();
+    await store.write({ ...key, source: HOSTILE, userId: GUEST });
+    const res = await readSource('u_member', '?rev=2');
+    expect(await res.text()).toBe(HOSTILE);
+    expect(res.headers.get('content-type')).toBe('text/plain; charset=utf-8');
+    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+  });
+
+  test('a signed-in account that is not a member of the workspace is told the canvas does not exist, and is sent no text', async () => {
+    const { readSource } = await world();
+    const res = await readSource('u_stranger');
+    expect(res.status).toBe(404);
+    expect(await res.text()).not.toContain('written by a guest');
+  });
+
+  test('a member of the workspace asking through another canvas of it gets that canvas, where nothing is held', async () => {
+    const { db, workspaceId } = await world();
+    const other = (await canvasRegistry.create(db, { workspaceId, name: 'Other', createdBy: 'u_owner' })).id;
+    const res = await handleHeldSource(
+      new Request('https://app.cedarpad.com/api/components/Card/held-source?rev=1', { headers: { 'sec-fetch-site': 'same-origin' } }),
+      db,
+      { id: 'u_member' },
+      workspaceId,
+      other,
+      'Card',
+    );
+    expect(res.status).toBe(409);
+    expect(await res.text()).not.toContain('written by a guest');
+  });
+
+  test.each([
+    ['no Sec-Fetch-Site and no Origin (a script or tool, not the page)', {}],
+    ['a cross-site fetch', { 'sec-fetch-site': 'cross-site' }],
+    ['a same-site (not same-origin) fetch', { 'sec-fetch-site': 'same-site' }],
+    ['another origin', { origin: 'https://example.com' }],
+  ] as const)('a request with %s is refused before anything is looked up', async (_what, headers) => {
+    const { readSource } = await world();
+    const res = await readSource('u_member', '?rev=1', { headers: { ...headers } });
+    expect(res.status).toBe(403);
+    expect(await res.text()).not.toContain('written by a guest');
+  });
+
+  test('not a GET, or no version named: refused', async () => {
+    const { readSource } = await world();
+    expect((await readSource('u_member', '?rev=1', { method: 'POST', headers: { 'sec-fetch-site': 'same-origin' } })).status).toBe(405);
+    for (const query of ['', '?rev=', '?rev=0', '?rev=1.5', '?rev=abc', '?rev=-1']) expect((await readSource('u_member', query)).status, query).toBe(400);
+  });
+
+  test('only the version the card shows: an older or newer number is a 409, and so is a Component that is not held', async () => {
+    const { store, key, readSource } = await world();
+    await store.write({ ...key, source: LATER_GUEST_SOURCE, userId: GUEST });
+    for (const query of ['?rev=1', '?rev=3']) {
+      const res = await readSource('u_member', query);
+      expect(res.status, query).toBe(409);
+      expect(await res.text()).toContain('changed after you opened it');
+    }
+    expect(await (await readSource('u_member', '?rev=2')).text()).toBe(LATER_GUEST_SOURCE);
+    // Once a member has approved it there is nothing waiting, and this door answers nothing.
+    await store.approve({ ...key, rev: 2, userId: 'u_member' });
+    const after = await readSource('u_member', '?rev=3');
+    expect(after.status).toBe(409);
+    expect(await after.text()).toContain('not waiting for approval');
+  });
+
+  // What approving would replace for members: the newest earlier version that ran for them.
+  // A guest's own earlier versions never ran for members, so they are not it.
+  test('the version it would replace: the newest earlier one a member wrote or approved, never a guest\'s', async () => {
+    const { store, key, readSource } = await world(); // v1 guest
+    expect((await readSource('u_member', '?rev=1&part=base')).status).toBe(404);
+    await store.approve({ ...key, rev: 1, userId: 'u_member' }); // v2: v1's text, a member's
+    await store.write({ ...key, source: MEMBER_SOURCE, userId: 'u_owner' }); // v3 member
+    await store.write({ ...key, source: LATER_GUEST_SOURCE, userId: GUEST }); // v4 guest
+    await store.write({ ...key, source: HOSTILE, userId: GUEST }); // v5 guest, held
+    const held = await readSource('u_member', '?rev=5');
+    expect(held.headers.get('x-component-base')).toBe('3');
+    const base = await readSource('u_member', '?rev=5&part=base');
+    expect(base.status).toBe(200);
+    expect(await base.text()).toBe(MEMBER_SOURCE);
+    expect(base.headers.get('x-component-version')).toBe('3');
+    expect(base.headers.get('content-type')).toBe('text/plain; charset=utf-8');
+    expect(base.headers.get('x-content-type-options')).toBe('nosniff');
+    // The same checks stand in front of it.
+    expect((await readSource('u_stranger', '?rev=5&part=base')).status).toBe(404);
+    expect((await readSource('u_member', '?rev=5&part=base', { headers: {} })).status).toBe(403);
+  });
+
+  test('the path is two segments under one module name, like the approval', () => {
+    expect(parseHeldSourcePath('/api/components/Card/held-source')).toBe('Card');
+    expect(parseHeldSourcePath('/api/components/My%20Card/held-source')).toBe('My Card');
+    expect(parseHeldSourcePath('/api/components/held-source')).toBeNull();
+    expect(parseHeldSourcePath('/api/components/Card/held-source/x')).toBeNull();
+    expect(parseHeldSourcePath('/api/components/%E0%A4%A/held-source')).toBeNull();
   });
 });
 

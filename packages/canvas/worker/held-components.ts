@@ -13,8 +13,9 @@
 // before, so the people the link invited still see what they built, with a guest session that
 // reaches that canvas and nothing else.
 //
-// It lifts when a member approves the Component (`handleComponentApprove`, a member-attributed
-// version of the same source), when a signed-in member's own request replaces it whole, or
+// A member can read the held version first, as text (`handleHeldSource`). The hold lifts when a
+// member approves the Component (`handleComponentApprove`, a member-attributed version of the
+// same source), when a signed-in member's own request replaces it whole, or
 // when a version a member wrote is restored. No agent's write lifts it
 // (`worker/component-store.ts`).
 
@@ -98,19 +99,94 @@ export function parseApprovePath(pathname: string): string | null {
   }
 }
 
-const ApproveBody = z.object({ rev: z.number().int().positive() });
+/** `/api/components/:module/held-source` → the module name, else null. Two segments, like the
+ *  approval: no share link's allowlist reaches it. */
+export function parseHeldSourcePath(pathname: string): string | null {
+  const m = /^\/api\/components\/([^/]+)\/held-source$/.exec(pathname);
+  if (!m) return null;
+  try {
+    return decodeURIComponent(m[1] as string);
+  } catch {
+    return null;
+  }
+}
 
-/** The request is this site's own page asking, with a JSON body: the two things a form or a
- *  script on another site cannot both do with a member's cookie. The cookie is SameSite=Lax,
- *  which already keeps it off another site's POST; this does not rest on that alone. */
-function fromThisSiteAsJson(request: Request): boolean {
+/** This site's own page is asking: the request says it is same-origin. */
+function fromThisSite(request: Request): boolean {
   const origin = request.headers.get('origin');
   const site = request.headers.get('sec-fetch-site');
   if (origin === null && site === null) return false;
   if (origin !== null && origin !== new URL(request.url).origin) return false;
-  if (site !== null && site !== 'same-origin') return false;
-  return (request.headers.get('content-type') ?? '').split(';')[0]?.trim().toLowerCase() === 'application/json';
+  return site === null || site === 'same-origin';
 }
+
+const canOpen = async (db: Database, user: { id: string }, workspaceId: string, canvasId: string): Promise<boolean> =>
+  canvasId === DEFAULT_CANVAS_ID ? (await getWorkspace(db, workspaceId, user.id)) !== null : (await resolveCanvas(db, workspaceId, canvasId, user.id)) !== null;
+
+/** Text for a person to read, and nothing a browser will do anything else with: plain text,
+ *  never sniffed into another type, never cached, and inert even if opened as a page. */
+const asText = (text: string, extra: Record<string, string> = {}): Response =>
+  new Response(text, {
+    headers: {
+      'content-type': 'text/plain; charset=utf-8',
+      'x-content-type-options': 'nosniff',
+      'cache-control': 'no-store',
+      'content-security-policy': "default-src 'none'; sandbox",
+      ...extra,
+    },
+  });
+
+const NOT_WAITING = 'this component is not waiting for approval';
+const CHANGED = 'this component changed after you opened it; reload the canvas to see the current one';
+
+/**
+ * A member reads what they are being asked to approve: the text of ONE version of a held
+ * Component (`?rev=`, the version their page shows the placeholder for), so that "Approve and
+ * run" is not a decision made blind. `?part=base` answers instead the newest earlier version
+ * that ran for members, for the card to show what changed; 404 when there is none.
+ *
+ * Members only, and by the same three checks as the approval: routed below the gate (a guest's
+ * cookie and an anonymous request never get here), on a canvas the caller can open, asked by
+ * this site's own page. It is answered at the edge from the store and the container is not
+ * involved, so nothing a turn's agent or a connected agent can call returns this text: for an
+ * agent it stays unread, because a held source is text a non-member wrote and could be
+ * written to steer whoever reads it. The answer is text/plain and the card shows it as text.
+ */
+export async function handleHeldSource(
+  request: Request,
+  db: Database,
+  user: { id: string },
+  workspaceId: string,
+  canvasId: string,
+  module: string,
+): Promise<Response> {
+  if (request.method !== 'GET') return Response.json({ error: 'method not allowed' }, { status: 405 });
+  if (!fromThisSite(request)) return Response.json({ error: 'forbidden' }, { status: 403 });
+  if (!(await canOpen(db, user, workspaceId, canvasId))) return Response.json({ error: 'canvas not found' }, { status: 404 });
+  const params = new URL(request.url).searchParams;
+  const rev = z.coerce.number().int().positive().safeParse(params.get('rev') ?? undefined);
+  if (!rev.success) return Response.json({ error: 'name the version to read: ?rev=' }, { status: 400 });
+  try {
+    const held = await componentStore(d1RecordStore(db)).heldSource({ workspaceId, canvasId, name: module, rev: rev.data });
+    if ('refused' in held) return Response.json({ error: held.refused === 'changed' ? CHANGED : NOT_WAITING }, { status: 409 });
+    if (params.get('part') === 'base') {
+      return held.base
+        ? asText(held.base.source, { 'x-component-version': String(held.base.version) })
+        : Response.json({ error: 'no earlier version ran for members' }, { status: 404 });
+    }
+    return asText(held.source, { 'x-component-version': String(held.rev), ...(held.base ? { 'x-component-base': String(held.base.version) } : {}) });
+  } catch (e) {
+    return Response.json({ error: (e as Error).message }, { status: 400 });
+  }
+}
+
+const ApproveBody = z.object({ rev: z.number().int().positive() });
+
+/** This site's own page asking, with a JSON body: the two things a form or a script on another
+ *  site cannot both do with a member's cookie. The cookie is SameSite=Lax, which already
+ *  keeps it off another site's POST; this does not rest on that alone. */
+const fromThisSiteAsJson = (request: Request): boolean =>
+  fromThisSite(request) && (request.headers.get('content-type') ?? '').split(';')[0]?.trim().toLowerCase() === 'application/json';
 
 /**
  * A member approves ONE version of a held Component on a canvas they can open. Members only,
@@ -136,16 +212,11 @@ export async function handleComponentApprove(
 ): Promise<Response> {
   if (request.method !== 'POST') return Response.json({ error: 'method not allowed' }, { status: 405 });
   if (!fromThisSiteAsJson(request)) return Response.json({ error: 'forbidden' }, { status: 403 });
-  const reachable =
-    canvasId === DEFAULT_CANVAS_ID
-      ? (await getWorkspace(db, workspaceId, user.id)) !== null
-      : (await resolveCanvas(db, workspaceId, canvasId, user.id)) !== null;
-  if (!reachable) return Response.json({ error: 'canvas not found' }, { status: 404 });
+  if (!(await canOpen(db, user, workspaceId, canvasId))) return Response.json({ error: 'canvas not found' }, { status: 404 });
   const body = ApproveBody.safeParse(await request.json().catch(() => null));
   if (!body.success) return Response.json({ error: 'name the version to approve: { rev }' }, { status: 400 });
-  const notWaiting = () => Response.json({ error: 'this component is not waiting for approval' }, { status: 409 });
-  const changed = () =>
-    Response.json({ error: 'this component changed after you opened it; reload the canvas to see the current one' }, { status: 409 });
+  const notWaiting = () => Response.json({ error: NOT_WAITING }, { status: 409 });
+  const changed = () => Response.json({ error: CHANGED }, { status: 409 });
   try {
     const store = componentStore(d1RecordStore(db));
     const key = { workspaceId, canvasId, name: module };

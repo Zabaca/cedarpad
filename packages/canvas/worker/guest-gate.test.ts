@@ -122,6 +122,9 @@ describe('decideGuestGate — canvas API, scoped by the x-canvas-id the client s
     // Nor the container's own "write this file again from the store", which the edge asks
     // on a member's approval.
     expect(allowWith(src, '/api/components/MyCard/render', 'POST', 'cv_g')).toBe(false);
+    // Nor the text of a held version, which the approval card shows a member: a guest reads
+    // their own component through the one-segment route their link grants, never this one.
+    expect(allowWith(src, '/api/components/MyCard/held-source', 'GET', 'cv_g')).toBe(false);
   });
 
   // Interaction and canvas editing happen on the sync socket (#320 §4), so neither adds a

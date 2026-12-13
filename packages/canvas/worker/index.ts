@@ -24,7 +24,7 @@ import { handleShareAccept, readGuestSession } from './guest-session.ts';
 import { decideGuestGate } from './guest-gate.ts';
 import { guestCapabilities } from '../shared/guest-capabilities.ts';
 import { guestAuthor } from '../shared/guest-author.ts';
-import { handleComponentApprove, parseApprovePath, serveHeldComponent } from './held-components.ts';
+import { handleComponentApprove, handleHeldSource, parseApprovePath, parseHeldSourcePath, serveHeldComponent } from './held-components.ts';
 import { d1RecordStore } from './record-store.ts';
 import { handleCanvasMutate, parseCanvasMutatePath } from './canvas-mutate-api.ts';
 import { handleCanvasSnapshot, parseCanvasSnapshotPath } from './canvas-snapshot-api.ts';
@@ -671,6 +671,19 @@ export default {
     // decision about what may run in members' browsers, so it belongs to the side that knows
     // who is a member. The container is asked one thing first, to write the module's file
     // again from the store, so the file it serves is the version being approved.
+    // A member reads the held version they are asked to approve (worker/held-components.ts):
+    // plain text, answered from the store, the container not involved.
+    const heldSourceModule = parseHeldSourcePath(url.pathname);
+    if (heldSourceModule !== null) {
+      return handleHeldSource(
+        request,
+        createDbForWorker(env as unknown as Bindings),
+        user,
+        workspaceId,
+        request.headers.get(CANVAS_ID_HEADER) ?? DEFAULT_CANVAS_ID,
+        heldSourceModule,
+      );
+    }
     const approveModule = parseApprovePath(url.pathname);
     if (approveModule !== null) {
       const approveCanvas = request.headers.get(CANVAS_ID_HEADER) ?? DEFAULT_CANVAS_ID;
