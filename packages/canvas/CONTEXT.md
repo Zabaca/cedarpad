@@ -71,7 +71,7 @@ force-publish or delete it, but cannot open it while private. Legacy canvases wi
 no recorded creator — and the registry-row-less `default` canvas — are permanently
 workspace-visible. Share links still work on a private canvas (an explicit act by
 its creator); MCP enforces the same rules via the token's user, and the edge checks the canvas a
-proxied request names (`x-canvas-id`, else `?canvas=`) the same way. _Avoid_: an
+proxied request names (`x-canvas-id`, else `?canvas=`) the same way; chats follow canvas access (the edge sends the container the canvases the session may open, and a chat on any other is not streamed, read, sent into, forked, configured or stopped). _Avoid_: an
 "admin" role (there is only owner/member), or treating private as an ACL
 (it is a binary creator-only flag, not per-member sharing).
 

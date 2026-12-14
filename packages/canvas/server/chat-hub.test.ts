@@ -177,3 +177,43 @@ describe('resetForTests', () => {
     expect(hub.busy('c')).toBe(false);
   });
 });
+
+describe('chats follow canvas access on a member stream', () => {
+  const open = (allowed: string[], canvasOf: Record<string, string> = {}) => {
+    const hub = createChatHub({ persistedCanvas: (chatId) => canvasOf[chatId] });
+    const sub = recorder();
+    hub.subscribe(sub.controller, undefined, new Set(allowed));
+    return { hub, sub };
+  };
+
+  test('a frame of a chat on a canvas outside the list is not delivered; one inside is', () => {
+    const { hub, sub } = open(['default', 'cv_a']);
+    hub.bindCanvas('chat_a', 'cv_a');
+    hub.bindCanvas('chat_b', 'cv_b');
+    hub.broadcast(frame('chat_b'));
+    hub.broadcast(frame('chat_a'));
+    expect(sub.frames).toHaveLength(1);
+    expect(sub.frames[0]).toContain('chat_a');
+  });
+
+  test('a chat with no binding is the default store and is delivered', () => {
+    const { hub, sub } = open(['default']);
+    hub.broadcast(frame('chat_unbound'));
+    expect(sub.frames).toHaveLength(1);
+  });
+
+  test("the canvas kept with the chat answers when the live binding is gone (after a recycle)", () => {
+    const { hub, sub } = open(['default'], { chat_kept: 'cv_b' });
+    hub.broadcast(frame('chat_kept'));
+    expect(sub.frames).toEqual([]);
+  });
+
+  test('a subscriber with no list is unrestricted, as before', () => {
+    const hub = createChatHub();
+    const sub = recorder();
+    hub.subscribe(sub.controller);
+    hub.bindCanvas('chat_b', 'cv_b');
+    hub.broadcast(frame('chat_b'));
+    expect(sub.frames).toHaveLength(1);
+  });
+});

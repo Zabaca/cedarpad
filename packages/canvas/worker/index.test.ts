@@ -25,6 +25,7 @@ let servedMcpTokenHeaders: Array<string | null> = [];
 let servedGuestCanvasHeaders: Array<string | null> = [];
 let servedViewerHeaders: Array<string | null> = [];
 let servedAuthorHeaders: Array<string | null> = [];
+let servedAllowedHeaders: Array<string | null> = [];
 let servedPassive: boolean[] = [];
 let servedContainer: SandboxCoords[] = [];
 let assets: string[] = [];
@@ -40,6 +41,7 @@ mock.module('./sandbox-runtime.ts', () => ({
     servedGuestCanvasHeaders.push(req.headers.get('x-guest-canvas'));
     servedViewerHeaders.push(req.headers.get('x-canvas-viewer'));
     servedAuthorHeaders.push(req.headers.get('x-canvas-author'));
+    servedAllowedHeaders.push(req.headers.get('x-canvas-allowed'));
     return new Response('pad-html');
   },
   serveCanvasContainer: (_req: Request, _env: unknown, coords: SandboxCoords) => {
@@ -476,6 +478,14 @@ describe('guest session gate (#220)', () => {
     expect(servedAuthorHeaders).toEqual([await guestAuthor('sl_live')]);
     expect(servedAuthorHeaders[0]).toMatch(/^guest:[0-9a-f]{12}$/);
     expect(servedAuthorHeaders[0]).not.toContain('sl_live');
+  });
+
+  test("a guest cannot send a member's list of canvases: the edge deletes it on the way in", async () => {
+    session = null;
+    shareLinkRow = { id: 'sl_live', canvasId: 'cv_g' };
+    servedAllowedHeaders = [];
+    await guestFetch('/w/ws_g/canvas/cv_g/pad', { headers: { 'x-canvas-allowed': JSON.stringify(['cv_hidden']) } });
+    expect(servedAllowedHeaders).toEqual([null]);
   });
 
   test('the Shell SPA serves in guest mode; canvas API proxies only when addressed to the guest canvas', async () => {
@@ -974,6 +984,59 @@ describe('the container proxy serves only a canvas the session may read', () => 
     expect((await asMember('/api/canvas', { headers: { 'x-canvas-id': 'default' } })).status).toBe(200);
     expect(served).toHaveLength(2);
   });
+  // The workspace owner reads what members read: another member's private canvas is not theirs to
+  // open, whoever asks (the owner only manages it from the rail).
+  test("the workspace's owner is refused another member's private canvas too", async () => {
+    getWorkspaceImpl = (_db, workspaceId, userId) =>
+      Promise.resolve((workspaceId === 'ws_mine' ? { id: workspaceId, ownerUserId: userId } : null) as never);
+    canvasRecord = { workspaceId: 'ws_mine', visibility: 'private', createdBy: 'u_2' } as never;
+    expect((await asMember('/api/canvas', { headers: { 'x-canvas-id': 'cv_private' } })).status).toBe(404);
+    expect(served).toEqual([]);
+    getWorkspaceImpl = byMembership;
+  });
+
+  // A canvas from before the registry recorded creators is workspace-visible to every member.
+  test('a canvas with no recorded creator is proxied', async () => {
+    canvasRecord = { workspaceId: 'ws_mine', visibility: 'workspace', createdBy: null } as never;
+    expect((await asMember('/api/canvas', { headers: { 'x-canvas-id': 'cv_old' } })).status).toBe(200);
+    expect(served).toHaveLength(1);
+  });
+
+  // `x-canvas-id` is read before `?canvas=`, the bridge's own order: the header is what gets checked.
+  test('the header wins over the query', async () => {
+    const rows: Record<string, unknown> = {
+      cv_private: { workspaceId: 'ws_mine', visibility: 'private', createdBy: 'u_2' },
+      cv_shared: { workspaceId: 'ws_mine', visibility: 'workspace', createdBy: 'u_2' },
+    };
+    const before = getCanvasImpl;
+    getCanvasImpl = ((_db: unknown, id: string) => Promise.resolve(rows[id] ?? null)) as never;
+    expect((await asMember('/api/canvas?canvas=cv_shared', { headers: { 'x-canvas-id': 'cv_private' } })).status).toBe(404);
+    expect((await asMember('/api/canvas?canvas=cv_private', { headers: { 'x-canvas-id': 'cv_shared' } })).status).toBe(200);
+    expect(served).toHaveLength(1);
+    getCanvasImpl = before;
+  });
+
+  // Chats name no canvas on the wire, so the edge tells the container which canvases this session
+  // may open, from the session and over whatever the client sent.
+  test('a chat request carries the canvases the session may open, whatever the client sent', async () => {
+    queryRows = [
+      { id: 'cv_shared', workspaceId: 'ws_mine', visibility: 'workspace', createdBy: 'u_2' },
+      { id: 'cv_hidden', workspaceId: 'ws_mine', visibility: 'private', createdBy: 'u_2' },
+      { id: 'cv_own', workspaceId: 'ws_mine', visibility: 'private', createdBy: 'u_1' },
+    ];
+    servedAllowedHeaders = [];
+    await asMember('/api/chat/chat_1/transcript', { headers: { 'x-canvas-allowed': JSON.stringify(['cv_hidden']) } });
+    queryRows = [];
+    expect(servedAllowedHeaders).toHaveLength(1);
+    expect(JSON.parse(servedAllowedHeaders[0] as string)).toEqual(['default', 'cv_shared', 'cv_own']);
+  });
+
+  test('a request that is not a chat request carries no list, and a client-sent one is dropped', async () => {
+    servedAllowedHeaders = [];
+    await asMember('/api/canvas', { headers: { 'x-canvas-allowed': JSON.stringify(['cv_hidden']) } });
+    expect(servedAllowedHeaders).toEqual([null]);
+  });
+
 });
 
 // The cs_workspace cookie is a SELECTION, not a credential: it is unsigned, and no cookie at

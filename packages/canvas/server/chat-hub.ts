@@ -18,8 +18,9 @@ import { sseData } from './sse.ts';
 
 export interface ChatHub {
   // --- subscribers (the one multiplexed chat stream) ---
-  /** Register an SSE subscriber. A guest subscription carries the one canvas it may see. */
-  subscribe(controller: ReadableStreamDefaultController, guestCanvas?: string): void;
+  /** Register an SSE subscriber. A guest subscription carries the one canvas it may see; a member's
+   *  may carry the canvases they may open, and then sees no chat bound to any other. */
+  subscribe(controller: ReadableStreamDefaultController, guestCanvas?: string, allowedCanvases?: ReadonlySet<string>): void;
   unsubscribe(controller: ReadableStreamDefaultController): void;
   /** Live subscriber count — the /send 425 subscribe-before-send gate and /api/status. */
   subscriberCount(): number;
@@ -44,7 +45,7 @@ export interface ChatHub {
   resetForTests(): void;
 }
 
-export function createChatHub(): ChatHub {
+export function createChatHub(opts: { persistedCanvas?: (chatId: string) => string | undefined } = {}): ChatHub {
   // All chat sessions multiplex over ONE SSE stream per client. A turn's events are
   // broadcast to every subscriber, each frame TAGGED with its chatId so the client
   // routes it to the right session. This is deliberately one stream for ALL chats
@@ -69,6 +70,10 @@ export function createChatHub(): ChatHub {
   /** Guest stream controllers → the one canvas whose chats they may see. Keyed by CONTROLLER
    * (weakly) so an unsubscribed controller can never leak its guest scope to a later frame. */
   const guestStreamCanvas = new WeakMap<ReadableStreamDefaultController, string>();
+  /** Member stream controllers → the canvases they may open (the edge's answer at subscribe). */
+  const memberStreamCanvases = new WeakMap<ReadableStreamDefaultController, ReadonlySet<string>>();
+  /** A chat's canvas: the live binding, else the one kept with the chat across a recycle. */
+  const canvasOf = (chatId: string): string | undefined => chatCanvas.get(chatId) ?? opts.persistedCanvas?.(chatId);
 
   // Live turns, keyed by chatId, so POST /interrupt can abort the in-flight query
   // (Esc / Stop in the UI). One turn per chat at a time — ENFORCED at /send (409
@@ -77,9 +82,10 @@ export function createChatHub(): ChatHub {
   const aborters = new Map<string, AbortController>();
 
   return {
-    subscribe(controller, guestCanvas) {
+    subscribe(controller, guestCanvas, allowedCanvases) {
       clients.add(controller);
       if (guestCanvas) guestStreamCanvas.set(controller, guestCanvas);
+      else if (allowedCanvases) memberStreamCanvases.set(controller, allowedCanvases);
     },
     unsubscribe(controller) {
       clients.delete(controller);
@@ -91,7 +97,12 @@ export function createChatHub(): ChatHub {
         // #220: a guest stream sees only chats bound to ITS canvas; an unknown binding is
         // filtered too (fail closed — never leak a frame we can't place).
         const guestCanvas = guestStreamCanvas.get(c);
-        if (guestCanvas !== undefined && chatCanvas.get(frame.chatId) !== guestCanvas) continue;
+        if (guestCanvas !== undefined && canvasOf(frame.chatId) !== guestCanvas) continue;
+        // A member's stream carries the chats of canvases they may open. A chat with no
+        // binding is the workspace's default store, which every member may open.
+        const allowed = memberStreamCanvases.get(c);
+        const chatsCanvas = allowed ? canvasOf(frame.chatId) : undefined;
+        if (allowed && chatsCanvas !== undefined && !allowed.has(chatsCanvas)) continue;
         try {
           c.enqueue(encoded);
         } catch {
@@ -102,7 +113,7 @@ export function createChatHub(): ChatHub {
     bindCanvas(chatId, canvasId) {
       chatCanvas.set(chatId, canvasId);
     },
-    canvasOf: (chatId) => chatCanvas.get(chatId),
+    canvasOf,
     markGuestChat(chatId) {
       guestChats.add(chatId);
     },
