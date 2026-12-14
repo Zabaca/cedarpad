@@ -39,6 +39,14 @@ from the site.
 
 <!-- Releases below, newest first. The /release skill prepends each one here. -->
 
+## [0.5.6] - 2026-12-14
+
+### Changed
+- **Chats and proxied requests follow canvas access.** A chat, and each request the app makes for a canvas, now goes only to people who can open that canvas. (#486)
+
+### Internal
+- Usage analytics are sent only from the production deploy, not from local or test runs. (#485)
+
 ## [0.5.5] - 2026-12-13
 
 ### Security
