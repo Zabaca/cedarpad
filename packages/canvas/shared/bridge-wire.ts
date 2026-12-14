@@ -87,6 +87,17 @@ export const HUDDLE_CANVAS_HEADER = 'x-huddle-canvas';
 /** The agent's edge-minted LiveKit room token (signing keys never enter the container). */
 export const HUDDLE_AGENT_TOKEN_HEADER = 'x-huddle-agent-token';
 export const LIVEKIT_URL_HEADER = 'x-livekit-url';
+/** LEGACY, for one release (canvas ADR-0021, "The release window"). Stamped by the edge on a
+ *  bridge call it makes for an AGENT a member connected from outside (the MCP door,
+ *  worker/mcp-server.ts). A container from before the frame refuses such a call the source of a
+ *  Component a guest wrote, by this header; nothing in a current container reads it. It only ever
+ *  narrows, so nothing is gained by sending it from outside. Delete it, and `agentCallHeaders`,
+ *  in the release after the one that ships ADR-0021. */
+export const AGENT_CALL_HEADER = 'x-canvas-agent';
+/** What the edge puts on a bridge call it makes for a member's outside agent: whose Records the
+ *  call lands (`CANVAS_AUTHOR_HEADER`, attribution only) and, for an older container, that an
+ *  agent is the caller. */
+export const agentCallHeaders = (userId: string): Record<string, string> => ({ [CANVAS_AUTHOR_HEADER]: userId, [AGENT_CALL_HEADER]: '1' });
 /** The room identity the EDGE mints for a guest's huddle token is this prefix and the link id
  *  (worker/huddle.ts). A member's is their user id. LiveKit takes an identity from the signed
  *  token only, so a participant cannot choose theirs: this is how the agent worker knows a

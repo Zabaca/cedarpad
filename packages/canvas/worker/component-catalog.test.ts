@@ -19,7 +19,7 @@ describe('the component catalog', () => {
     });
 
     expect(await componentCatalog(records, { workspaceId: WS, canvasId: CV }, [])).toEqual([
-      { name: 'SalesCard', description: 'Quarterly sales.', tier: 'own' },
+      { name: 'SalesCard', description: 'Quarterly sales.', tier: 'own', writtenBy: 'member' },
     ]);
   });
 
@@ -43,9 +43,9 @@ describe('the component catalog', () => {
 
     expect(entries).toEqual([
       { name: 'BaseOnly', description: 'base copy', tier: 'base' },
-      { name: 'Everywhere', description: 'own copy', tier: 'own' },
-      { name: 'Shadowed', description: 'own copy', tier: 'own' },
-      { name: 'SharedOnly', description: 'shared copy', tier: 'shared' },
+      { name: 'Everywhere', description: 'own copy', tier: 'own', writtenBy: 'member' },
+      { name: 'Shadowed', description: 'own copy', tier: 'own', writtenBy: 'member' },
+      { name: 'SharedOnly', description: 'shared copy', tier: 'shared', writtenBy: 'member' },
     ]);
   });
 
@@ -78,8 +78,8 @@ describe('the component catalog', () => {
   });
 });
 
-describe('the catalog still says which Components a non-member wrote, for containers older than ADR-0021', () => {
-  test("an own Component a guest wrote carries its author's mark; a member's carries none, and every one keeps its own description", async () => {
+describe('the catalog says what kind of writer wrote a Component (ADR-0021), and for older containers which mark', () => {
+  test("an own Component a guest wrote says so, by kind; the legacy `heldBy` carries its mark, a member's carries none, and every one keeps its own description", async () => {
     const records = memRecordStore();
     const put = (name: string, updatedBy: string | null, comment = '') =>
       records.put({ workspaceId: WS, canvasId: CV, name, kind: 'component', source: `${comment}export default () => null;`, updatedBy });
@@ -88,9 +88,17 @@ describe('the catalog still says which Components a non-member wrote, for contai
     await put('ByNobody', null);
 
     expect(await componentCatalog(records, { workspaceId: WS, canvasId: CV }, [])).toEqual([
-      { name: 'ByGuest', description: 'A card a guest wrote.', tier: 'own', heldBy: 'guest:0123456789ab' },
-      { name: 'ByMember', description: 'A card.', tier: 'own' },
-      { name: 'ByNobody', description: '', tier: 'own' },
+      { name: 'ByGuest', description: 'A card a guest wrote.', tier: 'own', writtenBy: 'guest', heldBy: 'guest:0123456789ab' },
+      { name: 'ByMember', description: 'A card.', tier: 'own', writtenBy: 'member' },
+      { name: 'ByNobody', description: '', tier: 'own', writtenBy: 'member' },
     ]);
+  });
+
+  test('the voice agent in a huddle a guest joined is a guest by kind too, and a platform Component carries no author kind', async () => {
+    const records = memRecordStore();
+    await records.put({ workspaceId: WS, canvasId: CV, name: 'ByVoice', kind: 'component', source: 'export default () => null;', updatedBy: 'huddle' });
+    const entries = await componentCatalog(records, { workspaceId: WS, canvasId: CV }, [{ name: 'Platform', description: 'p' }]);
+    expect(entries.find((e) => e.name === 'ByVoice')?.writtenBy).toBe('guest');
+    expect(entries.find((e) => e.name === 'Platform')).toEqual({ name: 'Platform', description: 'p', tier: 'base' });
   });
 });

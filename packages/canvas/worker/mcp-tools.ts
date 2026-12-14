@@ -23,6 +23,8 @@ import type { CanvasPage } from '../src/shapes.ts';
 import type { Database } from '../web-poc/lib/db/index.ts';
 import * as canvasRegistry from '../web-poc/lib/db/queries/canvases.ts';
 import { listVisibleCanvases, resolveCanvas } from './access.ts';
+import { isOutsideAuthor } from '../shared/guest-author.ts';
+import { wrapCanvasContent } from '../server/canvas-content.ts';
 import { componentCatalog } from './component-catalog.ts';
 import { d1RecordStore } from './record-store.ts';
 import { DEFAULT_CANVAS_ID } from './shell-routing.ts';
@@ -317,7 +319,16 @@ export function buildMcpTools(deps: McpToolDeps) {
       const shown = lines.slice(offset - 1, input.limit === undefined ? undefined : offset - 1 + input.limit);
       // `limit` reports how many lines actually came back — what was asked for, unless the
       // window ran off the end, which is how a caller tells paging from the last page.
-      return { module: res.module, offset, limit: shown.length, lines: lines.length, source: numberLines(shown, offset) };
+      const numbered = numberLines(shown, offset);
+      // Source a guest wrote is text somebody outside the workspace typed, so it comes back
+      // inside the marker the in-canvas agent's reads use (`server/canvas-content.ts`), and the
+      // answer says so. A cheap nudge, not a boundary (canvas ADR-0018); a member's own source
+      // is returned as it was.
+      const head = await d1RecordStore(deps.db).head({ workspaceId: ws.id, canvasId: input.canvas_id ?? DEFAULT_CANVAS_ID, name: res.module });
+      if (head?.kind === 'component' && isOutsideAuthor(head.updatedBy)) {
+        return { module: res.module, offset, limit: shown.length, lines: lines.length, writtenBy: 'guest' as const, source: wrapCanvasContent(numbered) };
+      }
+      return { module: res.module, offset, limit: shown.length, lines: lines.length, source: numbered };
     },
 
     async writeComponent(input: z.infer<typeof WriteComponentInput>) {

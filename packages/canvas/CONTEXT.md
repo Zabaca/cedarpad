@@ -928,7 +928,12 @@ and reconnect/resume are the sync protocol's job now, not ours. What remains our
   author), and over the shared library; an outside author cannot promote; and a Component whose
   current version is an outside author's cannot be promoted until a member has changed it. A
   guest writes a new name instead. A member's write over a guest's Component makes it the
-  member's, and the guest is then out of that name. **A conversation a guest has spoken in stays
+  member's, and the guest is then out of that name; a RESTORE of a version a guest wrote does
+  not (it comes back the guest's, whoever asks). The check and the write are one step (the put is
+  conditional on the version the check saw). The catalog says per entry whether a guest or a
+  member wrote it (`writtenBy`). **For one release** an older container (one whose responses lack
+  `x-components-sandboxed`, whose pad has no frame) is still answered a stand-in for a guest's
+  module (`worker/old-container-hold.ts`, no approval), until the release after ADR-0021's. **A conversation a guest has spoken in stays
   a guest's** (`ChatMeta.guest`): a member's send into it, a fork of it, or an agent's message to
   it starts a guest's turn, whose writes carry the guest's mark. A version from before authors
   carried these marks has no author and counts as a member's. A guest's Component shadowing a

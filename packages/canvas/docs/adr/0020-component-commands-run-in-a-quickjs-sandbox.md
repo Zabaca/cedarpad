@@ -155,8 +155,9 @@ no way out, inside a process the bridge starts for the call and stops.
 - **The hold stayed until part D, and is gone (canvas ADR-0021).** `loadCommands` used to refuse before
   it bundled anything while the canvas's own library held a Component no member approved. The sandbox
   is what makes a guest's Component safe to run, so a guest's commands now run in it like any other's.
-  The edge still sends `heldBy` in the catalog until the release after ADR-0021's, for containers that
-  do the in-bridge `import()` and refuse by it (see that ADR's release window).
+  The edge still sends `heldBy` in the catalog, and answers an older container's pad a stand-in for a
+  guest's module, until the release after ADR-0021's, for containers that do the in-bridge `import()`
+  and refuse by it (see that ADR's release window).
 
 ## What breaks, and what an author changes
 

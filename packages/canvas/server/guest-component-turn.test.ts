@@ -140,6 +140,10 @@ describe('a Component a guest wrote and the server', () => {
         expect(steps[step]?.text, step).toContain('Ran ');
       }
       expect(steps.chatGuestEdit).toMatchObject({ isError: false });
+      // A member's agent is told which Components a guest wrote, the kind of writer and no more.
+      expect(steps.chatMemberLists?.text).toContain('ByGuest (written by a guest)');
+      expect(steps.chatMemberLists?.text).toMatch(/^Sibling$/m);
+      expect(steps.chatMemberLists?.text).not.toContain('guest:');
 
       // What a guest's turn may not do, each refused with a reason and a way forward, and none
       // of them changed the member's module: write over it, edit it, restore it.

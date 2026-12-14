@@ -405,17 +405,95 @@ describe('ComponentStore: what a non-member may write', () => {
     expect(await store.read(shared)).toBe('v1');
   });
 
-  test('a restore is a write by whoever asked: refused for a guest over a member\'s, and a member\'s restore of a guest\'s version is theirs', async () => {
+  test('a restore is a write by whoever asked: refused for a guest over a member\'s; a version a guest wrote comes back the guest\'s, whoever asks', async () => {
     const records = memRecordStore();
     const store = componentStore(records);
     await store.write({ ...own, source: 'by guest', userId: GUEST });
     await store.write({ ...own, source: 'by member', userId: 'u_1' });
     await expect(store.restore({ ...own, version: 1, userId: GUEST })).rejects.toBeInstanceOf(GuestWriteRefused);
     expect(await store.read(own)).toBe('by member');
+    // A member bringing a guest's text back is not taking it over: it is still the guest's, so
+    // it cannot be promoted on the strength of the restore, and a member's own version is theirs.
     expect(await store.restore({ ...own, version: 1, userId: 'u_1' })).toEqual({ rev: 3 });
+    expect((await records.get(own))?.updatedBy).toBe(GUEST);
+    await expect(store.promote({ workspaceId: 'ws_a', canvasId: 'cv_1', name: 'Card', userId: 'u_1' })).rejects.toThrow(/no member has changed it since/);
+    expect(await store.restore({ ...own, version: 2, userId: 'u_1' })).toEqual({ rev: 4 });
     expect((await records.get(own))?.updatedBy).toBe('u_1');
     // An absent version is still an answer, not a refusal, whoever asks.
     expect(await store.restore({ ...own, version: 9, userId: GUEST })).toBeNull();
+  });
+
+  // A check and then a write are two steps; the write is made only if nothing changed in
+  // between, so a member's write that lands there is not replaced by a guest's.
+  describe('a guest write that a member write outruns', () => {
+    /** A store whose `head` lets one write land after it answers: the member's, in the gap. */
+    function racing(onHead: (inner: RecordStore) => Promise<void>) {
+      const inner = memRecordStore();
+      let armed = false;
+      const records: RecordStore = {
+        ...inner,
+        head: async (key) => {
+          const head = await inner.head(key);
+          if (armed) {
+            armed = false;
+            await onHead(inner);
+          }
+          return head;
+        },
+      };
+      return { inner, store: componentStore(records), arm: () => void (armed = true) };
+    }
+
+    test('over a guest-written Component: the guest is refused, and the member\'s text stays', async () => {
+      const { inner, store, arm } = racing(async (i) => {
+        await i.put({ ...own, kind: 'component', source: 'member text', updatedBy: 'u_1' });
+      });
+      await store.write({ ...own, source: 'v1', userId: GUEST });
+      arm();
+      await expect(store.write({ ...own, source: 'guest, late', userId: GUEST })).rejects.toThrow(/written by a member/);
+      expect((await inner.get(own))?.source).toBe('member text');
+      expect((await inner.get(own))?.updatedBy).toBe('u_1');
+    });
+
+    test('into a name nobody had: the member\'s new Component is not replaced', async () => {
+      const { inner, store, arm } = racing(async (i) => {
+        await i.put({ ...own, kind: 'component', source: 'member text', updatedBy: 'u_1' });
+      });
+      arm();
+      await expect(store.write({ ...own, source: 'guest, late', userId: GUEST })).rejects.toThrow(/written by a member/);
+      expect((await inner.get(own))?.source).toBe('member text');
+    });
+
+    test('a restore is outrun the same way', async () => {
+      const { inner, store, arm } = racing(async (i) => {
+        await i.put({ ...own, kind: 'component', source: 'member text', updatedBy: 'u_1' });
+      });
+      await inner.put({ ...own, kind: 'component', source: 'v1', updatedBy: GUEST });
+      arm();
+      await expect(store.restore({ ...own, version: 1, userId: GUEST })).rejects.toThrow(/written by a member/);
+      expect((await inner.get(own))?.source).toBe('member text');
+    });
+
+    test('a promote moves the version it judged: a guest write in between is not promoted as a member\'s', async () => {
+      const move = { workspaceId: 'ws_a', canvasId: 'cv_1', name: 'Card' };
+      const inner = memRecordStore();
+      await inner.put({ ...own, kind: 'component', source: 'member text', updatedBy: 'u_1' });
+      let raced = false;
+      const records: RecordStore = {
+        ...inner,
+        get: async (key) => {
+          const row = await inner.get(key);
+          if (!raced && key.canvasId === 'cv_1') {
+            raced = true;
+            await inner.put({ ...own, kind: 'component', source: 'guest, between', updatedBy: GUEST });
+          }
+          return row;
+        },
+      };
+      await expect(componentStore(records).promote({ ...move, userId: 'u_1' })).rejects.toBeInstanceOf(GuestWriteRefused);
+      expect(await inner.get(shared)).toBeNull();
+      expect((await inner.get(own))?.updatedBy).toBe(GUEST);
+    });
   });
 
   test('adopt copies the shared Component into the canvas as a write: refused for a guest over a member\'s own copy', async () => {

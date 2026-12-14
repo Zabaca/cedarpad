@@ -486,8 +486,8 @@ describe('platform RPC: component.list', () => {
     const res = await rpc({ op: 'component.list', input: { workspaceId: 'ws_a', canvasId } }, { db });
     expect(res.status).toBe(200);
     const { components } = ComponentListOutput.parse(await res.json());
-    expect(components).toContainEqual({ name: 'OwnCard', description: 'Mine.', tier: 'own' });
-    expect(components).toContainEqual({ name: 'SharedCard', description: 'The workspace copy.', tier: 'shared' });
+    expect(components).toContainEqual({ name: 'OwnCard', description: 'Mine.', tier: 'own', writtenBy: 'member' });
+    expect(components).toContainEqual({ name: 'SharedCard', description: 'The workspace copy.', tier: 'shared', writtenBy: 'member' });
     // The platform tier comes from the manifest bundled with the worker — no filesystem.
     expect(components.find((c) => c.name === 'MarkdownCard')?.tier).toBe('base');
   });
@@ -935,6 +935,30 @@ describe('platform RPC: what a guest may write', () => {
     expect(await componentStore(d1RecordStore(db)).read({ workspaceId: 'ws_a', canvasId, name: 'Card' })).toBe(SOURCE);
   });
 
+  test('a promote or an adopt the guest rules refuse is a 409 with the reason, like a write and a restore', async () => {
+    const db = await freshDb();
+    const canvasId = await registerCanvas(db, 'ws_a');
+    const promote = (userId: string) => ({ op: 'component.promote' as const, input: { workspaceId: 'ws_a', canvasId, userId, name: 'Card' } });
+    const adopt = (userId: string) => ({ op: 'component.adopt' as const, input: { workspaceId: 'ws_a', canvasId, userId, name: 'Card' } });
+    // A guest's own Component, promoted by a member before any member has changed it.
+    expect((await call(db, write(canvasId, GUEST))).status).toBe(200);
+    const byMember = await call(db, promote('u_1'));
+    expect(byMember.status).toBe(409);
+    expect(((await byMember.json()) as { error: string }).error).toContain('no member has changed it since');
+    // A guest promoting at all.
+    expect((await call(db, promote(GUEST))).status).toBe(409);
+    // An adopt over a member's own copy, by a guest.
+    const shared = componentStore(d1RecordStore(db));
+    await shared.write({ workspaceId: 'ws_a', canvasId: null, name: 'Card', source: 'shared', userId: 'u_1' });
+    expect((await call(db, write(canvasId, 'u_1'))).status).toBe(200);
+    const adopted = await call(db, adopt(GUEST));
+    expect(adopted.status).toBe(409);
+    expect(await shared.read({ workspaceId: 'ws_a', canvasId, name: 'Card' })).toBe(SOURCE);
+    // A refusal that is not the guest rules stays a 400.
+    expect((await call(db, adopt('u_1'))).status).toBe(200);
+    expect((await call(db, promote('u_1'))).status).toBe(400); // a shared Card already exists
+  });
+
   test('the shared tier is never a guest\'s, whatever canvas the call names', async () => {
     const db = await freshDb();
     const canvasId = await registerCanvas(db, 'ws_a');
@@ -963,9 +987,9 @@ describe('platform RPC: what a guest may write', () => {
     const refused = await call(db, restore(canvasId, GUEST, 1));
     expect(refused.status).toBe(409);
     expect(await authorOf(db, canvasId)).toBe('u_1');
-    // A member bringing back the guest's version is a member's write: it is theirs.
+    // A member bringing back the guest's version is not taking it over: it stays the guest's.
     expect((await call(db, restore(canvasId, 'u_1', 1))).status).toBe(200);
-    expect(await authorOf(db, canvasId)).toBe('u_1');
+    expect(await authorOf(db, canvasId)).toBe(GUEST);
   });
 
   describe('a container from before 0.5.5 (it does not say it marks what a guest writes)', () => {

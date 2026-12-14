@@ -2,6 +2,7 @@ import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 
+import { COMPONENTS_SANDBOXED_HEADER } from './shared/component-module-paths.ts';
 import { componentMaterializePlugin } from './server/materialize.ts';
 
 // The workspace-level shared component library (ADR-0007). A component authored in any
@@ -37,6 +38,10 @@ export default defineConfig({
     // The container deploy reaches vite through the Cloudflare sandbox preview
     // proxy under an arbitrary Host; the Worker is the gate, so accept any host.
     allowedHosts: true,
+    // Says to the edge that this image runs a Component in the sandboxed frame and its commands
+    // in the command sandbox, so the edge serves a guest's Component plainly (canvas ADR-0021).
+    // An image without this line is answered the old stand-in for one.
+    headers: { [COMPONENTS_SANDBOXED_HEADER]: '1' },
     proxy: {
       // The platform data layer's routes go to the EDGE WORKER (matched first — vite
       // tries proxy keys in insertion order): Better Auth at /api/auth/*, against

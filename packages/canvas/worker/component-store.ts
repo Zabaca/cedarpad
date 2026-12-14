@@ -9,7 +9,7 @@
 import { assertComponentSourceSize, COMPONENT_NAME_RE, COMPONENT_SOURCE_MAX_BYTES, utf8Bytes } from '../shared/bridge-wire.ts';
 import { describeOutsideAuthor, isOutsideAuthor } from '../shared/guest-author.ts';
 import type { ComponentVersion } from '../shared/platform-rpc.ts';
-import type { RecordKey, RecordStore } from './record-store.ts';
+import { RecordConflict, type RecordKey, type RecordRow, type RecordStore } from './record-store.ts';
 
 /** A Component's coordinates. `canvasId: null` is the workspace shared tier. */
 export type ComponentKey = RecordKey;
@@ -39,7 +39,9 @@ export interface ComponentStore {
    *  itself undoable. Reading the source happens HERE, on the side that owns the rows — the
    *  caller names a version, never a source, so a restore cannot be forged by composing one.
    *  Tier-agnostic like every other method here: the key it is given already names the tier.
-   *  A restore is a write by whoever asked, so the rule on `write` applies to it. */
+   *  A restore is a write by whoever asked, so the rule on `write` applies to it. A version a
+   *  non-member wrote comes back as that non-member's, whoever asked: bringing a text back is
+   *  not a member taking it over, so it still cannot be promoted. */
   restore(input: ComponentKey & { version: number; userId: string | null }): Promise<{ rev: number } | null>;
   /** Move a canvas's Component into the workspace shared library: ONE change of tier, so
    *  the Component is never in both libraries and never in neither. Refused for a
@@ -71,10 +73,14 @@ export class GuestWriteRefused extends Error {
   }
 }
 
-/** What a non-member's write may not do. Nothing for a member's write: a member may write over
- *  what a guest wrote, which makes it theirs. */
-async function assertMayWrite(records: RecordStore, key: ComponentKey, userId: string | null): Promise<void> {
-  if (!isOutsideAuthor(userId)) return;
+/** What a non-member's write may not do, and the state it was judged against. Nothing for a
+ *  member's write: a member may write over what a guest wrote, which makes it theirs.
+ *
+ *  The answer is the version the check saw (`expectHead`), because the check and the write are
+ *  two steps: the write is made only if the Component is still at that version, so a member's
+ *  write in between is never replaced by a guest's. */
+async function checkMayWrite(records: RecordStore, key: ComponentKey, userId: string | null): Promise<{ expectHead?: { rev: number } | null }> {
+  if (!isOutsideAuthor(userId)) return {};
   if (key.canvasId === null) {
     throw new GuestWriteRefused(`component "${key.name}" is in the workspace's shared library, which is imported by canvases a guest was never invited to, so a guest cannot write it`);
   }
@@ -86,6 +92,22 @@ async function assertMayWrite(records: RecordStore, key: ComponentKey, userId: s
       `component "${key.name}" was written by a member, so a guest cannot change or replace it. Write a component with another name instead (a copy of this one, changed), and place that.`,
     );
   }
+  return { expectHead: head ? { rev: head.rev } : null };
+}
+
+/** Put a Component's source as `asker` writes it. A non-member's put is conditional on what the
+ *  check saw; if a write lands between the two, the check is made again against it (a member's
+ *  write then refuses the guest's), a few times at most. */
+async function putChecked(records: RecordStore, key: ComponentKey, asker: string | null, row: { source: string; updatedBy: string | null }): Promise<RecordRow> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const guard = await checkMayWrite(records, key, asker);
+    try {
+      return await records.put({ ...key, kind: 'component', ...row, ...guard });
+    } catch (e) {
+      if (!(e instanceof RecordConflict)) throw e;
+    }
+  }
+  throw new GuestWriteRefused(`component "${key.name}" kept changing while it was being written; read it again and retry`);
 }
 
 export function componentStore(records: RecordStore): ComponentStore {
@@ -94,9 +116,7 @@ export function componentStore(records: RecordStore): ComponentStore {
       assertComponentName(key.name);
       if (typeof source !== 'string' || source.trim().length === 0) throw new Error('source must be non-empty');
       if (utf8Bytes(source) > COMPONENT_SOURCE_MAX_BYTES) assertComponentSourceSize(source, (await records.get(key))?.source ?? null);
-      await assertMayWrite(records, key, userId);
-      const row = await records.put({ ...key, kind: 'component', source, updatedBy: userId });
-      return { rev: row.rev };
+      return { rev: (await putChecked(records, key, userId, { source, updatedBy: userId })).rev };
     },
     read: async (key) => {
       assertComponentName(key.name);
@@ -110,12 +130,13 @@ export function componentStore(records: RecordStore): ComponentStore {
       assertComponentName(key.name);
       const prior = await records.getVersion(key, version);
       if (!prior) return null;
-      await assertMayWrite(records, key, userId);
       // A `put`, deliberately: the same write every other author goes through, so it appends
-      // a version, undeletes the Record, and is attributed to whoever asked for the restore
-      // rather than to the author of the text being brought back.
-      const row = await records.put({ ...key, kind: 'component', source: prior.source, updatedBy: userId });
-      return { rev: row.rev };
+      // a version and undeletes the Record. It is attributed to whoever asked for the restore,
+      // with one exception: a version a non-member wrote comes back as that non-member's,
+      // whoever asked. Bringing a text back is not a member taking it over, so what a guest wrote
+      // is not made promotable, nor a member's, by a restore.
+      const updatedBy = isOutsideAuthor(prior.createdBy) ? prior.createdBy : userId;
+      return { rev: (await putChecked(records, key, userId, { source: prior.source, updatedBy })).rev };
     },
     promote: async ({ workspaceId, canvasId, name, userId }) => {
       assertComponentName(name);
@@ -133,15 +154,20 @@ export function componentStore(records: RecordStore): ComponentStore {
       // The move is one operation on purpose (see `RecordStore.move`). The rev returned is
       // the one the store assigned, so "promoted" can only be said of a write that landed —
       // the reported incident was a promote that announced success it had not earned.
-      return { rev: (await records.move(own, shared, userId)).rev };
+      // Only the version that was just judged moves: a guest's write between the read above and
+      // the move would otherwise be promoted under the member's name.
+      try {
+        return { rev: (await records.move(own, shared, userId, { expectRev: row.rev })).rev };
+      } catch (e) {
+        if (e instanceof RecordConflict) throw new GuestWriteRefused(`component "${name}" changed while it was being promoted; read it again and retry`);
+        throw e;
+      }
     },
     adopt: async ({ workspaceId, canvasId, name, userId }) => {
       assertComponentName(name);
       const source = (await records.get({ workspaceId, canvasId: null, name }))?.source;
       if (source === undefined) throw new Error(`no shared component "${name}" to copy`);
-      await assertMayWrite(records, { workspaceId, canvasId, name }, userId);
-      const row = await records.put({ workspaceId, canvasId, name, kind: 'component', source, updatedBy: userId });
-      return { rev: row.rev };
+      return { rev: (await putChecked(records, { workspaceId, canvasId, name }, userId, { source, updatedBy: userId })).rev };
     },
   };
 }

@@ -104,6 +104,7 @@ out.chatMemberCallsGuests = await memberTurn(env.GUEST_CHAT_CANVAS).placeAndCall
 out.chatMemberCallsSibling = await memberTurn(env.GUEST_CHAT_CANVAS).placeAndCall('Sibling');
 out.chatGuestEdit = await guest.call('edit_component', { module: 'ByGuest', old_string: 'n: 1', new_string: 'n: 2' });
 out.chatGuestCallsAfterEdit = await guest.placeAndCall('ByGuest');
+out.chatMemberLists = await memberTurn(env.GUEST_CHAT_CANVAS).call('list_components', {});
 out.chatGuestWritesMembers = await guest.call('write_component', { module: 'Sibling', source: source('ChatTaken') });
 out.chatGuestEditsMembers = await guest.call('edit_component', { module: 'Sibling', old_string: 'n: 1', new_string: 'n: 9' });
 out.chatGuestRestoresMembers = await guest.call('restore_component', { module: 'Sibling', version: 1 });

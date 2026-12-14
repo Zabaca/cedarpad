@@ -196,7 +196,7 @@ describe('a Component survives the container losing its filesystem', () => {
     rmSync(dirPath, { recursive: true, force: true });
 
     const details = await listComponentDetails(CANVAS, records);
-    expect(details).toContainEqual({ name: 'Card', description: 'A card.', tier: 'own' });
+    expect(details).toContainEqual({ name: 'Card', description: 'A card.', tier: 'own', writtenBy: 'member' });
     // …and the platform tier is still in the same answer, with its label.
     expect(details.find((d) => d.name === 'MarkdownCard')?.tier).toBe('base');
     expect(await listComponents(CANVAS, records)).toEqual(details.map((d) => d.name));

@@ -24,6 +24,9 @@ import { handleShareAccept, readGuestSession } from './guest-session.ts';
 import { decideGuestGate } from './guest-gate.ts';
 import { guestCapabilities } from '../shared/guest-capabilities.ts';
 import { guestAuthor } from '../shared/guest-author.ts';
+import { COMPONENTS_SANDBOXED_HEADER } from '../shared/component-module-paths.ts';
+import { serveStandIn } from './old-container-hold.ts';
+import { d1RecordStore } from './record-store.ts';
 import { handleCanvasMutate, parseCanvasMutatePath } from './canvas-mutate-api.ts';
 import { handleCanvasSnapshot, parseCanvasSnapshotPath } from './canvas-snapshot-api.ts';
 import { evictGuestSockets, handleSyncUpgrade, parseSyncPath } from './sync-api.ts';
@@ -755,6 +758,16 @@ export default {
     }
 
     const res = await serveWorkspace(proxied, env, coords);
+    // The one-release bridge (worker/old-container-hold.ts): a container that does not say it runs
+    // a Component in the sandboxed frame is an image whose pad would import a guest's module into
+    // the member's own page, so the member is answered a stand-in in place of what it just served.
+    if (request.method === 'GET' && res.ok && !res.headers.has(COMPONENTS_SANDBOXED_HEADER)) {
+      const standIn = await serveStandIn(() => d1RecordStore(createDbForWorker(env as unknown as Bindings)), workspaceId, url.pathname);
+      if (standIn) {
+        await res.body?.cancel().catch(() => {});
+        return standIn;
+      }
+    }
     const usage = res.ok ? proxiedRequestEvent(request.method, url.pathname, request.headers.get(CANVAS_ID_HEADER)) : null;
     if (usage) {
       track(env, ctx, { event: usage.event, distinctId: user.id, properties: { workspace_id: workspaceId, ...usage.properties } });

@@ -304,8 +304,9 @@ export async function handlePlatformRpc(request: Request, env: PlatformRpcEnv, d
       // Caught, unlike a write — but only to carry the REASON back. These refusals are things
       // the agent must be able to read and act on ("a shared component of that name already
       // exists", "this canvas does not own that Component"), and the answer is still a
-      // non-2xx, so the tool call fails exactly as loudly either way.
-      return Response.json({ error: (err as Error).message }, { status: 400 });
+      // non-2xx, so the tool call fails exactly as loudly either way. A refusal by the store's
+      // rules for a guest is a 409, as it is for a write and a restore.
+      return Response.json({ error: (err as Error).message }, { status: err instanceof GuestWriteRefused ? 409 : 400 });
     }
   }
 

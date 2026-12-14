@@ -116,6 +116,11 @@ export const ComponentCatalogEntry = z.object({
    *  in the window between. Nothing since reads it. Delete the field, and its one line in
    *  `worker/component-catalog.ts`, in the release after the one that ships ADR-0021. */
   heldBy: z.string().min(1).optional(),
+  /** What kind of writer the current version is by, for an own or shared Component (never a
+   *  platform one): `guest` for a non-member (a guest, or the voice agent once a guest was in its
+   *  room), else `member`. The kind only, never who: a member's agent is told which Components a
+   *  guest wrote before it reads, edits, promotes or builds on one (canvas ADR-0021). */
+  writtenBy: z.enum(['member', 'guest']).optional(),
 });
 export type ComponentCatalogEntry = z.infer<typeof ComponentCatalogEntry>;
 

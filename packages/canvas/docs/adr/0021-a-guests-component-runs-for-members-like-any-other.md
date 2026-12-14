@@ -30,7 +30,9 @@ placeholder, the approval card and route, the held-source read, the `x-held-comp
 the render route the approval used, the agent read refusal, the commands refusal and the
 guest-description suppression in the catalog are deleted, along with the code only they used
 (`worker/held-components.ts`, `src/held-component.tsx`, `src/line-diff.ts`, `reattribute` in the
-record store, the agent-call header the read refusal used).
+record store). **Two things of the hold stay for one release, for containers from before the
+frame, and are named under "The release window":** the edge's stand-in for such a container
+(`worker/old-container-hold.ts`, with no approval) and the agent-call header the MCP door sends.
 
 The author marks (`guest:<tag>`, `huddle`, shared in `shared/guest-author.ts`) stay, because they
 now decide something narrower. **What the hold protected that parts A to C do not, and where each
@@ -42,7 +44,7 @@ now lives:**
 | A guest's commands run with all the bridge reaches | Yes (ADR-0020) | The QuickJS sandbox. The commands refusal is gone. |
 | **A guest replaces a member's component of the same name.** The hold turned the guest's replacement into a stand-in for members; with no hold the member's text would simply be gone from every canvas that shows it. | No | **Kept in narrower form: the store refuses it.** A write, restore or adopt by an outside author over a live component whose current version is not by an outside author (a member's, or one with no recorded author) throws `GuestWriteRefused`, a 409 at the platform RPC with a reason and a way forward ("write a component with another name"). A guest may write a new name, its own components and another guest's. A member's write over a guest's component makes it the member's, and the guest is then locked out of that name again. A soft-deleted head protects no name. |
 | **Promotion to the shared library, and writes to canvases the guest cannot see.** The shared library is imported by every canvas of the workspace. | Partly: the tool layer already denies `write_skill`, `promote_component`, `adopt_shared_component` and `send_message` to a guest's turn (`GUEST_DENIED_TOOLS`), and the gate's allowlist limits a guest to its link's canvas. | **Kept in narrower form: the store refuses it too, whatever route reaches it.** An outside author's write to the shared tier (`canvasId === null`), and `promote` by one, throw `GuestWriteRefused`. `promote` of a component whose current version is by an outside author is refused for a member as well, until a member changes it (their edit makes it theirs): what a guest wrote does not go into the shared library on the strength of a click. |
-| A member's agent writing a guest's text back as the member (laundering) | Yes for a tainted turn (ADR-0018): `write_component`, `edit_component`, `restore_component` and `promote_component` are asked about with the member who started the turn. | **Kept as is.** The confirm card now also guards what the hold's read refusal guarded: guest text going into a member-attributed, promotable component. The refusal of a guest component's source to agents and the "not shown to an agent" text are removed; an agent reads guest source like any canvas text (wrapped as untrusted, ADR-0018), and the MCP door reads it raw as it reads the canvas. |
+| A member's agent writing a guest's text back as the member (laundering) | Yes for a tainted turn (ADR-0018): `write_component`, `edit_component`, `restore_component` and `promote_component` are asked about with the member who started the turn. | **Kept as is.** The confirm card now also guards what the hold's read refusal guarded: guest text going into a member-attributed, promotable component. The refusal of a guest component's source to agents and the "not shown to an agent" text are removed; an agent reads guest source like any canvas text (wrapped as untrusted, ADR-0018), the MCP door wraps it the same way, and both are told which components a guest wrote. A restore keeps a guest's mark, so it cannot launder a guest's text into a promotable one. |
 | A guest's component appearing on a canvas the guest cannot see | The gate confines a guest to its link's canvas; the own tier is per canvas. | Unchanged. The store's shared-tier refusal closes the one cross-canvas path (the shared library). |
 
 A guest's write to the platform tier by name (a component named like one the product ships)
@@ -58,6 +60,15 @@ second mechanism for a display risk.
 - A guest can no longer replace a component a member wrote, or restore a version over it, or
   shadow a shared one by that name. They write a new name instead. This is a behaviour change for
   guests who edited a member's component through a link with edit-source.
+- **The check and the write are one step.** A guest's write over a member's component is judged
+  against the version it saw and made only if the component is still at that version
+  (`RecordPut.expectHead`), so a member's write that lands in between is not replaced. A promote
+  moves only the version it judged (`move` with `expectRev`).
+- **A member's agent is told whose text it is.** The component catalog says, per own or shared
+  entry, whether a guest or a member wrote it (`writtenBy`, the kind and never which guest);
+  the in-canvas `list_components` marks a guest's, and the MCP door returns a guest's source
+  inside the `<canvas-content>` marker and says so. A nudge, not a boundary. A promote or adopt
+  refused by the guest rules is a 409 like a write and a restore.
 - **No migration.** The hold was derived from the current version's `updated_by` mark, with no
   column of its own, so there is no stored held state. On deploy, components that were held for
   members simply start rendering in the frame.
@@ -74,16 +85,50 @@ second mechanism for a display risk.
 
 ## The release window
 
-A release replaces the edge before the containers, and containers from 0.5.5 to 0.5.7 contain the
-hold. Two things stay for that window, both with the condition that closes them:
+A release replaces the edge before the containers. A container takes the new image on its next
+request, and a workspace's default sandbox later still. The pad itself is served by the container,
+so an image up to v0.5.7, the release running when this was written, has no Component frame and no
+command sandbox: its pad imports a Component into the member's own page, with the member's
+session. Its protection was the hold, and **only the server half of the hold is in the image**:
+0.5.5 to 0.5.7 refuse to import a guest's commands, refuse an agent a guest's source, and mark
+what a guest writes. **The page half, the placeholder, was the edge's** (the stand-in an edge
+answered in place of the module). Removing it at the edge alone would put a v0.5.7 container
+behind an edge that serves a guest's module straight into a member's page. So for **one release**
+the edge keeps what an older image needs, and serves a guest's Component plainly only behind a
+container that says it runs the frame.
 
+- **The container says so.** Every response of a current container's dev server carries
+  `x-components-sandboxed: 1` (`COMPONENTS_SANDBOXED_HEADER` in
+  `shared/component-module-paths.ts`, set in `vite.config.ts`). **Condition:** the edge answers a
+  member's successful GET of an own-tier Component module with the stand-in
+  (`worker/old-container-hold.ts`) when the container's answer lacks that header and the
+  Component's current version is by an outside author. A container with the header, a module that
+  is a member's, a data file, a shared or platform module and an error answer are passed through
+  untouched. The stand-in is the old one (it imports the old pad's own `src/held-component.tsx`
+  and carries none of the source). **There is no approval in the window**: the approve and
+  held-source routes are gone with the hold, so the placeholder stays until the container
+  updates, and the old card's buttons fail. A short window is the price of not running a guest's
+  code in a member's session.
+- **`AGENT_CALL_HEADER`** (`x-canvas-agent`, `shared/bridge-wire.ts`). The edge's MCP door keeps
+  stamping it on the bridge calls it makes for a member's outside agent
+  (`agentCallHeaders`): an older container refuses such a caller a guest-written Component's
+  source by it. A current container ignores it.
 - **`heldBy` in the component catalog** (`shared/platform-rpc.ts`, `worker/component-catalog.ts`).
-  Containers from before the sandbox import a component's commands into the bridge and refuse a
-  guest-written one by reading `heldBy` from the edge's `component.list`. Dropping the field with
-  the hold would let such a container import a guest's code unsandboxed in the window. It is an
-  exception to "no shims" because the consumer is a deployed image the edge does not control.
-  **Delete the field and its one line in `worker/component-catalog.ts` in the release after the one
-  that ships this ADR**, once no container older than the sandbox runs.
+  An older container imports a component's commands into the bridge and refuses a guest-written
+  one by reading `heldBy` from the edge's `component.list`. Dropping the field with the hold
+  would let such a container run a guest's code unsandboxed. It is an exception to "no shims"
+  because the consumer is a deployed image the edge does not control.
 - **`HOLDS_GUEST_WRITES_HEADER`** (`x-holds-guest-writes`). The edge still refuses the guest
   writes of a container that does not send it, as before; the header's name is the first thing
   the mark was for. Containers already running send it, so it is not renamed.
+- **A restore keeps a guest's mark.** A version a guest wrote comes back as the guest's whoever
+  asks, so a member's agent in an older container cannot make a guest's text a member's, and so
+  servable plainly to an old pad, by restoring it. This stays after the window: bringing a text
+  back is not taking it over.
+
+**Closed by:** delete `worker/old-container-hold.ts` and its test, its call in `worker/index.ts`,
+`COMPONENTS_SANDBOXED_HEADER` and its line in `vite.config.ts`, `AGENT_CALL_HEADER` and
+`agentCallHeaders` (back to `CANVAS_AUTHOR_HEADER` in `worker/mcp-server.ts`), `heldBy` and its
+line in `worker/component-catalog.ts`, and the `x-holds-guest-writes` refusal, **in the release
+after the one that ships this ADR**, once every workspace's container (the default sandbox
+included) runs an image that sends the header.

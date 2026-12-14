@@ -82,6 +82,14 @@ test('a guest-written component runs for a member in the frame, and a guest cann
   await expect(probe(member)).toHaveText('probe:no-session', { timeout: 60_000 });
   await expect(member.locator('[data-held-component]')).toHaveCount(0);
 
+  // The container says it runs the frame (the header the edge reads, canvas ADR-0021), and the
+  // module a member is served for the guest's component is the real one: not the stand-in an
+  // older container gets.
+  const served = await memberContext.request.get(`${EDGE_BASE_URL}/src/canvas-${canvasId}/components/${module}.tsx`, { headers: { 'x-canvas-id': canvasId } });
+  expect(served.status()).toBe(200);
+  expect(served.headers()['x-components-sandboxed']).toBe('1');
+  expect(await served.text()).not.toContain('heldStub');
+
   // The guest sees the same thing.
   const guest = await guestContext.newPage();
   await guest.goto(pad);

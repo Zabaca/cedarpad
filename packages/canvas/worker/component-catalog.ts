@@ -49,6 +49,7 @@ export async function componentCatalog(
         name: row.name,
         description: leadingComment(row.source),
         tier,
+        writtenBy: isOutsideAuthor(row.updatedBy) ? 'guest' : 'member',
         ...(isOutsideAuthor(row.updatedBy) ? { heldBy: row.updatedBy } : {}),
       });
     }

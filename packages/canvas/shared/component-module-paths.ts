@@ -47,7 +47,15 @@ export const CORE_MODULES: ReadonlySet<string> = new Set([
   '/shared/component-frame-messages.ts',
 ]);
 
-export type ModuleTier = 'own' | 'shared' | 'platform' | 'deps' | 'core';
+/** A workspace's container says, on every response its dev server gives (`vite.config.ts`), that
+ *  it runs a Component in the sandboxed frame and its commands in the command sandbox (canvas
+ *  ADR-0019, ADR-0020). The edge serves a guest's Component to a member plainly only behind a
+ *  container that says so; behind one that does not (an image from before those) it answers the
+ *  stand-in of `worker/old-container-hold.ts`. Delete it, and that module, in the release after
+ *  the one that ships canvas ADR-0021. */
+export const COMPONENTS_SANDBOXED_HEADER = 'x-components-sandboxed';
+
+export type ModuleTier ='own' | 'shared' | 'platform' | 'deps' | 'core';
 
 /**
  * A request path in the one spelling the dev server would read it as, or null for anything it

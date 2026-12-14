@@ -77,7 +77,8 @@ gains an optional `shapeId`), same revocation model. What changes per scope:
 held-source read are removed.** A guest's component renders for members in the sandboxed frame
 (ADR-0019) and its commands run in the sandbox (ADR-0020), like any other's. What remains of the
 protection is narrower and is in ADR-0021: a guest writes nothing over a Component a member wrote
-and nothing into the shared library. The text below is kept as the record of what the hold was.
+and nothing into the shared library. (For one release the edge still answers a placeholder for a
+guest's module behind a container from before the frame, which ADR-0021 names.) The text below is kept as the record of what the hold was.
 
 A guest may still build on the one canvas: write component source where the link grants it,
 and have the agent of their own conversation write it. What changes is who it runs for. A

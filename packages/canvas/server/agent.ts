@@ -27,7 +27,7 @@ import {
   setComponentDataOp,
   updateShapesOp,
 } from '../src/canvas-ops.ts';
-import { componentHistory, componentRecordsFor, editComponent, isShared, isSharedDataFile, listComponents, readComponent, restoreComponent, writeComponent, writeDataFile } from './components.ts';
+import { componentHistory, componentRecordsFor, editComponent, isShared, isSharedDataFile, listComponentDetails, readComponent, restoreComponent, writeComponent, writeDataFile } from './components.ts';
 import { adoptFromShared, promoteToShared } from './component-share-ops.ts';
 import { callComponent } from './component-commands.ts';
 import { UNKNOWN_GUEST_AUTHOR, isGuestAuthor } from '../shared/guest-author.ts';
@@ -412,7 +412,9 @@ export function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureVi
         "List the reusable component modules this canvas can place: its own dir, the workspace shared library, and the platform library. These are real React files you can read, edit, compose, and place on the canvas.",
         {},
         async () => {
-          const mods = await listComponents(canvasId);
+          // A component a guest wrote is marked, so this agent knows whose text it is before it
+          // reads, edits or builds on it (the kind only, never which guest).
+          const mods = (await listComponentDetails(canvasId)).map((c) => (c.writtenBy === 'guest' ? `${c.name} (written by a guest)` : c.name));
           return result({ text: mods.length ? `Components:\n${mods.join('\n')}` : 'No components yet. write_component to create one.' });
         },
       ),

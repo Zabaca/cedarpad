@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from 'bun:test';
 
 import * as realAuthGate from './auth-gate.ts';
 import * as realCanvases from '../web-poc/lib/db/queries/canvases.ts';
@@ -6,6 +6,7 @@ import * as realWorkspaces from '../web-poc/lib/db/queries/workspaces.ts';
 import * as realShareLinks from '../web-poc/lib/db/queries/share-links.ts';
 import { mintGuestCookie } from './guest-session.ts';
 import { guestAuthor } from '../shared/guest-author.ts';
+import { COMPONENTS_SANDBOXED_HEADER } from '../shared/component-module-paths.ts';
 import type { SandboxCoords } from './sandbox-resolver.ts';
 
 // The Worker's DISPATCH ORDER is security-load-bearing: `/health` and `/api/buildrev` are
@@ -31,6 +32,9 @@ let servedHiddenHeaders: Array<string | null> = [];
 let servedPassive: boolean[] = [];
 let servedContainer: SandboxCoords[] = [];
 let assets: string[] = [];
+// What the container's answer carries: a container that runs the frame and the sandbox says so
+// in a header (`COMPONENTS_SANDBOXED_HEADER`), and an image from before them does not.
+let containerAnswer: ResponseInit = {};
 let mcpTokensByWorkspace: Record<string, Record<string, string>> = {};
 
 mock.module('./sandbox-runtime.ts', () => ({
@@ -46,7 +50,7 @@ mock.module('./sandbox-runtime.ts', () => ({
     servedExposedHeaders.push(req.headers.get('x-canvas-exposed'));
     servedAllowedHeaders.push(req.headers.get('x-canvas-allowed'));
     servedHiddenHeaders.push(req.headers.get('x-canvas-hidden'));
-    return new Response('pad-html');
+    return new Response('pad-html', containerAnswer);
   },
   serveCanvasContainer: (_req: Request, _env: unknown, coords: SandboxCoords) => {
     servedContainer.push(coords);
@@ -156,24 +160,105 @@ const env = {
 } as unknown as Parameters<typeof worker.fetch>[1];
 const GET = (path: string) => worker.fetch(new Request(`https://app.cedarpad.com${path}`), env);
 
-// A Component a guest wrote is served to a member like any other (canvas ADR-0021): the pad runs
-// it in the card's sandboxed frame, which has no session, so the edge asks the store nothing and
-// puts nothing in its place.
+// A Component a guest wrote is served to a member like any other (canvas ADR-0021) behind a
+// container that runs it in the card's sandboxed frame, which has no session. Behind an image
+// from before the frame, whose pad imports it into the member's own page, the edge still answers
+// a stand-in (worker/old-container-hold.ts): the one-release bridge.
 describe("a Component a guest wrote and a member's browser", () => {
   const asMember = (path: string, init?: RequestInit) =>
     worker.fetch(new Request(`https://app.cedarpad.com${path}`, { ...init, headers: { cookie: 'cs_workspace=ws_1', ...(init?.headers as Record<string, string>) } }), env);
+  const moduleUrl = '/src/canvas-cv_1/components/Card.tsx?r=3&n=7';
+  const record = (updatedBy: string | null, name = 'Card') => ({
+    workspaceId: 'ws_1',
+    canvasId: 'cv_1',
+    name,
+    kind: 'component',
+    source: 'export default () => null',
+    rev: 1,
+    updatedAt: new Date(0),
+    updatedBy,
+    deletedAt: null,
+  });
+  const GUEST = 'guest:0123456789ab';
+  const frameContainer = { headers: { [COMPONENTS_SANDBOXED_HEADER]: '1' } };
+  afterEach(() => {
+    containerAnswer = {};
+    queryRows = [];
+  });
 
-  test('the module goes to the container as it is, with no mark, whoever wrote it', async () => {
+  test('a container that says it runs the frame: the module goes to the member as it is, and the edge asks the store nothing', async () => {
     session = { user: { id: 'u_1' } };
     workspaceRecord = { id: 'ws_1' };
+    containerAnswer = frameContainer;
     // Every lookup would answer "written by a guest": the edge must not ask.
-    queryRows = [{ workspaceId: 'ws_1', canvasId: 'cv_1', name: 'Card', kind: 'component', source: 'export default () => null', rev: 1, updatedAt: new Date(0), updatedBy: 'guest:0123456789ab', deletedAt: null }];
+    queryRows = [record(GUEST)];
     served = [];
-    const res = await asMember('/src/canvas-cv_1/components/Card.tsx?r=3&n=7');
-    queryRows = [];
+    const res = await asMember(moduleUrl);
     expect(await res.text()).toBe('pad-html');
-    expect(res.headers.get('x-held-component')).toBeNull();
     expect(served).toHaveLength(1);
+  });
+
+  // The store is asked after the container has answered (a write reaches the store before the
+  // container's disk), and what the container answered is dropped: none of it is in what the
+  // member receives.
+  test("a container that does not say so (an older image): a guest's module is answered with the stand-in and nothing of the container's answer", async () => {
+    session = { user: { id: 'u_1' } };
+    workspaceRecord = { id: 'ws_1' };
+    containerAnswer = {};
+    queryRows = [record(GUEST)];
+    served = [];
+    const res = await asMember(moduleUrl);
+    expect(res.headers.get('content-type')).toContain('text/javascript');
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    const body = await res.text();
+    expect(body).toBe("import { heldStub } from '/src/held-component.tsx';\nexport default heldStub({\"canvasId\":\"cv_1\",\"module\":\"Card\",\"by\":\"guest:0123456789ab\",\"rev\":1});\n");
+    expect(body).not.toContain('pad-html');
+    expect(served).toHaveLength(1);
+  });
+
+  test('the same container, the voice agent as the author: the stand-in too', async () => {
+    session = { user: { id: 'u_1' } };
+    workspaceRecord = { id: 'ws_1' };
+    queryRows = [record('huddle')];
+    expect(await (await asMember(moduleUrl)).text()).toContain('heldStub(');
+  });
+
+  test("an older image's answer to a member's own Component, or one with no author, is proxied as it is", async () => {
+    session = { user: { id: 'u_1' } };
+    workspaceRecord = { id: 'ws_1' };
+    for (const author of ['u_2', null]) {
+      queryRows = [record(author)];
+      expect(await (await asMember(moduleUrl)).text()).toBe('pad-html');
+    }
+  });
+
+  test('a data file beside it, a shared module and a platform module are proxied without a lookup', async () => {
+    session = { user: { id: 'u_1' } };
+    workspaceRecord = { id: 'ws_1' };
+    queryRows = [record(GUEST)]; // every lookup would answer "by a guest"
+    for (const path of ['/src/canvas-cv_1/components/Card.json', '/shared/components/Card.tsx', '/src/canvas-components/Card.tsx']) {
+      expect(await (await asMember(path)).text()).toBe('pad-html');
+    }
+  });
+
+  test("an older image's error is the member's answer, not a stand-in", async () => {
+    session = { user: { id: 'u_1' } };
+    workspaceRecord = { id: 'ws_1' };
+    containerAnswer = { status: 502 };
+    queryRows = [record(GUEST)];
+    const res = await asMember(moduleUrl);
+    expect(res.status).toBe(502);
+    expect(await res.text()).toBe('pad-html');
+  });
+
+  test('an account that is not in the workspace gets a 404 for the module, and nothing is asked', async () => {
+    session = { user: { id: 'u_stranger' } };
+    workspaceRecord = null;
+    queryRows = [record(GUEST)];
+    served = [];
+    const res = await asMember(moduleUrl);
+    expect(res.status).toBe(404);
+    expect(served).toEqual([]);
   });
 
   test("the removed approval and held-source paths are not the edge's: they are proxied like any other path", async () => {
