@@ -900,6 +900,82 @@ describe('the edge owns x-canvas-author', () => {
   });
 });
 
+// A request that reaches the container names its canvas (`x-canvas-id`, else `?canvas=`), and the
+// container does not know who is asking. A workspace the session belongs to is not enough: the
+// canvas named has to be one the session may read, so someone's private canvas, another
+// workspace's canvas and an id nobody registered are refused here, the way the pad route does.
+describe('the container proxy serves only a canvas the session may read', () => {
+  const MEMBERS: Record<string, string[]> = { ws_mine: ['u_1', 'u_2'] };
+  const byMembership: typeof realGetWorkspace = (_db, workspaceId, userId) =>
+    Promise.resolve((MEMBERS[workspaceId]?.includes(userId) ? { id: workspaceId } : null) as never);
+  let previous: typeof realGetWorkspace;
+  beforeAll(() => {
+    previous = getWorkspaceImpl;
+    getWorkspaceImpl = byMembership;
+  });
+  afterAll(() => {
+    getWorkspaceImpl = previous;
+  });
+
+  const asMember = (path: string, init: RequestInit = {}) =>
+    worker.fetch(
+      new Request(`https://app.cedarpad.com${path}`, { ...init, headers: { ...(init.headers as Record<string, string>), cookie: 'cs_workspace=ws_mine' } }),
+      env,
+    );
+
+  const ROUTES: Array<[string, string, (canvas: string) => [string, RequestInit]]> = [
+    ['a canvas read, by header', 'GET', (c) => ['/api/canvas', { headers: { 'x-canvas-id': c } }]],
+    ['a canvas read, by query', 'GET', (c) => [`/api/canvas?canvas=${c}`, {}]],
+    ['a component write', 'PUT', (c) => ['/api/components/Card', { method: 'PUT', headers: { 'x-canvas-id': c } }]],
+    ['a chat send', 'POST', (c) => ['/api/chat/chat_1/send', { method: 'POST', headers: { 'x-canvas-id': c } }]],
+  ];
+
+  for (const [what, , request] of ROUTES) {
+    test(`${what}: a private canvas of another member is 404 and never proxied`, async () => {
+      canvasRecord = { workspaceId: 'ws_mine', visibility: 'private', createdBy: 'u_2' } as never;
+      const [path, init] = request('cv_private');
+      const res = await asMember(path, init);
+      expect(res.status).toBe(404);
+      expect(served).toEqual([]);
+    });
+
+    test(`${what}: a canvas registered to another workspace is 404 and never proxied`, async () => {
+      canvasRecord = { workspaceId: 'ws_theirs', visibility: 'workspace', createdBy: 'u_2' } as never;
+      const [path, init] = request('cv_elsewhere');
+      expect((await asMember(path, init)).status).toBe(404);
+      expect(served).toEqual([]);
+    });
+
+    test(`${what}: an id nobody registered is 404 and never proxied`, async () => {
+      canvasRecord = null;
+      const [path, init] = request('cv_nobody');
+      expect((await asMember(path, init)).status).toBe(404);
+      expect(served).toEqual([]);
+    });
+
+    test(`${what}: the session's own private canvas is proxied`, async () => {
+      canvasRecord = { workspaceId: 'ws_mine', visibility: 'private', createdBy: 'u_1' } as never;
+      const [path, init] = request('cv_mine');
+      expect((await asMember(path, init)).status).toBe(200);
+      expect(served).toHaveLength(1);
+    });
+
+    test(`${what}: a workspace-visible canvas is proxied`, async () => {
+      canvasRecord = { workspaceId: 'ws_mine', visibility: 'workspace', createdBy: 'u_2' } as never;
+      const [path, init] = request('cv_shared');
+      expect((await asMember(path, init)).status).toBe(200);
+      expect(served).toHaveLength(1);
+    });
+  }
+
+  test('a request that names no canvas, or the legacy `default` canvas, needs no registry row', async () => {
+    canvasRecord = null;
+    expect((await asMember('/api/canvas')).status).toBe(200);
+    expect((await asMember('/api/canvas', { headers: { 'x-canvas-id': 'default' } })).status).toBe(200);
+    expect(served).toHaveLength(2);
+  });
+});
+
 // The cs_workspace cookie is a SELECTION, not a credential: it is unsigned, and no cookie at
 // all selects `default`. The container is identity-blind (shared/bridge-wire.ts), so the
 // proxy at the bottom of the Worker is the only place that can ask whether THIS session may
@@ -957,6 +1033,7 @@ describe('the container proxy serves only a workspace the session belongs to', (
     });
 
     test(`${what}: the session’s own workspace is proxied to that workspace’s container`, async () => {
+      canvasRecord = { workspaceId: 'ws_mine' }; // the canvas these requests name is registered to it
       const res = await as('ws_mine', path, init);
       expect(res.status).toBe(200);
       expect(served).toEqual([resolve({ id: 'ws_mine' })]);

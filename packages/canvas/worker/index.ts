@@ -651,6 +651,20 @@ export default {
     if (!workspaceId) return new Response('workspace not found', { status: 404 });
     const coords = coordsForWorkspace(workspaceId);
 
+    // The canvas the request names (`x-canvas-id`, else `?canvas=`: the bridge's own selection)
+    // has to be one this session may read. Membership of the workspace is not enough: the
+    // container is identity-blind, so a canvas it is asked for is answered whoever asks. The
+    // pad routes above ask the same question through `ownedCanvas`; the answer is the same 404
+    // for an unregistered id, another workspace's canvas and someone's private canvas.
+    const namedCanvas = request.headers.get(CANVAS_ID_HEADER) ?? url.searchParams.get('canvas');
+    if (
+      namedCanvas &&
+      namedCanvas !== DEFAULT_CANVAS_ID &&
+      !(await resolveCanvas(createDbForWorker(env as unknown as Bindings), workspaceId, namedCanvas, user.id))
+    ) {
+      return new Response('canvas not found', { status: 404 });
+    }
+
     // The component LIBRARY LISTING (ADR-0022, #363) — edge-served like the marts above, and
     // for the same reason: reading it must never wake (or bill) a container. Own and shared
     // are Records the edge owns; the platform tier comes from the manifest bundled with this
