@@ -104,13 +104,17 @@ approves it or restores a version a member wrote.
   a guest writes, the edge refuses it the component writes a guest could be behind
   (`worker/platform-rpc.ts`), so nothing a guest writes lands in a container that would not
   hold it.
-- **Approval was full trust, not isolation; step A of the isolation has landed (2026-12-14, ADR-0019).**
+- **Approval was full trust, not isolation; steps A and B of the isolation have landed (2026-12-14, canvas ADR-0019 and canvas ADR-0020).**
   An approved component used to run in the pad's own page with the member's own access, so it
   could approve a later version itself. It now renders in a sandboxed frame with no session and a
   narrow bridge to the pad (ADR-0019): it cannot reach the member's canvases, approve anything or
   start a turn without a click, and the card says what a click can still do. The hold and the
   approval remain, for what a card can still show and do on a click, until the later steps
-  remove them; a guest's browser is also no longer served another canvas's component source by
-  the gate's vite-path allowance.
+  remove them. Step B (canvas ADR-0020) is the server's half: a component's `commands` used to run
+  by importing its file into the bridge, so an approved component ran with all the bridge
+  reaches; they now run in a QuickJS sandbox, in a process of its own that has no host function,
+  a memory cap and a deadline. The server still does not run a held component's commands at all
+  (the hold is checked before anything is bundled). A guest's browser is also no longer served
+  another canvas's component source by the gate's vite-path allowance.
 
 - **A member's turn on a shared canvas asks before it reaches outward** (ADR-0018). What a guest wrote on the canvas is read by a member's agent, so such a turn is tainted and confirms `write_skill`, `promote_component`, component writes, deleting shapes, web fetch and search and outside MCP tools with the member who started it. A guest's own turn is not offered the web tools.

@@ -148,6 +148,22 @@ export const DATA_MAX_BYTES = D1_MAX_VALUE_BYTES / 2;
 /** Bytes, not characters — the unit the store is limited in. */
 export const utf8Bytes = (s: string): number => new TextEncoder().encode(s).length;
 
+/**
+ * The largest Component source a write or an edit will keep, in UTF-8 bytes. The largest one the
+ * repo ships is 46 KB. The cap is for the bundler that reads a Component to run its commands
+ * (ADR-0020): a source built to be pathological (types nested tens of thousands deep) can crash
+ * the process that parses it, and that process is the command process, not the bridge, but a
+ * source that size is no Component. Enforced at the edge's store and at the container's write,
+ * so an edit that grows a source past it is refused too.
+ */
+export const COMPONENT_SOURCE_MAX_BYTES = 256 * 1024;
+
+export function assertComponentSourceSize(source: string): void {
+  if (utf8Bytes(source) > COMPONENT_SOURCE_MAX_BYTES) {
+    throw new Error(`component source too large (max ${COMPONENT_SOURCE_MAX_BYTES} bytes); split it into components that import each other`);
+  }
+}
+
 /** A data file's content on the wire. The cap is part of the CONTRACT, so an oversized upload
  *  is a 400 at whichever boundary sees it first rather than a store exception surfaced raw. */
 export const DataFileSource = z

@@ -91,16 +91,18 @@ Rules:
 - **Throw an `Error` with a useful message** for a bad reference (an unknown id). The
   message reaches the caller.
 - **Commands run in a sandbox that has only the JavaScript language.** The server bundles
-  the file and runs the bundle in a QuickJS sandbox with no `window`, `document`, `process`,
-  `Bun`, `require`, `fetch`, timers or file access, and at most one second and 64 MB per
-  call. The file's top level runs there too, so touching any of those at the top level (or
+  the file and runs the bundle in a QuickJS sandbox, in a process of its own, with no
+  `window`, `document`, `process`, `Bun`, `require`, `fetch`, timers or file access, and at
+  most one second and 64 MB per call. The file's top level runs there too, so touching any of those at the top level (or
   `import`ing `node:` or `bun:` modules) stops the commands from loading. Touch the DOM inside
   the component or an effect. `console.log` does nothing, and `crypto.randomUUID()` is there
   for ids (not for secrets).
-- **What the file may import:** `zod`, and other components of this canvas, the shared
-  library (`@shared/Name`) and the platform library. Every other package (`react`, `tldraw`,
-  `mermaid`...) is an empty stand-in there: fine for the card, but a command must not call
-  into one, so keep a command's logic in plain code.
+- **What the file may import:** `zod`, other components of this canvas, the shared library
+  (`@shared/Name`) and the platform library, and the data files beside them (`.json`, `.csv`,
+  `.txt`, `.md`). Every other package (`react`, `tldraw`, `mermaid`...) is an empty stand-in
+  there: fine for the card, but a command must not call into one, so keep a command's logic in
+  plain code. A file of more than 256 KB is refused, and so is a Bun macro
+  (`with { type: 'macro' }`).
 - Name commands as verbs over the domain (`addCard`, `moveCard`), and give ids and names
   in `args` a `.describe()`, so the schema reads as documentation.
 - `read_component Kanban` is a worked example.

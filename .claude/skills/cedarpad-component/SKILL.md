@@ -43,9 +43,10 @@ concurrent edits survive; the UI calls the same `run` and passes the result to `
 `Kanban.tsx` is the pilot. Loading goes through `server/component-commands.ts`, which
 bundles the file (`server/command-bundle.ts`) and runs it in a QuickJS sandbox with no host
 functions (`server/command-sandbox.ts`, ADR-0020), so a file with commands has no top-level
-`window`/`document`/`process`/`Bun`/`require`, imports only `zod` and other components, and
-treats every other package as an empty stand-in. Unit-test every reducer in a plain `.test.ts` (`Kanban.test.ts`). The
-authoring rules the chat agent follows are in
+`window`/`document`/`process`/`Bun`/`require`, imports only `zod`, other components and the data
+files beside them (`.json`, `.csv`, `.txt`, `.md`), and treats every other package as an empty
+stand-in. It runs in a process of its own, with a one-second deadline and 64 MB. Unit-test
+every reducer in a plain `.test.ts` (`Kanban.test.ts`). The authoring rules the chat agent follows are in
 `platform-skills/skills/component-authoring/SKILL.md`.
 
 ## Pointer events — the #1 trap

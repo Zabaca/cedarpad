@@ -1,6 +1,6 @@
 // A component's commands are run by a hostile author's code, so this file is the boundary's own
 // test: every attempt below is one a guest would make, each must fail, and none may touch the
-// bridge. "Touch" is read from the bridge's own state, not from what the attempt said: an
+// bridge. They run through the real path: a command process, the bundler and the sandbox. "Touch" is read from the bridge's own state, not from what the attempt said: an
 // environment variable, a file, a listener on a port, the prototypes and globals of THIS process,
 // and a normal command still working afterwards.
 
@@ -11,7 +11,7 @@ import { join } from 'node:path';
 
 import { createStore } from '../src/store.ts';
 import { callComponent, loadCommands } from './component-commands.ts';
-import { SANDBOX_LIMITS } from './command-sandbox.ts';
+import { RUNNER_LIMITS, SANDBOX_LIMITS } from './command-limits.ts';
 import { componentTierDirs } from './components.ts';
 
 const dir = mkdtempSync(join(tmpdir(), 'cedarpad-hostile-'));
@@ -156,7 +156,7 @@ describe('what a command can reach', () => {
 });
 
 describe('what a command can do to the bridge by being slow or large', () => {
-  const generous = SANDBOX_LIMITS.deadlineMs + 2000;
+  const generous = SANDBOX_LIMITS.deadlineMs + RUNNER_LIMITS.graceMs + 2000;
 
   test('an infinite loop in a command is stopped at the deadline', async () => {
     const r = await attack(component('() => { while (true) {} }'));
@@ -198,6 +198,40 @@ describe('what a command can do to the bridge by being slow or large', () => {
     fails(r);
     expect(r.ms).toBeLessThan(generous);
   });
+
+  // The interrupt handler is looked at between bytecode steps, so one built-in operation that
+  // never returns to the interpreter is not stopped by it. The bridge stops the process.
+  const stuck: Record<string, string> = {
+    'indexOf over a million characters': "() => ({ at: 'a'.repeat(1e6).indexOf('a'.repeat(1e4) + 'b') })",
+    'includes': "() => ({ at: 'a'.repeat(1e6).includes('a'.repeat(1e4) + 'b') })",
+    'replaceAll': "() => ({ s: 'a'.repeat(1e6).replaceAll('a'.repeat(1e4) + 'b', '') })",
+    'split': "() => ({ n: 'a'.repeat(1e6).split('a'.repeat(1e4) + 'b').length })",
+  };
+  for (const [name, run] of Object.entries(stuck)) {
+    test(`one built-in operation that does not return (${name}) is stopped from outside, and the bridge stays responsive meanwhile`, async () => {
+      const gaps: number[] = [];
+      let last = performance.now();
+      const ticker = setInterval(() => {
+        const now = performance.now();
+        gaps.push(now - last);
+        last = now;
+      }, 10);
+      let r: Awaited<ReturnType<typeof attack>>;
+      try {
+        r = await attack(component(run));
+      } finally {
+        clearInterval(ticker);
+      }
+      fails(r);
+      expect(r.text).toContain('past its deadline');
+      expect(r.ms).toBeGreaterThan(SANDBOX_LIMITS.deadlineMs - 100);
+      expect(r.ms).toBeLessThan(generous);
+      // The call took over a second and this process's timer kept ticking: no tick was late by
+      // anything near the call's length (a held event loop would show one gap as long as it).
+      expect(gaps.length).toBeGreaterThan(50);
+      expect(Math.max(...gaps)).toBeLessThan(250);
+    });
+  }
 
   const bombs: Record<string, string> = {
     'strings kept in a list': "() => { const a = []; for (;;) a.push('x'.repeat(1e6) + a.length); }",
@@ -324,8 +358,8 @@ describe('what a command can read through its imports', () => {
   writeFileSync(join(outside, 'secret.ts'), 'export const token = "do-not-read";');
   const otherCanvas = `cv_hostile_other_${process.pid}`;
   const thisCanvas = `cv_hostile_this_${process.pid}`;
-  const otherOwn = componentTierDirs(otherCanvas)[0]!;
-  const thisOwn = componentTierDirs(thisCanvas)[0]!;
+  const otherOwn = componentTierDirs(otherCanvas).own;
+  const thisOwn = componentTierDirs(thisCanvas).own;
   afterAll(() => {
     rmSync(outside, { recursive: true, force: true });
     rmSync(join(otherOwn, '..'), { recursive: true, force: true });
@@ -361,7 +395,7 @@ describe('what a command can read through its imports', () => {
     const mine = join(thisOwn, 'Uses.tsx');
     writeFileSync(mine, component('(data, a) => ({ v: twice(table.rate) })', `import { twice } from './Helper';\nimport table from './table.json';`));
     const { commands, dispose } = await load(mine, thisCanvas);
-    expect(commands.go!.run({}, {} as never)).toEqual({ v: 6 });
+    expect(await commands.go!.run({}, {} as never)).toEqual({ v: 6 });
     dispose();
   });
 });

@@ -686,22 +686,33 @@ The round-trip:
   `localStorage` are the frame's own and empty).
 - **Command** (a Component's `commands` export): a named, zod-typed pure reducer
   `{ args, run(data, args) => nextData }` that the card's buttons and the agent's `call_component`
-  both run, against the instance's data as it is now. Run on the SERVER in a **command
-  sandbox** (ADR-0020), never in the bridge's own process: `server/command-bundle.ts` bundles the
-  component file with `Bun.build` (React, the DOM libraries and every other package a card
-  imports are inert stand-ins, `zod` and the canvas's own, the shared and the platform component
-  files are real, and a path outside those tiers is refused at the bundler, so an `import` is
-  not a way to read the server's files; the bundle is cached by the content of every file it
-  read), and `server/command-sandbox.ts` runs the bundle in a fresh QuickJS context compiled to
-  WebAssembly with no host function at all (no `fetch`, file system, `process`, `Bun`,
-  `require` or timer; `console` discards and `crypto.randomUUID` is made from `Math.random`),
-  a 64 MB memory cap on the module, a stack limit and a one-second deadline. Only JSON text
-  crosses in and out, and the reply is validated. A fresh module per call, so nothing a command
-  left is there for the next. _Avoid_: expecting a command to touch `window`, `document`,
-  `process`, `Bun`, the network or any import but zod and components, at the top level of the
-  file or inside `run`; "sandbox" for the held-Component hold or the Component frame (the
-  frame is where the CARD runs, in a browser; the command sandbox is where `run` runs, on the
-  server).
+  both run, against the instance's data as it is now (a reducer is run again on the new data when
+  the instance changed while it ran, up to three times). Run on the SERVER in a **command
+  sandbox** (ADR-0020), never in the bridge's own process, and not on its thread either: the
+  bridge starts a **command process** per call (`server/command-runner.ts`, an empty environment,
+  no stdin or output, a channel that carries only the zod shapes of `shared/command-wire.ts`)
+  and stops it, from outside, when the call is over or past its deadline. In that process
+  `server/command-bundle.ts` bundles the component file with `Bun.build` (React, the DOM
+  libraries and every other package a card imports are inert stand-ins; `zod` and the canvas's
+  own, the shared and the platform component files, plus data files beside them, are real; a
+  path outside those tiers, a Bun macro and a source over 256 KB are refused; the bridge caches
+  the bundle by the content of every file it read and by the paths that would have won a
+  resolution), and `server/command-sandbox.ts` runs the bundle in a fresh QuickJS context
+  compiled to WebAssembly with no host function at all (no `fetch`, file system, `process`,
+  `Bun`, `require` or timer; `console` discards and `crypto.randomUUID` is made from
+  `Math.random`), a 64 MB cap on the module's memory, a stack limit and a one-second deadline.
+  Only JSON text crosses in and out, and each reply is validated. A fresh process and module per
+  call, so nothing a command left is there for the next. _Avoid_: expecting a command to touch
+  `window`, `document`, `process`, `Bun`, the network or any import but zod and components, at
+  the top level of the file or inside `run`; "sandbox" for the held-Component hold or the
+  Component frame (the frame is where the CARD runs, in a browser; the command sandbox is where
+  `run` runs, on the server).
+- **Core files** (`CORE_MODULES`, `shared/component-module-paths.ts`): the pad files a component
+  may import besides components, for the frame's module allowlist and for the command bundler
+  alike: `src/component-frame/frame-runtime.tsx`, `component-loader.ts`, `active-canvas.ts`,
+  `chart-fit.ts`, `outline-tree.ts`, `predicates.ts`, `held-component.tsx`, `line-diff.ts`, and
+  `shared/bridge-wire.ts`, `guest-author.ts`, `component-frame-messages.ts`. In a command bundle
+  they are real code, and a core file may itself import from `src/` and `shared/`.
 - **Module allowlist** (`shared/component-module-paths.ts`), the one list of what a frame's
   `import` is answered: the canvas's own folder, the shared library named for it, the
   platform tier, vite's pre-bundled dependencies and a few core files. The frame's imports

@@ -29,7 +29,7 @@ describe('loadCommands', () => {
   test("returns the module's commands", async () => {
     const { commands, dispose } = await loadCommands('C', 'cv', fixture('Ok', commandsSource('ping')));
     expect(Object.keys(commands)).toEqual(['ping']);
-    expect(commands.ping!.run({}, {} as never)).toEqual({ last: 'ping' });
+    expect(await commands.ping!.run({}, {} as never)).toEqual({ last: 'ping' });
     dispose();
   });
 
@@ -60,11 +60,11 @@ describe('loadCommands', () => {
        export default function Card() { const [x] = useState(1); return <div style={{} as CSSProperties}>{x}</div>; }`,
     );
     const { commands, dispose } = await loadCommands('Card', 'cv', resolve);
-    expect(commands.add!.args.safeParse({ n: 2 })).toEqual({ success: true, data: { n: 2 } });
-    const bad = commands.add!.args.safeParse({ n: 'two' });
+    expect(await commands.add!.args.safeParse({ n: 2 })).toEqual({ success: true, data: { n: 2 } });
+    const bad = await commands.add!.args.safeParse({ n: 'two' });
     expect(bad.success).toBe(false);
     expect(!bad.success && bad.error.issues[0]).toMatchObject({ path: ['n'] });
-    expect(commands.add!.run({ sum: 1 }, { n: 2 } as never)).toEqual({ sum: 3, uses: ['function', 'function'] });
+    expect(await commands.add!.run({ sum: 1 }, { n: 2 } as never)).toEqual({ sum: 3, uses: ['function', 'function'] });
     dispose();
   });
 

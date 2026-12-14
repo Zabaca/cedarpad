@@ -2,10 +2,11 @@
 // as named zod-typed pure reducers in its own .tsx (next to the default export), and the
 // server runs that same file's reducers: one set of rules for the UI and the agent.
 //
-// They run in a QuickJS sandbox, never in this process (ADR-0020). The file is bundled with its
-// imports (`command-bundle.ts`, cached by content: an edited component or sibling is a new
-// bundle, an unchanged one is not rebuilt) and the bundle is loaded into a sandbox that has no
-// host functions (`command-sandbox.ts`). The sandbox is opened per call and closed after it, so
+// They run in a QuickJS sandbox inside a process of their own, never in the bridge (ADR-0020).
+// The process bundles the file with its imports (`command-bundle.ts`, cached here by content: an
+// edited component or sibling is a new bundle, an unchanged one is not rebuilt) and loads the
+// bundle into a sandbox that has no host functions (`command-sandbox.ts`); `command-runner.ts`
+// starts it, talks to it and stops it. The process is opened per call and stopped after it, so
 // `loadCommands` hands back the commands together with the one thing that closes them.
 
 import { existsSync, realpathSync } from 'node:fs';
@@ -13,34 +14,33 @@ import { existsSync, realpathSync } from 'node:fs';
 import { describeOutsideAuthor } from '../shared/guest-author.ts';
 import { type ComponentCommands, type OpResult, callComponentOp } from '../src/canvas-ops.ts';
 import type { CanvasStore } from '../src/store.ts';
-import { bundleCommands } from './command-bundle.ts';
-import { type CommandSandbox, openCommandSandbox } from './command-sandbox.ts';
+import { openRemoteCommands, type RemoteCommands } from './command-runner.ts';
 import { type ComponentInfo, componentTierDirs, listComponentDetails, ownComponentDir, resolveComponentFile } from './components.ts';
 
-/** A component's commands, ready to run, and the closing of the sandbox they run in. */
+/** A component's commands, ready to run, and the closing of the process they run in. */
 export interface LoadedCommands {
   commands: ComponentCommands;
   dispose(): void;
 }
 
-/** The sandbox's commands as the op's own `ComponentCommands`: each `args.safeParse` and `run`
- *  is a call into the sandbox, which takes and answers JSON. */
-function commandsOf(box: CommandSandbox, names: string[]): ComponentCommands {
+/** The process's commands as the op's own `ComponentCommands`: each `args.safeParse` and `run`
+ *  is a call into the process, which takes and answers JSON. */
+function commandsOf(remote: RemoteCommands): ComponentCommands {
   return Object.fromEntries(
-    names.map((name) => [
+    remote.list.names.map((name) => [
       name,
       {
         // A schema that throws, or runs out of time, refuses the arguments with its message.
         args: {
-          safeParse: (value: unknown) => {
+          safeParse: async (value: unknown) => {
             try {
-              return box.check(name, value);
+              return await remote.check(name, value);
             } catch (e) {
               return { success: false as const, error: { issues: [{ path: [], message: (e as Error).message }] } };
             }
           },
         },
-        run: (data: Record<string, unknown>, args: never) => box.run(name, data, args) as Record<string, unknown>,
+        run: async (data: Record<string, unknown>, args: never) => (await remote.run(name, data, args)) as Record<string, unknown>,
       },
     ]),
   );
@@ -73,26 +73,22 @@ export async function loadCommands(
     new Error(
       `could not load <${module}> to run its commands: ${why}. Commands run in a sandbox with no window, document, process, Bun, require or network, so a file with commands must not touch any of them at the top level, and may import only components of its own canvas, the shared library, the platform library and zod.`,
     );
-  let box: CommandSandbox;
+  let remote: RemoteCommands;
   try {
-    box = await openCommandSandbox(await bundleCommands({ file: path, canvasId, roots: componentTierDirs(canvasId) }));
+    remote = await openRemoteCommands(path, canvasId, componentTierDirs(canvasId));
   } catch (e) {
     throw cannot((e as Error).message);
   }
-  try {
-    const { names, problems } = box.list();
-    if (problems.length) {
-      throw new Error(`<${module}> exports \`commands\` in the wrong shape (want { name: { args: zod schema, run: (data, args) => data } }): ${problems.join('; ')}`);
-    }
-    if (!names.length) {
-      box.dispose();
-      return { commands: {}, dispose: () => {} };
-    }
-    return { commands: commandsOf(box, names), dispose: () => box.dispose() };
-  } catch (e) {
-    box.dispose();
-    throw e;
+  const { names, problems } = remote.list;
+  if (problems.length) {
+    remote.dispose();
+    throw new Error(`<${module}> exports \`commands\` in the wrong shape (want { name: { args: zod schema, run: (data, args) => data } }): ${problems.join('; ')}`);
   }
+  if (!names.length) {
+    remote.dispose();
+    return { commands: {}, dispose: () => {} };
+  }
+  return { commands: commandsOf(remote), dispose: () => remote.dispose() };
 }
 
 /** `call_component`: load the instance's module's commands, then run one against the
@@ -106,10 +102,10 @@ export async function callComponent(
   load: (module: string, canvasId: string) => Promise<LoadedCommands> = loadCommands,
 ): Promise<OpResult> {
   const shape = store.getState().shapes.find((s) => s.id === id);
-  if (!shape || shape.type !== 'component') return callComponentOp(store, id, {}, command, args);
+  if (!shape || shape.type !== 'component') return await callComponentOp(store, id, {}, command, args);
   const loaded = await load(shape.module, canvasId);
   try {
-    return callComponentOp(store, id, loaded.commands, command, args);
+    return await callComponentOp(store, id, loaded.commands, command, args);
   } finally {
     loaded.dispose();
   }

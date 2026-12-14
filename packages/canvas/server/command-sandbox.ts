@@ -32,23 +32,9 @@ import {
 } from 'quickjs-emscripten-core';
 import { z } from 'zod';
 
+import { CommandCheckResult, CommandList } from '../shared/command-wire.ts';
 import { EXPORTS_GLOBAL } from './command-bundle.ts';
-
-export const SANDBOX_LIMITS = {
-  /** The most memory the module may ever hold, as the WebAssembly memory's own maximum: a
-   *  command that wants more fails with an out-of-memory error. This is the limit that binds.
-   *  QuickJS's `setMemoryLimit` is set to the same figure, but this build has no
-   *  `malloc_usable_size`, so it counts a few bytes per allocation and stops only a single
-   *  allocation that is too large; a loop that allocates a little at a time is stopped here. */
-  memoryBytes: 64 * 1024 * 1024,
-  /** Call depth, in bytes of native stack: a recursion bomb is a catchable `InternalError`. */
-  stackBytes: 512 * 1024,
-  /** From the moment the sandbox opens, for the load, the check of the arguments and the run
-   *  together. */
-  deadlineMs: 1000,
-  /** The most JSON text that crosses, either way. */
-  maxJsonChars: 8 * 1024 * 1024,
-} as const;
+import { SANDBOX_LIMITS } from './command-limits.ts';
 
 const WASM_PAGE = 65536;
 const INITIAL_PAGES = 256;
@@ -119,9 +105,11 @@ const DRIVE = `(function () {
       if (!isArray(issues)) throw new Error('the arguments were refused');
       return out({
         success: false,
-        issues: issues.map(function (i) {
-          return { path: (isArray(i.path) ? i.path : []).map(function (p) { return typeof p === 'number' ? p : text(p); }), message: text(i.message) };
-        }),
+        error: {
+          issues: issues.map(function (i) {
+            return { path: (isArray(i.path) ? i.path : []).map(function (p) { return typeof p === 'number' ? p : text(p); }), message: text(i.message) };
+          }),
+        },
       });
     },
     run: function (name, dataJson, argsJson) {
@@ -140,32 +128,24 @@ const DRIVE = `(function () {
       return ops[op](a, b, c);
     } catch (e) {
       try {
-        return stringify({ error: message(e) });
+        return stringify({ failure: message(e) });
       } catch (_) {
-        return '{"error":"failed"}';
+        return '{"failure":"failed"}';
       }
     }
   };
 })()`;
 
-const Reply = z.object({ error: z.string().optional() }).passthrough();
-const ListReply = z.object({ names: z.array(z.string()), problems: z.array(z.string()) });
-const CheckReply = z.union([
-  z.object({ success: z.literal(true), data: z.unknown().optional() }),
-  z.object({ success: z.literal(false), issues: z.array(z.object({ path: z.array(z.union([z.string(), z.number()])), message: z.string() })) }),
-]);
+// A thrown value never has the shape of an answer: the driver wraps it as `{ failure }`.
+const Reply = z.object({ failure: z.string().optional() }).passthrough();
 const RunReply = z.object({ data: z.unknown().optional() });
-
-export type CheckResult =
-  | { success: true; data: unknown }
-  | { success: false; error: { issues: Array<{ path: Array<string | number>; message: string }> } };
 
 /** An open sandbox with a component's bundle loaded into it. Always `dispose()`. */
 export interface CommandSandbox {
   /** The command names it declares, and what is wrong with the shape of the export. */
-  list(): { names: string[]; problems: string[] };
+  list(): CommandList;
   /** The command's `args.safeParse` on `args`. */
-  check(name: string, args: unknown): CheckResult;
+  check(name: string, args: unknown): CommandCheckResult;
   /** The command's `run(data, args)`. THROWS an Error carrying the command's own message. */
   run(name: string, data: unknown, args: unknown): unknown;
   dispose(): void;
@@ -238,7 +218,7 @@ export async function openCommandSandbox(bundle: string, limits: Partial<typeof 
         if (answer === null || answer.length > lim.maxJsonChars + 64) throw new SandboxError('the sandbox answered with something that is not JSON text');
         const parsed = Reply.safeParse(JSON.parse(answer));
         if (!parsed.success) throw new SandboxError('the sandbox answered with something that is not a reply');
-        if (parsed.data.error !== undefined) throw new SandboxError(parsed.data.error);
+        if (parsed.data.failure !== undefined) throw new SandboxError(parsed.data.failure);
         const typed = shape.safeParse(parsed.data);
         if (!typed.success) throw new SandboxError('the sandbox answered in the wrong shape');
         return typed.data;
@@ -253,11 +233,8 @@ export async function openCommandSandbox(bundle: string, limits: Partial<typeof 
     };
 
     return {
-      list: () => call(ListReply, 'list'),
-      check: (name, args) => {
-        const r = call(CheckReply, 'check', name, json(args ?? null));
-        return r.success ? { success: true, data: r.data } : { success: false, error: { issues: r.issues } };
-      },
+      list: () => call(CommandList, 'list'),
+      check: (name, args) => call(CommandCheckResult, 'check', name, json(args ?? null)),
       run: (name, data, args) => call(RunReply, 'run', name, json(data), args === undefined ? '' : json(args)).data,
       dispose,
     };

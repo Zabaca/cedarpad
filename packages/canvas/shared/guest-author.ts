@@ -7,7 +7,7 @@
  * in its room, because it cannot tell a member's voice from a guest's
  * (`server/voice-agent/guests.ts`). Their versions carry one of the marks below, and
  * a Component whose CURRENT version carries one is **held**: a member's browser is served a
- * placeholder in its place and the server does not import it, until a member approves it or
+ * placeholder in its place and the server does not run its commands, until a member approves it or
  * replaces it (`worker/held-components.ts`). A Better Auth id never contains a colon and is
  * never the bare word, so neither mark can collide with a person.
  *

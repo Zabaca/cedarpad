@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { DATA_MAX_BYTES } from '../shared/bridge-wire.ts';
+import { COMPONENT_SOURCE_MAX_BYTES, DATA_MAX_BYTES } from '../shared/bridge-wire.ts';
 import { adoptSharedComponent, editComponent, isShared, listComponents, promoteComponent, readComponent, writeComponent, writeDataFile } from './components.ts';
 
 const TMP = 'Tmp_ComponentsTest';
@@ -65,6 +65,19 @@ describe('component file CRUD', () => {
       await writeComponent(TMP, 'a a\n');
       expect(editComponent(TMP, 'a', 'b')).rejects.toThrow(/not unique/);
       expect(editComponent(TMP, 'zzz', 'b')).rejects.toThrow(/not found/);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test('a source past the cap is refused by a write and by an edit that grows it past it', async () => {
+    try {
+      const big = `export default () => null;\n// ${'x'.repeat(COMPONENT_SOURCE_MAX_BYTES)}\n`;
+      await expect(writeComponent(TMP, big)).rejects.toThrow(/too large/);
+      expect(existsSync(tmpPath)).toBe(false);
+      await writeComponent(TMP, 'export default () => null; // GROW\n');
+      await expect(editComponent(TMP, 'GROW', 'x'.repeat(COMPONENT_SOURCE_MAX_BYTES))).rejects.toThrow(/too large/);
+      expect(readFileSync(tmpPath, 'utf8')).toContain('GROW');
     } finally {
       cleanup();
     }

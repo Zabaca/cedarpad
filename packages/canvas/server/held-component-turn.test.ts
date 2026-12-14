@@ -9,9 +9,9 @@
 //
 // This drives the container's real half (server/held-component-turn.driver.ts, a process of
 // its own) against the edge's real half: the platform RPC over a database built from the
-// migrations. Each module under test carries a marker string, and the driver leaves a line in a
-// marker file whenever the command bundler produces one, so "never loaded" is read from the file
-// system, not from what a handler said.
+// migrations. The driver leaves a line in a marker file whenever the container starts a command
+// process to open a module, so "never loaded" is read from the file system, not from what a
+// handler said.
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
@@ -113,7 +113,7 @@ async function container(phase: 'held' | 'approved'): Promise<Steps> {
   return JSON.parse(line.slice('HELD_DRIVER_RESULT '.length));
 }
 
-/** Which modules the command bundler has been run on, in order. */
+/** Which modules the container started a command process for, in order. */
 const marks = () => (existsSync(mark) ? readFileSync(mark, 'utf8').split('\n').filter(Boolean) : []);
 const store = () => componentStore(d1RecordStore(db));
 const key = (canvasId: string, name: string) => ({ workspaceId: WORKSPACE, canvasId, name });
@@ -122,11 +122,11 @@ describe('a held Component and the server', () => {
   let held: Awaited<ReturnType<typeof container>>;
 
   test(
-    'is never bundled or run by call_component: a guest chat turn, a member turn, or after the voice agent wrote it',
+    'is never loaded or run by call_component: a guest chat turn, a member turn, or after the voice agent wrote it',
     async () => {
       held = await container('held');
 
-      // The control: a member's module on a canvas with nothing held is bundled and run,
+      // The control: a member's module on a canvas with nothing held is loaded and run,
       // which is what shows the marker file would have caught the others.
       expect(held.memberWrite).toMatchObject({ isError: false });
       expect(held.memberCall).toMatchObject({ isError: false });
@@ -155,12 +155,12 @@ describe('a held Component and the server', () => {
       // Nor is its source shown to any agent but the guest's own, so it cannot be copied
       // under another name: the refusal carries none of the module's text.
       expect(held.chatGuestReadsOwn).toMatchObject({ isError: false });
-      expect(held.chatGuestReadsOwn?.text).toContain('bundled-marker');
+      expect(held.chatGuestReadsOwn?.text).toContain('source-marker');
       expect(held.chatMemberReadsGuests?.isError).toBe(true);
       expect(held.chatMemberReadsGuests?.text).toContain('not shown to an agent');
-      expect(held.chatMemberReadsGuests?.text).not.toContain('bundled-marker');
+      expect(held.chatMemberReadsGuests?.text).not.toContain('source-marker');
       expect(held.agentDoorRead?.status).toBe(409);
-      expect(held.agentDoorRead?.text).not.toContain('bundled-marker');
+      expect(held.agentDoorRead?.text).not.toContain('source-marker');
       // The restore lands as the guest's, and every version is still the guest's: three, so
       // none of the refused writes left one.
       expect(held.chatMemberRestoresGuests?.isError).toBe(false);
@@ -207,24 +207,27 @@ describe('a held Component and the server', () => {
       expect(JSON.parse(held.renderMissing?.text ?? '{}')).toEqual({ ok: true, rendered: false });
       expect(held.renderMissingLeftAFile).toBe(false);
 
-      // What the container bundled to run: the control and the member's restored version, and
-      // nothing a guest's side wrote.
-      expect(marks()).toEqual(['bundled:ByMember', 'bundled:RestoreMember']);
+      // What the container started a process to run: the control and the member's restored
+      // version (the module `Taken`, which is the member's text again), and nothing of a guest's.
+      expect(marks()).toEqual(['opened:ByMember', 'opened:Taken']);
     },
     120_000,
   );
 
   test(
-    "after a member's approval of that version the same call bundles and runs it",
+    "after a member's approval of that version the same call loads and runs it",
     async () => {
       expect(await store().approve({ ...key(canvases.chat, 'ByGuest'), rev: 3, userId: 'u_member' })).toEqual({ rev: 4 });
       expect(await store().approve({ ...key(canvases.voice, 'ByVoice'), rev: 1, userId: 'u_member' })).toEqual({ rev: 2 });
 
       const approved = await container('approved');
 
+      // The command ran: the call answers only after its result was written to the instance.
       expect(approved.chatMemberCallsGuests).toMatchObject({ isError: false });
+      expect(approved.chatMemberCallsGuests?.text).toContain('Ran ByGuest.bump');
       expect(approved.voiceMemberCalls).toMatchObject({ isError: false });
-      expect(marks().slice(2)).toEqual(['bundled:ChatByGuest', 'bundled:VoiceByVoice']);
+      expect(approved.voiceMemberCalls?.text).toContain('Ran ByVoice.bump');
+      expect(marks().slice(2)).toEqual(['opened:ByGuest', 'opened:ByVoice']);
     },
     120_000,
   );
