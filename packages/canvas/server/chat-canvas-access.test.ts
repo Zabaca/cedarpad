@@ -3,7 +3,10 @@
 // answered the same 404 as a chat that does not exist, on every chat route.
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { broadcastChatEvent, chatHub, handleRequest, setChatTurnDispatcher } from './bridge.ts';
+import { broadcastChatEvent, chatHub, handleRequest, onSessionStart, setCanvasRoomOpener, setChatTurnDispatcher } from './bridge.ts';
+import { createStore } from '../src/store.ts';
+import type { CanvasShape } from '../src/shapes.ts';
+import type { RemoteCanvasStore } from '../src/remote-store.ts';
 
 const ALLOWED = JSON.stringify(['default', 'cv_mine']);
 const as = (path: string, init: RequestInit = {}, allowed: string | null = ALLOWED) =>
@@ -30,6 +33,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   restore();
+  setCanvasRoomOpener(null);
   chatHub.resetForTests();
 });
 
@@ -91,5 +95,103 @@ describe('the shared chat stream', () => {
     expect(text).toContain('chat_mine');
     expect(text).not.toContain('chat_theirs');
     await reader.cancel();
+  });
+});
+
+// Chat meta persists to a gitignored folder between runs, so the chats below get ids no earlier run used.
+const R = Math.random().toString(36).slice(2, 8);
+const id = (name: string) => `${name}_${R}`;
+
+// A chat from before chats kept their canvas has a conversation and no recorded canvas. It is not
+// the default canvas's: it binds to the canvas a request names only when that canvas holds its card.
+describe('a chat with a conversation and no recorded canvas', () => {
+  const card = (id: string, chatId?: string): CanvasShape => ({ id, type: 'chat', x: 0, y: 0, w: 380, h: 460, title: 'chat', ...(chatId ? { chatId } : {}) }) as CanvasShape;
+  /** Rooms by canvas id; the minimal producer shape, a chat shape and nothing else. */
+  const rooms = (byCanvas: Record<string, CanvasShape[]>) =>
+    setCanvasRoomOpener(async (canvasId) => {
+      const inner = createStore(byCanvas[canvasId] ?? []);
+      return { getState: inner.getState, upsert: inner.upsert, remove: inner.remove, clear: inner.clear, flush: async () => {} } as RemoteCanvasStore;
+    });
+  const transcript = (chatId: string, canvas?: string) => as(`/api/chat/${chatId}/transcript`, { headers: canvas ? { 'x-canvas-id': canvas } : {} });
+
+  test('reached from the canvas that holds its card, it binds there and is answered', async () => {
+    const c = id('chat_old1');
+    rooms({ cv_mine: [card(c)] });
+    onSessionStart(c, 'sess_old1');
+    expect(chatHub.canvasOf(c)).toBeUndefined();
+    expect((await transcript(c, 'cv_mine')).status).toBe(200);
+    expect(chatHub.canvasOf(c)).toBe('cv_mine');
+  });
+
+  test('an attached card (props.chatId) holds the chat too', async () => {
+    const c = id('chat_old2');
+    rooms({ cv_mine: [card('shape:other', c)] });
+    onSessionStart(c, 'sess_old2');
+    expect((await transcript(c, 'cv_mine')).status).toBe(200);
+  });
+
+  test('reached from another canvas, it is refused and stays unbound', async () => {
+    const c = id('chat_old3');
+    rooms({ cv_mine: [card(c)], default: [] });
+    onSessionStart(c, 'sess_old3');
+    expect((await transcript(c, 'default')).status).toBe(404);
+    expect(chatHub.canvasOf(c)).toBeUndefined();
+  });
+
+  test('a request that names no canvas does not make it the default canvas', async () => {
+    const c = id('chat_old4');
+    rooms({ cv_mine: [card(c)] });
+    onSessionStart(c, 'sess_old4');
+    expect((await transcript(c)).status).toBe(404);
+  });
+
+  test('a canvas the list does not allow never reaches the room', async () => {
+    const c = id('chat_old5');
+    rooms({ cv_theirs: [card(c)] });
+    onSessionStart(c, 'sess_old5');
+    expect((await transcript(c, 'cv_theirs')).status).toBe(404);
+  });
+
+  test('a send reaches it only from the canvas that holds its card, and dispatches nothing otherwise', async () => {
+    const c = id('chat_old6');
+    rooms({ cv_mine: [card(c)], default: [] });
+    onSessionStart(c, 'sess_old6');
+    expect((await post(`/api/chat/${c}/send`, { message: 'hi' }, { 'x-canvas-id': 'default' })).status).toBe(404);
+    expect(dispatched).toEqual([]);
+    expect((await post(`/api/chat/${c}/send`, { message: 'hi' }, { 'x-canvas-id': 'cv_mine' })).status).toBe(202);
+    expect(dispatched).toEqual([c]);
+  });
+
+  test('config and interrupt follow the same rule', async () => {
+    const c = id('chat_old7');
+    rooms({ cv_mine: [card(c)], default: [] });
+    onSessionStart(c, 'sess_old7');
+    expect((await post(`/api/chat/${c}/config`, { model: 'x' }, { 'x-canvas-id': 'default' })).status).toBe(404);
+    expect((await post(`/api/chat/${c}/interrupt`, {}, { 'x-canvas-id': 'default' })).status).toBe(404);
+    expect((await post(`/api/chat/${c}/interrupt`, {}, { 'x-canvas-id': 'cv_mine' })).status).toBe(200);
+  });
+
+  test('a room that cannot be read refuses', async () => {
+    const c = id('chat_old8');
+    setCanvasRoomOpener(async () => {
+      throw new Error('down');
+    });
+    onSessionStart(c, 'sess_old8');
+    expect((await transcript(c, 'cv_mine')).status).toBe(404);
+  });
+
+  test('a chat with no conversation yet is not held back', async () => {
+    expect((await transcript(id('chat_brand_new'))).status).toBe(200);
+  });
+});
+
+describe('a fork', () => {
+  test('lands on its parent canvas, so the rule holds for it after a recycle', async () => {
+    const [parent, child] = [id('chat_parent'), id('chat_child')];
+    chatHub.bindCanvas(parent, 'cv_mine');
+    expect((await post(`/api/chat/${child}/fork`, { from: parent })).status).toBe(200);
+    chatHub.resetForTests(); // the live binding is gone; what was kept with the child answers
+    expect((await as(`/api/chat/${child}/transcript`, {}, JSON.stringify(['default']))).status).toBe(404);
+    expect((await as(`/api/chat/${child}/transcript`)).status).toBe(200);
   });
 });
