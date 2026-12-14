@@ -1,10 +1,10 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { clearBundleCache } from './command-bundle.ts';
-import { checkCommandProcess, cleanupCommand, cleanUid, COMMAND_UID, CommandProcessError, drain, liveCommandUids, openRemoteCommands, privilegePrefix, SETPRIV, SHELL } from './command-runner.ts';
+import { anyRunningAs, checkCommandProcess, cleanupCommand, cleanUid, COMMAND_UID, CommandProcessError, drain, liveCommandUids, openRemoteCommands, privilegePrefix, SETPRIV, SHELL, statusRunsAs } from './command-runner.ts';
 import { CommandSlots } from './command-slots.ts';
 import { CommandUids } from './command-uids.ts';
 import { componentTierDirs } from './components.ts';
@@ -115,20 +115,46 @@ describe('what the command process runs as', () => {
     expect(() => cleanupCommand('linux', 0, 65533, () => false)).toThrow(CommandProcessError);
   });
 
-  test('a user is clean when the kill went out or there was no process to signal, and not when the cleaner failed, hung or could not start', async () => {
+  test('a user is clean when no process runs as it once the cleaner has run, whatever the cleaner said, and not while one does', async () => {
     const log = console.error;
     console.error = () => {};
     try {
-      expect(await cleanUid(65533, undefined)).toBe(true);
-      expect(await cleanUid(65533, ['sh', '-c', 'exit 0'])).toBe(true);
-      expect(await cleanUid(65533, ['sh', '-c', 'echo "sh: 1: kill: No such process" 1>&2; exit 1'])).toBe(true);
-      expect(await cleanUid(65533, ['sh', '-c', 'echo "sh: 1: kill: Operation not permitted" 1>&2; exit 1'])).toBe(false);
-      expect(await cleanUid(65533, ['sh', '-c', 'exit 127'])).toBe(false);
-      expect(await cleanUid(65533, ['sleep', '30'], 100)).toBe(false);
+      let looked = 0;
+      const never = () => (looked++, false);
+      expect(await cleanUid(65533, ['sh', '-c', 'exit 0'], 1000, never)).toBe(true);
+      expect(looked).toBe(1);
+      // Its exit code decides nothing either way: nothing is left, so the user is clean.
+      expect(await cleanUid(65533, ['sh', '-c', 'exit 127'], 1000, never)).toBe(true);
+      // And its words decide nothing: a leftover process could print them.
+      expect(await cleanUid(65533, ['sh', '-c', 'echo "sh: 1: kill: No such process" 1>&2; exit 1'], 150, () => true)).toBe(false);
+      expect(await cleanUid(65533, ['sh', '-c', 'exit 0'], 150, () => true)).toBe(false);
+      // A process that is still going down when the cleaner returns is waited for.
+      let calls = 0;
+      expect(await cleanUid(65533, ['sh', '-c', 'exit 0'], 2000, () => ++calls < 3)).toBe(true);
+      expect(calls).toBe(3);
+      // A cleaner that hangs is stopped at the deadline; the user is given up if a process remains.
+      expect(await cleanUid(65533, ['sleep', '30'], 100, () => true)).toBe(false);
       await expect(cleanUid(65533, [join(dir, 'no-such-program')])).rejects.toThrow();
     } finally {
       console.error = log;
     }
+  });
+
+  test('a process runs as a user when it has it as its real, effective or saved user and is not a zombie', () => {
+    const status = (uid: string, state = 'S (sleeping)') => `Name:\tsleep\nState:\t${state}\nTgid:\t7\nUid:\t${uid}\nGid:\t0\t0\t0\t0\n`;
+    expect(statusRunsAs(status('65533\t65533\t65533\t65533'), 65533)).toBe(true);
+    expect(statusRunsAs(status('65533\t0\t0\t0'), 65533)).toBe(true);
+    expect(statusRunsAs(status('0\t65533\t0\t65533'), 65533)).toBe(true);
+    expect(statusRunsAs(status('0\t0\t65533\t0'), 65533)).toBe(true);
+    expect(statusRunsAs(status('0\t0\t0\t65533'), 65533)).toBe(false);
+    expect(statusRunsAs(status('65534\t65534\t65534\t65534'), 65533)).toBe(false);
+    expect(statusRunsAs(status('65533\t65533\t65533\t65533', 'Z (zombie)'), 65533)).toBe(false);
+    expect(statusRunsAs('', 65533)).toBe(false);
+  });
+
+  test.skipIf(process.platform === 'linux' && process.getuid?.() === 0)('where the bridge is not root on Linux there is nothing to clean, and nothing is looked at', async () => {
+    expect(await cleanUid(65533, undefined, 100, () => true)).toBe(true);
+    expect(await cleanUid(65533)).toBe(true);
   });
 
   test('the start-up check logs, once, which user the process runs as', async () => {
@@ -225,18 +251,25 @@ describe.skipIf(!(process.platform === 'linux' && process.getuid?.() === 0))('cl
   /** Start `command` as `uid` the way a command process is started. */
   const startAs = (uid: number, ...command: string[]) =>
     Bun.spawn([...privilegePrefix('linux', 0, uid, existsSync), ...command], { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
-  /** Whether a process that is not a zombie runs as `uid` (any of its ids). */
-  const runningAs = (uid: number): boolean =>
-    readdirSync('/proc')
-      .filter((name) => /^\d+$/.test(name))
-      .some((pid) => {
-        try {
-          const status = readFileSync(`/proc/${pid}/status`, 'utf8');
-          return new RegExp(`^Uid:\\s+${uid}\\s`, 'm').test(status) && !/^State:\s+Z/m.test(status);
-        } catch {
-          return false;
-        }
-      });
+  const runningAs = anyRunningAs;
+
+  test('a leftover process cannot fake the cleaner: the user is given up while it runs, and clean once it is gone', async () => {
+    const log = console.error;
+    console.error = () => {};
+    try {
+      const left = startAs(FIRST, 'sleep', '60');
+      await Bun.sleep(300);
+      expect(runningAs(FIRST)).toBe(true);
+      // A cleaner that did nothing but say what the old check took for success.
+      expect(await cleanUid(FIRST, ['sh', '-c', 'echo "sh: 1: kill: No such process" 1>&2; exit 0'], 300)).toBe(false);
+      expect(left.exitCode).toBeNull();
+      expect(await cleanUid(FIRST)).toBe(true);
+      expect(runningAs(FIRST)).toBe(false);
+      await left.exited;
+    } finally {
+      console.error = log;
+    }
+  });
 
   test('kills what a child left running as the user, forks included, and nothing of another user', async () => {
     // Forks that outlive their parent, as an escaped child's would.
@@ -247,8 +280,7 @@ describe.skipIf(!(process.platform === 'linux' && process.getuid?.() === 0))('cl
     expect(runningAs(OTHER)).toBe(true);
     expect(await cleanUid(FIRST)).toBe(true);
     await left.exited;
-    // SIGKILL is asynchronous: give the kernel a moment to take the forks down.
-    for (let i = 0; i < 20 && runningAs(FIRST); i++) await Bun.sleep(50);
+    // `cleanUid` answers true only when none is left.
     expect(runningAs(FIRST)).toBe(false);
     expect(runningAs(OTHER)).toBe(true);
     expect(other.exitCode).toBeNull();
