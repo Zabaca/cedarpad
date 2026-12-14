@@ -6,10 +6,10 @@ import { describe, expect, test } from 'bun:test';
 import { FRAME_RUNTIME_PATH, FRAME_SANDBOX, frameSrcdoc, inlineScript, THEME_TOKENS, themeCss } from './srcdoc';
 
 describe('the sandbox', () => {
-  test('lets scripts, forms and popups run, and never gives the frame the page\'s origin', () => {
-    expect(FRAME_SANDBOX.split(' ').sort()).toEqual(['allow-forms', 'allow-popups', 'allow-scripts']);
+  test('lets scripts and forms run, and never gives the frame the page\'s origin', () => {
+    expect(FRAME_SANDBOX.split(' ').sort()).toEqual(['allow-forms', 'allow-scripts']);
     // Each of these would hand a card something the whole design takes away.
-    for (const flag of ['allow-same-origin', 'allow-top-navigation', 'allow-modals', 'allow-downloads', 'allow-popups-to-escape-sandbox']) {
+    for (const flag of ['allow-same-origin', 'allow-top-navigation', 'allow-modals', 'allow-downloads', 'allow-popups-to-escape-sandbox', 'allow-popups']) {
       expect(FRAME_SANDBOX).not.toContain(flag);
     }
   });

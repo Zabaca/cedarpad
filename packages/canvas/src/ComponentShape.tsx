@@ -76,13 +76,36 @@ function bumpComponentRevs(editor: Editor): void {
  *  so the board export can ask one to draw itself. */
 const snapshotters = new Map<string, Set<React.MutableRefObject<Snapshotter | null>>>();
 
-/** A picture of what the card `shapeId` shows now, or null when no frame can give one. */
-async function takeSnapshot(shapeId: string, w: number, h: number): Promise<string | null> {
+/** What one board export may take from cards' frames in all: each picture is capped where the
+ *  frame's message is read, but a board of many hostile cards could still send a picture each.
+ *  Exports run a few seconds; the budget is per window of `EXPORT_WINDOW_MS`, and a card over it
+ *  is drawn as its box and module name. */
+export const EXPORT_PNG_BUDGET_CHARS = 12_000_000;
+const EXPORT_WINDOW_MS = 20_000;
+const exportSpent = { windowStart: 0, chars: 0 };
+
+/** A picture of what the card `shapeId` shows now, or null when no frame can give one (or the
+ *  export has taken what it may). */
+export async function takeSnapshot(shapeId: string, w: number, h: number, now: () => number = Date.now): Promise<string | null> {
+  if (now() - exportSpent.windowStart > EXPORT_WINDOW_MS) {
+    exportSpent.windowStart = now();
+    exportSpent.chars = 0;
+  }
   for (const ref of snapshotters.get(shapeId) ?? []) {
+    if (exportSpent.chars >= EXPORT_PNG_BUDGET_CHARS) return null;
     const png = await ref.current?.(w, h, 2);
-    if (png) return png;
+    if (png && exportSpent.chars + png.length <= EXPORT_PNG_BUDGET_CHARS) {
+      exportSpent.chars += png.length;
+      return png;
+    }
   }
   return null;
+}
+
+/** For tests: start the next export with its whole budget. */
+export function resetExportBudget(): void {
+  exportSpent.windowStart = 0;
+  exportSpent.chars = 0;
 }
 
 /** Placing beside the card: how far to its right. */

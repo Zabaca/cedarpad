@@ -31,6 +31,7 @@ export const STATUS = 'cedarpad:status' as const;
 export const PLACE = 'cedarpad:place' as const;
 export const LIST_COMPONENTS = 'cedarpad:list-components' as const;
 export const GESTURE = 'cedarpad:gesture' as const;
+export const OPEN_LINK = 'cedarpad:open-link' as const;
 export const SNAPSHOT = 'cedarpad:snapshot' as const;
 
 // --- caps ------------------------------------------------------------------------
@@ -45,6 +46,7 @@ export const MAX_DISPLAY_NAME_CHARS = 80;
 export const MAX_STATUS_TEXT_CHARS = 2_000;
 export const MAX_PLACE_DATA_BYTES = 262_144;
 export const MAX_MODULE_URL_CHARS = 1_024;
+export const MAX_LINK_CHARS = 2_048;
 /** Any one message, serialised, before it is looked at: the page does not parse a megabyte of
  *  something that claims to be a click. */
 export const MAX_MESSAGE_BYTES = 1_048_576;
@@ -59,7 +61,7 @@ export const MAX_SNAPSHOT_CHARS = 3_000_000;
 const MessageId = z.string().min(1).max(64);
 const Finite = z.number().finite();
 
-type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
+export type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
 
 /** True for a value `JSON.stringify` keeps as it is and tldraw's `jsonValue` validator accepts:
  *  plain objects, arrays, strings, finite numbers, booleans, null. Not `undefined` (dropped one
@@ -204,6 +206,7 @@ const PlaceBody = z
 const FrameMessage = z.discriminatedUnion('type', [
   z.object({ type: z.literal(READY) }).strict(),
   z.object({ type: z.literal(FETCH_MODULE), id: MessageId, url: z.string().min(1).max(MAX_MODULE_URL_CHARS) }).strict(),
+  z.object({ type: z.literal(OPEN_LINK), url: z.string().min(1).max(MAX_LINK_CHARS) }).strict(),
   z.object({ type: z.literal(SET_DATA), patch: JsonRecord(MAX_SET_DATA_BYTES) }).strict(),
   z.object({ type: z.literal(SEND_TO_AGENT), id: MessageId, message: z.string().min(1).max(MAX_AGENT_MESSAGE_CHARS) }).strict(),
   z.object({ type: z.literal(SET_DISPLAY_NAME), name: z.string().min(1).max(MAX_DISPLAY_NAME_CHARS) }).strict(),

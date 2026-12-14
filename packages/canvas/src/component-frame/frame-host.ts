@@ -22,7 +22,9 @@ import {
   GESTURE,
   type Gesture,
   type HostMessage,
+  type Json,
   LIST_COMPONENTS,
+  OPEN_LINK,
   MODULE_RESULT,
   parseFrameMessage,
   PLACE,
@@ -39,7 +41,6 @@ import {
 import type { HeldInfo } from '../held-component';
 import type { ModuleAnswer } from './module-fetch';
 
-type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
 
 /** What the host asks the card's owner (`ComponentHost`) to do. Each is already validated. */
 export interface FrameHandlers {
@@ -53,6 +54,8 @@ export interface FrameHandlers {
   gesture(gesture: Gesture): void;
   /** This card's own module came back as the stand-in for a held Component. */
   held(info: HeldInfo): void;
+  /** A link the person clicked in the card, already checked (`linkToOpen`): open it in a new tab. */
+  openLink(url: string): void;
   /** The frame has said it has started: the page sends what to render. */
   ready(): void;
 }
@@ -68,7 +71,35 @@ export interface FrameHostDeps {
   /** A person's own click or key press has just reached this frame: the page's transient user
    *  activation is live and this frame holds focus. Not a claim the frame makes. */
   userActive: () => boolean;
+  /** The page's own origin: a link to the app itself is never opened for a card. */
+  pageOrigin: string;
+  /** The frame's own box in its own CSS pixels (what a gesture's point is measured in), or null
+   *  when it has none. A press must land inside it. */
+  frameSize: () => { w: number; h: number } | null;
   now?: () => number;
+}
+
+/**
+ * The URL to open for a link a person clicked in a card, or null when it is not one to open.
+ * The frame has no `allow-popups` (a window a card opens is a top-level request from an opaque
+ * origin that still carries the member's Lax cookie, and the app has GET routes that do things),
+ * so the frame hands the click to the page, which opens only a plain web link to another site:
+ * http or https, no credentials in it, and not this app's own host (a relative link in the frame
+ * resolves against the page, so `/__recycle` and every other route of the app lands here).
+ */
+export function linkToOpen(raw: string, pageOrigin: string): string | null {
+  let url: URL;
+  let page: URL;
+  try {
+    url = new URL(raw);
+    page = new URL(pageOrigin);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+  if (url.username || url.password) return null;
+  if (url.hostname === page.hostname || url.hostname === '' || url.hostname.endsWith(`.${page.hostname}`)) return null;
+  return url.href;
 }
 
 /** A token bucket: `capacity` at once, refilled at `perSecond`. */
@@ -99,6 +130,9 @@ export const SNAPSHOT_TIMEOUT_MS = 8_000;
 /** The shortest gap between two things done with the member's session on a card's say-so. */
 export const MIN_ACTION_GAP_MS = 1_000;
 
+/** The longest a card may hold a pointer press before it is dropped. */
+export const GESTURE_MAX_MS = 30_000;
+
 export interface FrameHost {
   /** Feed every window `message` event to this; it ignores the ones that are not this card's. */
   onMessage(event: { source: unknown; data: unknown }): void;
@@ -119,8 +153,11 @@ export function createFrameHost(deps: FrameHostDeps): FrameHost {
   const buckets = {
     setData: new Bucket(60, 30, now),
     gesture: new Bucket(300, 600, now),
-    fetch: new Bucket(2000, 400, now),
+    wheel: new Bucket(30, 30, now),
+    fetch: new Bucket(800, 150, now),
     small: new Bucket(10, 5, now),
+    name: new Bucket(3, 0.5, now),
+    link: new Bucket(3, 0.5, now),
   };
 
   // A snapshot asked for and not yet answered, by id. Only an id the page issued is accepted back.
@@ -141,6 +178,43 @@ export function createFrameHost(deps: FrameHostDeps): FrameHost {
     lastAction = t;
     return null;
   };
+
+  // A gesture is the page's editor being driven on a card's say-so: tldraw's select tool drags,
+  // alt-clones or brush-selects whatever the point lands on, synced to everyone, and a press also
+  // takes the keyboard. So it is a person's act or it is nothing:
+  //  - a press (`down`) only while a person's own click has just reached the frame, and only
+  //    inside the frame's own box (a card can start a drag of itself, not of what is beside it);
+  //  - a `move` or `up` only after such a press, of the same pointer, until its `up`;
+  //  - a wheel only with ctrl (the board's zoom) and inside the box.
+  // A press that never gets its `up` expires (`GESTURE_MAX_MS`), so a card cannot hold the editor
+  // in a drag.
+  let pressed: { pointerId: number; at: number } | null = null;
+  let stale: number | null = null;
+  const inside = (g: Gesture): boolean => {
+    const size = deps.frameSize();
+    return !!size && g.x >= 0 && g.y >= 0 && g.x <= size.w && g.y <= size.h;
+  };
+  function gestureAllowed(g: Gesture): boolean {
+    if (pressed && now() - pressed.at > GESTURE_MAX_MS) {
+      stale = pressed.pointerId;
+      pressed = null;
+    }
+    // The person's own release of a press that outlived its allowance still ends the drag in the editor.
+    if (g.kind === 'up' && !pressed && stale === (g.pointerId ?? 0)) {
+      stale = null;
+      return true;
+    }
+    if (g.kind === 'wheel') return !!g.ctrl && inside(g) && buckets.wheel.take();
+    if (g.kind === 'down') {
+      if (pressed || !deps.userActive() || !inside(g)) return false;
+      if (!buckets.gesture.take()) return false;
+      pressed = { pointerId: g.pointerId ?? 0, at: now() };
+      return true;
+    }
+    if (!pressed || pressed.pointerId !== (g.pointerId ?? 0)) return false;
+    if (g.kind === 'up') pressed = null;
+    return buckets.gesture.take() || g.kind === 'up';
+  }
 
   async function answerFetch(id: string, url: string): Promise<void> {
     const answer = await deps.fetchModule(url);
@@ -180,14 +254,19 @@ export function createFrameHost(deps: FrameHostDeps): FrameHost {
         if (buckets.setData.take()) h.setData(dropUndefined(m.patch));
         return;
       case SET_DISPLAY_NAME:
-        if (buckets.small.take()) h.setDisplayName(m.name);
+        if (buckets.name.take()) h.setDisplayName(m.name);
         return;
       case STATUS:
         if (buckets.small.take()) h.status(m.status);
         return;
       case GESTURE:
-        if (buckets.gesture.take()) h.gesture(m);
+        if (gestureAllowed(m)) h.gesture(m);
         return;
+      case OPEN_LINK: {
+        const target = linkToOpen(m.url, deps.pageOrigin);
+        if (target && deps.userActive() && buckets.link.take()) h.openLink(target);
+        return;
+      }
       case SNAPSHOT: {
         const done = snapshots.get(m.id);
         if (done) {

@@ -18,7 +18,10 @@ import {
   LIST_COMPONENTS,
   MAX_AGENT_MESSAGE_CHARS,
   MAX_DISPLAY_NAME_CHARS,
+  MAX_LINK_CHARS,
+  OPEN_LINK,
   type HostMessage,
+  type Json,
   parseHostMessage,
   PLACE,
   READY,
@@ -39,7 +42,6 @@ import { isInteractiveControl, onScrollbar } from '../predicates';
 declare const importShim: (url: string) => Promise<unknown>;
 
 type RenderMessage = Extract<HostMessage, { type: typeof RENDER }>;
-type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
 
 const post = (message: FrameMessage): void => window.parent.postMessage(message, '*');
 
@@ -416,6 +418,23 @@ window.addEventListener(
     gesture('wheel', e);
   },
   { capture: true, passive: false },
+);
+
+// --- links ---------------------------------------------------------------------------
+//
+// The frame cannot open windows (no `allow-popups`), and a plain `<a href>` would navigate the
+// frame itself away from the card. A link a person clicks is handed to the page, which opens it
+// in a new tab only if it is a plain web link to another site (`linkToOpen`).
+window.addEventListener(
+  'click',
+  (e) => {
+    const link = (e.target as Element | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
+    if (!link) return;
+    e.preventDefault();
+    if (!e.isTrusted) return;
+    post({ type: OPEN_LINK, url: link.href.slice(0, MAX_LINK_CHARS) });
+  },
+  true,
 );
 
 post({ type: READY });

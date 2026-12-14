@@ -17,8 +17,12 @@ import { FETCH_MODULE, MODULE_RESULT, STATUS } from '../../shared/component-fram
 export const FRAME_RUNTIME_PATH = '/src/component-frame/frame-runtime.tsx';
 
 /** `allow-same-origin` is the one flag that must never be here: it would give the frame the
- *  page's origin, its cookies and its DOM, which is the whole of what the frame is for. */
-export const FRAME_SANDBOX = 'allow-scripts allow-forms allow-popups';
+ *  page's origin, its cookies and its DOM, which is the whole of what the frame is for.
+ *  `allow-popups` is not here either: a window a card opens is a top-level request that carries
+ *  the member's Lax cookie even from an opaque origin, and the app has GET routes that act
+ *  (`/__recycle`). A link a person clicks in a card is opened by the page after a check
+ *  (`linkToOpen`, the `open-link` message). */
+export const FRAME_SANDBOX = 'allow-scripts allow-forms';
 
 /** The pad's design tokens a card's inline styles read (`var(--surface)` …), by name. */
 export const THEME_TOKENS = [

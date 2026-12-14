@@ -4,9 +4,9 @@
 
 import { describe, expect, test } from 'bun:test';
 
-import { FETCH_MODULE, GESTURE, LIST_COMPONENTS, MODULE_RESULT, PLACE, READY, REPLY, SEND_TO_AGENT, SET_DATA, SET_DISPLAY_NAME, STATUS } from '../../shared/component-frame-messages';
+import { FETCH_MODULE, GESTURE, LIST_COMPONENTS, OPEN_LINK, MODULE_RESULT, PLACE, READY, REPLY, SEND_TO_AGENT, SET_DATA, SET_DISPLAY_NAME, STATUS } from '../../shared/component-frame-messages';
 import type { HeldInfo } from '../held-component';
-import { createFrameHost, type FrameHandlers, MIN_ACTION_GAP_MS } from './frame-host';
+import { createFrameHost, type FrameHandlers, GESTURE_MAX_MS, linkToOpen, MIN_ACTION_GAP_MS } from './frame-host';
 
 const flush = () => new Promise<void>((r) => setTimeout(r, 0));
 
@@ -25,12 +25,15 @@ function setup(opts: { userActive?: () => boolean; fetchModule?: (url: string) =
     gesture: (g) => void calls.push(['gesture', g]),
     held: (i) => void calls.push(['held', i]),
     ready: () => void calls.push(['ready', null]),
+    openLink: (u) => void calls.push(['openLink', u]),
   };
   const state = { active: true };
   const host = createFrameHost({
     frameWindow: () => mine as unknown as Window,
     module: 'Card',
     canvasId: 'cv_1',
+    frameSize: () => ({ w: 400, h: 300 }),
+    pageOrigin: 'https://pad.example',
     fetchModule: opts.fetchModule ?? (async () => ({ status: 200, body: 'export default 1' })),
     handlers,
     userActive: opts.userActive ?? (() => state.active),
@@ -85,6 +88,8 @@ describe('whose messages are read', () => {
       frameWindow: () => null,
       module: 'Card',
       canvasId: 'cv_1',
+      frameSize: () => ({ w: 400, h: 300 }),
+      pageOrigin: 'https://pad.example',
       fetchModule: async () => ({ status: 200, body: '' }),
       handlers: { setData: (p: unknown) => void calls.push(p) } as unknown as FrameHandlers,
       userActive: () => true,
@@ -194,6 +199,8 @@ describe('sendToAgent and place need a person', () => {
       frameWindow: () => t.mine as unknown as Window,
       module: 'Card',
       canvasId: 'cv_1',
+      frameSize: () => ({ w: 400, h: 300 }),
+      pageOrigin: 'https://pad.example',
       fetchModule: async () => ({ status: 200, body: '' }),
       handlers: { sendToAgent: async () => { throw new Error('No chat to reply to'); } } as unknown as FrameHandlers,
       userActive: () => true,
@@ -312,10 +319,167 @@ describe('snapshots (the board export draws a card from a picture its frame made
       frameWindow: () => null,
       module: 'Card',
       canvasId: 'cv_1',
+      frameSize: () => ({ w: 400, h: 300 }),
+      pageOrigin: 'https://pad.example',
       fetchModule: async () => ({ status: 200, body: '' }),
       handlers: {} as FrameHandlers,
       userActive: () => true,
     });
     expect(await none.snapshot(10, 10)).toBeNull();
+  });
+});
+
+// A gesture drives the page's editor on a card's say-so (tldraw's select tool drags, alt-clones or
+// brush-selects whatever the point lands on, synced to everyone), so it is a person's act or it is
+// nothing. The frame here is 400 x 300.
+describe('gestures need a person and stay in the card', () => {
+  const down = (x = 10, y = 10, pointerId = 1) => ({ type: GESTURE, kind: 'down', x, y, button: 0, pointerId });
+  const move = (x = 500, y = 900, pointerId = 1) => ({ type: GESTURE, kind: 'move', x, y, pointerId });
+  const up = (pointerId = 1) => ({ type: GESTURE, kind: 'up', x: 500, y: 900, pointerId });
+  const kinds = (t: ReturnType<typeof setup>) => t.calls.filter(([k]) => k === 'gesture').map(([, g]) => (g as { kind: string }).kind);
+
+  test('a card that was not clicked moves nothing: no press, no move, no release gets through', () => {
+    const t = setup();
+    t.state.active = false;
+    t.send(down());
+    t.send(move());
+    t.send(up());
+    expect(kinds(t)).toEqual([]);
+  });
+
+  test('a move or a release with no accepted press before it is dropped, even right after a click', () => {
+    const t = setup();
+    t.send(move());
+    t.send(up());
+    expect(kinds(t)).toEqual([]);
+  });
+
+  test('a press outside the card\'s own box is dropped: a card drags itself, not what is beside it', () => {
+    const t = setup();
+    for (const [x, y] of [[-1, 10], [10, -1], [401, 10], [10, 301], [5000, 5000]]) t.send(down(x, y));
+    expect(kinds(t)).toEqual([]);
+    t.send(down(400, 300)); // the corner is the card's
+    expect(kinds(t)).toEqual(['down']);
+  });
+
+  test('after a clicked press inside the card, its moves (which may leave the box, the pointer is captured) and its release pass', () => {
+    const t = setup();
+    t.send(down());
+    t.state.active = false; // activation lapses mid-drag: the drag is the person's still
+    t.send(move(900, 900));
+    t.send(up());
+    expect(kinds(t)).toEqual(['down', 'move', 'up']);
+    t.send(move()); // and after the release nothing more
+    expect(kinds(t)).toEqual(['down', 'move', 'up']);
+  });
+
+  test('moves of another pointer are dropped, and a second press waits for the first release', () => {
+    const t = setup();
+    t.send(down(10, 10, 1));
+    t.send(move(20, 20, 2));
+    t.send(down(30, 30, 2));
+    expect(kinds(t)).toEqual(['down']);
+    t.send(up(1));
+    t.send(down(30, 30, 2));
+    expect(kinds(t)).toEqual(['down', 'up', 'down']);
+  });
+
+  test('a press that is never released expires, and a new press is then accepted', () => {
+    const t = setup();
+    t.send(down());
+    t.advance(GESTURE_MAX_MS + 1);
+    t.send(move());
+    expect(kinds(t)).toEqual(['down']);
+    t.send(down());
+    expect(kinds(t)).toEqual(['down', 'down']);
+  });
+
+  test('the person\'s own release of a press that outlived its allowance still ends the drag, once', () => {
+    const t = setup();
+    t.send(down());
+    t.advance(GESTURE_MAX_MS + 1);
+    t.send(up());
+    t.send(up());
+    expect(kinds(t)).toEqual(['down', 'up']);
+  });
+
+  test('a wheel passes only with ctrl and inside the card', () => {
+    const t = setup();
+    const wheel = (x: number, y: number, ctrl?: boolean) => ({ type: GESTURE, kind: 'wheel', x, y, deltaY: -5, ...(ctrl === undefined ? {} : { ctrl }) });
+    t.send(wheel(10, 10));
+    t.send(wheel(10, 10, false));
+    t.send(wheel(500, 10, true));
+    expect(kinds(t)).toEqual([]);
+    t.send(wheel(10, 10, true));
+    expect(kinds(t)).toEqual(['wheel']);
+  });
+
+  test('a flood of moves is cut, and a flood of wheels', () => {
+    const t = setup();
+    t.send(down());
+    for (let i = 0; i < 2_000; i++) t.send(move(i, i));
+    expect(kinds(t).length).toBeLessThan(400);
+    const w = setup();
+    for (let i = 0; i < 500; i++) w.send({ type: GESTURE, kind: 'wheel', x: 1, y: 1, deltaY: 1, ctrl: true });
+    expect(kinds(w).length).toBeLessThan(60);
+  });
+});
+
+// The frame has no `allow-popups`: a window a card opens is a top-level request carrying the
+// member's Lax cookie, and the app has GET routes that act. A link a person clicks goes to the
+// page, which opens only a plain web link to another site.
+describe('links', () => {
+  test('a click on a web link to another site is opened', () => {
+    const t = setup();
+    t.send({ type: OPEN_LINK, url: 'https://github.com/example/repo?tab=readme#top' });
+    expect(t.calls).toEqual([['openLink', 'https://github.com/example/repo?tab=readme#top']]);
+  });
+
+  test('a link nobody clicked is not opened', () => {
+    const t = setup();
+    t.state.active = false;
+    t.send({ type: OPEN_LINK, url: 'https://example.com/' });
+    expect(t.calls).toEqual([]);
+  });
+
+  test('anything that is not a plain link to another site is not', () => {
+    const origin = 'https://pad.example';
+    for (const raw of [
+      'https://pad.example/__recycle',
+      'https://pad.example/',
+      'http://pad.example/api/canvases',
+      'https://sub.pad.example/x',
+      'https://user:pw@example.com/',
+      'javascript:alert(1)',
+      'data:text/html,<script>1</script>',
+      'blob:https://pad.example/x',
+      'file:///etc/passwd',
+      'about:srcdoc',
+      '/__recycle',
+      'not a url',
+      '',
+    ]) {
+      expect(linkToOpen(raw, origin)).toBeNull();
+    }
+    expect(linkToOpen('https://example.com/a b', origin)).toBe('https://example.com/a%20b');
+    expect(linkToOpen('http://example.com', origin)).toBe('http://example.com/');
+    expect(linkToOpen('https://example.com/', 'not an origin')).toBeNull();
+  });
+
+  test('a loop of links is cut', () => {
+    const t = setup();
+    for (let i = 0; i < 20; i++) t.send({ type: OPEN_LINK, url: `https://example.com/${i}` });
+    expect(t.calls.filter(([k]) => k === 'openLink').length).toBeLessThanOrEqual(3);
+  });
+});
+
+describe('display names', () => {
+  test('a card cannot rename the viewer in a loop', () => {
+    const t = setup();
+    for (let i = 0; i < 50; i++) t.send({ type: SET_DISPLAY_NAME, name: `n${i}` });
+    expect(t.calls.filter(([k]) => k === 'setDisplayName').length).toBe(3);
+    t.advance(4_000);
+    t.send({ type: SET_DISPLAY_NAME, name: 'later' });
+    expect(t.calls.filter(([k]) => k === 'setDisplayName').length).toBe(4);
   });
 });

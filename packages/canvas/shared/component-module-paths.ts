@@ -13,13 +13,20 @@
 // vite accepts (`/src/`, `/@fs/<absolute>/src/`, with or without an extension). Pure and
 // DOM-free: the worker, the pad and the frame all import it.
 
+// The path grammar, defined ONCE: the container's on-demand materialization
+// (`server/materialize.ts`) and this allowlist both import these, so a path one reads as a
+// Component is the path the other answers or refuses (they used to be two copies).
+
 /** A canvas id: the registry's `cv_<uuid>` or `default`. Never a regex-special character. */
-const CANVAS_ID = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
-const NAME = '[A-Za-z][A-Za-z0-9_-]*';
-/** What a component directory holds: one flat file per component (`<Name>.tsx`) or per data file. */
-const OWN_FILE = new RegExp(`^/src/canvas-([A-Za-z0-9][A-Za-z0-9_-]*)/components/${NAME}\\.(?:tsx|json|csv|txt|md)$`);
-const SHARED_FILE = new RegExp(`^/shared/components/${NAME}\\.tsx$`);
-const PLATFORM_FILE = new RegExp(`^/src/canvas-components/${NAME}\\.tsx$`);
+export const CANVAS_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+/** A component's own-tier module URL `/src/canvas-<id>/components/<Name>.tsx` (anchored and
+ *  character-classed, so a traversing path resolves to no Component at all): `[1]` canvas, `[2]` name. */
+export const OWN_MODULE_PATH_RE = /^\/src\/canvas-([A-Za-z0-9][A-Za-z0-9_-]*)\/components\/([A-Za-z][A-Za-z0-9_-]*)\.tsx$/;
+/** A data file beside them, the closed non-executable extension set: `[1]` canvas, `[2]` file name. */
+export const OWN_DATA_PATH_RE = /^\/src\/canvas-([A-Za-z0-9][A-Za-z0-9_-]*)\/components\/([A-Za-z][A-Za-z0-9_-]*\.(?:json|csv|txt|md))$/;
+/** The shared library's `/shared/components/<Name>.tsx`: `[1]` name. */
+export const SHARED_MODULE_PATH_RE = /^\/shared\/components\/([A-Za-z][A-Za-z0-9_-]*)\.tsx$/;
+const PLATFORM_FILE = /^\/src\/canvas-components\/[A-Za-z][A-Za-z0-9_-]*\.tsx$/;
 /** vite's pre-bundled dependencies, and the chunks they split into. */
 const DEPS_FILE = /^\/node_modules\/\.vite\/deps\/[A-Za-z0-9_.@+-]+\.js$/;
 
@@ -82,10 +89,10 @@ function sharedAskedBy(search: string, canvasId: string): boolean {
  */
 export function componentModuleTier(pathname: string, search: string, canvasId: string): ModuleTier | null {
   const path = cleanModulePath(pathname);
-  if (!path || !CANVAS_ID.test(canvasId)) return null;
-  const own = OWN_FILE.exec(path);
+  if (!path || !CANVAS_ID_RE.test(canvasId)) return null;
+  const own = OWN_MODULE_PATH_RE.exec(path) ?? OWN_DATA_PATH_RE.exec(path);
   if (own) return own[1] === canvasId ? 'own' : null;
-  if (SHARED_FILE.test(path)) return sharedAskedBy(search, canvasId) ? 'shared' : null;
+  if (SHARED_MODULE_PATH_RE.test(path)) return sharedAskedBy(search, canvasId) ? 'shared' : null;
   if (PLATFORM_FILE.test(path)) return 'platform';
   if (DEPS_FILE.test(path)) return 'deps';
   return CORE_MODULES.has(path) ? 'core' : null;

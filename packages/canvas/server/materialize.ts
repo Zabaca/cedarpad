@@ -13,6 +13,8 @@
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
+import { CANVAS_ID_RE, OWN_DATA_PATH_RE, OWN_MODULE_PATH_RE, SHARED_MODULE_PATH_RE } from '../shared/component-module-paths.ts';
+
 import {
   type ComponentRecords,
   componentRecordStore,
@@ -21,12 +23,8 @@ import {
   materializeSharedComponent,
 } from './components.ts';
 
-/** The own-tier module URL `src/component-loader.ts` builds: `/src/canvas-<id>/components/<Name>.tsx`.
- *  Anchored and character-classed, so a traversing path resolves to no Component at all. */
-const OWN_MODULE_PATH = /^\/src\/canvas-([A-Za-z0-9][A-Za-z0-9_-]*)\/components\/([A-Za-z][A-Za-z0-9_-]*)\.tsx$/;
-/** The shared-library URL: `/shared/components/<Name>.tsx`, with the asking canvas in `?c=`. */
-const SHARED_MODULE_PATH = /^\/shared\/components\/([A-Za-z][A-Za-z0-9_-]*)\.tsx$/;
-const CANVAS_ID = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+// The path grammar (own module, data file, shared module, canvas id) is `shared/component-module-paths.ts`'s:
+// the allowlist a component frame is answered from reads the same expressions.
 
 /** Pure: which Component (if any) a request path names, and in which tier. Null for the
  *  platform tier (image code, never a Record) and for every ordinary app module — and null
@@ -34,22 +32,21 @@ const CANVAS_ID = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
  *  caller is entitled to that workspace's shared library. */
 export function parseComponentModulePath(url: string): { tier: 'own' | 'shared'; canvasId: string; module: string } | null {
   const [path = '', query = ''] = url.split('?');
-  const own = OWN_MODULE_PATH.exec(path);
+  const own = OWN_MODULE_PATH_RE.exec(path);
   if (own) return { tier: 'own', canvasId: own[1] as string, module: own[2] as string };
-  const shared = SHARED_MODULE_PATH.exec(path);
+  const shared = SHARED_MODULE_PATH_RE.exec(path);
   if (!shared) return null;
   const canvasId = new URLSearchParams(query).get('c');
-  return canvasId && CANVAS_ID.test(canvasId) ? { tier: 'shared', canvasId, module: shared[1] as string } : null;
+  return canvasId && CANVAS_ID_RE.test(canvasId) ? { tier: 'shared', canvasId, module: shared[1] as string } : null;
 }
 
 /** The same own-tier directory, but a DATA sibling: the closed non-executable extension set,
  *  never `.tsx`. A data import is not the same request shape as a module one — vite tags it
  *  `?import` / `?raw` / `?t=` — so the query comes off before the extension is judged. */
-const OWN_DATA_PATH = /^\/src\/canvas-([A-Za-z0-9][A-Za-z0-9_-]*)\/components\/([A-Za-z][A-Za-z0-9_-]*\.(?:json|csv|txt|md))$/;
 
 /** Pure: which data file (if any) a request path names, `file` including its extension. */
 export function parseDataModulePath(url: string): { canvasId: string; file: string } | null {
-  const m = OWN_DATA_PATH.exec(url.split('?')[0] ?? '');
+  const m = OWN_DATA_PATH_RE.exec(url.split('?')[0] ?? '');
   return m ? { canvasId: m[1] as string, file: m[2] as string } : null;
 }
 

@@ -4,7 +4,7 @@
 import { describe, expect, test } from 'bun:test';
 
 import { HELD_COMPONENT_HEADER } from '../../shared/component-module-paths';
-import { createModuleFetcher, heldInfoFromHeader } from './module-fetch';
+import { canonicalQuery, createModuleFetcher, heldInfoFromHeader, MAX_VARIANTS_PER_PATH } from './module-fetch';
 
 const ORIGIN = 'https://pad.example';
 const CV = 'cv_1';
@@ -31,7 +31,7 @@ describe('what is fetched, and what is refused without a request', () => {
     const a = await t.fetcher(`/src/canvas-${CV}/components/Card.tsx?r=1&n=1`);
     expect(a).toEqual({ status: 200, body: '// ok' });
     expect(t.seen).toHaveLength(1);
-    expect(t.seen[0]?.url).toBe(`/src/canvas-${CV}/components/Card.tsx?r=1&n=1`);
+    expect(t.seen[0]?.url).toBe(`/src/canvas-${CV}/components/Card.tsx?n=1&r=1`);
     expect(t.seen[0]?.init?.credentials).toBe('same-origin');
   });
 
@@ -64,7 +64,7 @@ describe('what is fetched, and what is refused without a request', () => {
   test('an absolute URL on the page\'s own origin is read by its path, on the same list', async () => {
     const t = setup(() => js());
     expect((await t.fetcher(`${ORIGIN}/node_modules/.vite/deps/react.js?v=1`)).status).toBe(200);
-    expect(t.seen[0]?.url).toBe('/node_modules/.vite/deps/react.js?v=1');
+    expect(t.seen[0]?.url).toBe('/node_modules/.vite/deps/react.js'); // a dependency is fetched under no query
   });
 
   test('the canvas is the page\'s, whatever the frame asks: the shared library for another canvas is refused', async () => {
@@ -126,6 +126,60 @@ describe('reuse', () => {
     expect(a).toEqual(b);
     expect(t.seen).toHaveLength(1);
     expect((await t.fetcher(url)).status).toBe(200); // the 404 was not kept
+  });
+});
+
+// A card could ask the shared dev server for one path under endless queries (each its own
+// compile), so a request carries only the keys the loader and vite use.
+describe('queries', () => {
+  test('a dependency or a core file is fetched under no query, so every card shares one spelling', async () => {
+    const t = setup(() => js());
+    await t.fetcher('/node_modules/.vite/deps/react.js?v=aaa');
+    await t.fetcher('/node_modules/.vite/deps/react.js?v=bbb&t=1');
+    await t.fetcher('/src/component-loader.ts?t=9');
+    expect(t.seen.map((s) => s.url)).toEqual(['/node_modules/.vite/deps/react.js', '/src/component-loader.ts']);
+  });
+
+  test('a key that is not the loader\'s or vite\'s, or a value that is not a plain token, is refused unfetched', async () => {
+    const t = setup(() => js());
+    for (const url of [
+      '/node_modules/.vite/deps/react.js?cachebust=1',
+      `/src/canvas-${CV}/components/Card.tsx?r=1&x=2`,
+      `/src/canvas-${CV}/components/Card.tsx?r=1&n=1&r=2`,
+      `/src/canvas-${CV}/components/Card.tsx?r=${'9'.repeat(65)}`,
+      `/src/canvas-${CV}/components/Card.tsx?r=a%20b`,
+      `/src/canvas-${CV}/components/Card.tsx?n=../../x`,
+    ]) {
+      expect((await t.fetcher(url)).status).toBe(403);
+    }
+    expect(t.seen).toEqual([]);
+  });
+
+  test('a component file keeps the loader\'s keys in a fixed order, and vite\'s bare ?import stays bare', async () => {
+    const t = setup(() => js());
+    await t.fetcher(`/src/canvas-${CV}/components/Card.tsx?n=2&r=1`);
+    await t.fetcher(`/src/canvas-${CV}/components/sales.json?import`);
+    await t.fetcher(`/shared/components/Roadmap.tsx?c=${CV}&n=1&r=3`);
+    expect(t.seen.map((s) => s.url)).toEqual([
+      `/src/canvas-${CV}/components/Card.tsx?n=2&r=1`,
+      `/src/canvas-${CV}/components/sales.json?import`,
+      `/shared/components/Roadmap.tsx?c=${CV}&n=1&r=3`,
+    ]);
+  });
+
+  test('one path is fetched under only so many spellings, then a 429, and a spelling already fetched still answers', async () => {
+    const t = setup(() => js());
+    for (let n = 0; n < MAX_VARIANTS_PER_PATH; n++) await t.fetcher(`/src/canvas-${CV}/components/Card.tsx?r=1&n=${n}`);
+    expect((await t.fetcher(`/src/canvas-${CV}/components/Card.tsx?r=1&n=${MAX_VARIANTS_PER_PATH}`)).status).toBe(429);
+    expect((await t.fetcher(`/src/canvas-${CV}/components/Card.tsx?r=1&n=0`)).status).toBe(200);
+    expect(t.seen).toHaveLength(MAX_VARIANTS_PER_PATH); // that one came from the page's own reuse
+  });
+
+  test('canonicalQuery on its own', () => {
+    expect(canonicalQuery(new URLSearchParams(''), 'own')).toBe('');
+    expect(canonicalQuery(new URLSearchParams('?v=x'), 'deps')).toBe('');
+    expect(canonicalQuery(new URLSearchParams('?q=1'), 'deps')).toBeNull();
+    expect(canonicalQuery(new URLSearchParams('?t=5&r=2'), 'platform')).toBe('?r=2&t=5');
   });
 });
 

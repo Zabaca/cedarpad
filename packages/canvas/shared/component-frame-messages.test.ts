@@ -14,6 +14,7 @@ import {
   MAX_SNAPSHOT_CHARS,
   MAX_SET_DATA_BYTES,
   MODULE_RESULT,
+  OPEN_LINK,
   parseFrameMessage,
   parseHostMessage,
   PLACE,
@@ -41,6 +42,7 @@ describe('frame to page: what a card can ask', () => {
       { type: STATUS, status: { phase: 'render_error', message: 'boom', where: 'Card.tsx:3' } },
       { type: PLACE, id: 'r2', module: 'Kanban', w: 400, h: 300, data: { a: 1 } },
       { type: LIST_COMPONENTS, id: 'r3' },
+      { type: OPEN_LINK, url: 'https://example.com/' },
       { type: GESTURE, kind: 'down', x: 10, y: 12, button: 0, pointerId: 1, pointerType: 'mouse', shift: false },
       { type: GESTURE, kind: 'wheel', x: 10, y: 12, deltaX: 0, deltaY: -4, ctrl: true },
     ];
@@ -105,6 +107,9 @@ describe('frame to page: what a card can ask', () => {
       { type: READY, extra: 1 }, // strict: no extra keys
       { type: SEND_TO_AGENT, message: 'no id' },
       { type: SEND_TO_AGENT, id: 'r', message: '' },
+      { type: OPEN_LINK, url: '' },
+      { type: OPEN_LINK, url: 'https://example.com/', target: '_top' },
+      { type: OPEN_LINK, url: `https://example.com/${'a'.repeat(2_100)}` },
       { type: SEND_TO_AGENT, id: 'r', message: 'hi', chatId: 'conv_other' }, // it names no chat
       { type: SEND_TO_AGENT, id: 'r', message: 'hi', trusted: true },
       { type: SET_DISPLAY_NAME, name: '' },

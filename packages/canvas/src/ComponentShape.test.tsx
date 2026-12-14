@@ -14,7 +14,7 @@ import type { Editor } from 'tldraw';
 
 import { MAX_MERGED_DATA_BYTES } from '../shared/component-frame-messages';
 import type { ComponentFrameProps } from './component-frame/ComponentFrame';
-import { ComponentHost, sameStatus } from './ComponentShape';
+import { ComponentHost, EXPORT_PNG_BUDGET_CHARS, resetExportBudget, sameStatus, takeSnapshot } from './ComponentShape';
 import type { ComponentShapeMeta } from './ComponentShape';
 import type { CanvasShape } from './shapes';
 
@@ -133,6 +133,58 @@ describe('ComponentHost meta.status seam', () => {
       root.unmount();
       container.remove();
     });
+  });
+});
+
+// `view_canvas` draws each card from a picture its frame made. Each picture is capped where the
+// message is read; this caps what one export takes from all the frames together.
+describe('the board export takes a bounded amount from the frames', () => {
+  const png = (chars: number) => `data:image/png;base64,${'A'.repeat(chars)}`;
+
+  async function board(shapeIds: string[], size: number) {
+    const frames = shapeIds.map((id) => {
+      const Frame = (props: ComponentFrameProps) => {
+        React.useEffect(() => {
+          if (props.snapshotRef) props.snapshotRef.current = async () => png(size);
+        }, []);
+        return React.createElement('div', null, 'frame');
+      };
+      const ed = makeEditor(shape(id, 'Card'));
+      return render(React.createElement(ComponentHost, { shapeId: id, editor: ed.editor, module: 'Card', data: {}, rev: 0, Frame }));
+    });
+    for (const f of frames) await f.mount();
+    return frames;
+  }
+
+  test('a card is drawn from its frame\'s picture until the export has taken its budget, then as a box', async () => {
+    resetExportBudget();
+    const each = Math.floor(EXPORT_PNG_BUDGET_CHARS / 3) + 1_000; // three do not fit
+    const ids = ['shape:b1', 'shape:b2', 'shape:b3', 'shape:b4'];
+    const frames = await board(ids, each);
+    const got = [];
+    for (const id of ids) got.push(await takeSnapshot(id, 100, 100));
+    expect(got.filter((g) => g !== null)).toHaveLength(2);
+    expect(got[2]).toBeNull();
+    expect(got[3]).toBeNull();
+    for (const f of frames) await f.unmount();
+  });
+
+  test('a card with no frame up, or an unmounted one, gives nothing', async () => {
+    resetExportBudget();
+    expect(await takeSnapshot('shape:none', 100, 100)).toBeNull();
+    const [only] = await board(['shape:gone'], 10);
+    expect(await takeSnapshot('shape:gone', 100, 100)).toBe(png(10));
+    await only!.unmount();
+    expect(await takeSnapshot('shape:gone', 100, 100)).toBeNull();
+  });
+
+  test('a new window starts with the whole budget again', async () => {
+    resetExportBudget();
+    const [f] = await board(['shape:w1'], EXPORT_PNG_BUDGET_CHARS - 100);
+    expect(await takeSnapshot('shape:w1', 1, 1, () => 1_000_000)).not.toBeNull();
+    expect(await takeSnapshot('shape:w1', 1, 1, () => 1_000_001)).toBeNull(); // over budget, same window
+    expect(await takeSnapshot('shape:w1', 1, 1, () => 1_100_000)).not.toBeNull(); // a later export
+    await f!.unmount();
   });
 });
 

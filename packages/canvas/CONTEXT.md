@@ -654,14 +654,16 @@ The round-trip:
 ### Component frame
 
 - **Component frame**, the sandboxed `<iframe sandbox="allow-scripts allow-forms
-  allow-popups" srcdoc>` a Component renders in (ADR-0018, `src/component-frame/`).
+  allow-popups" srcdoc>` a Component renders in (ADR-0019, `src/component-frame/`).
   There is no `allow-same-origin`, so its origin is opaque: no cookies, no storage, no
   reach into the pad's DOM, and no session on any request it makes. Everything a card's code
   can ask of the app crosses one postMessage contract (`shared/component-frame-messages.ts`,
   zod on both sides): the page sends `render {module, rev, canvasId, data, viewer,
   unguarded}`; the frame sends `setData` (its own card's data only, size-capped, no shape
-  id to name), `sendToAgent` and `place` (only on a real click), `setDisplayName`, `status`,
-  `listComponents`, `gesture` and the snapshot reply. A page reads a message only from
+  id to name), `sendToAgent`, `place` and `openLink` (only on a real click; a link opens in a new
+  tab only when it is a plain web link to another site, the frame having no `allow-popups`),
+  `setDisplayName`, `status`, `listComponents`, `gesture` (a press only on a click and inside the
+  card's box) and the snapshot reply. A page reads a message only from
   that card's own frame window (`event.source`), and unknown or oversized ones are dropped.
   _Avoid_: calling it a "sandbox" for the held-Component hold (that is a different, older
   mechanism) or expecting a card to read the page (`window.parent.document`, cookies and
@@ -858,7 +860,7 @@ and reconnect/resume are the sync protocol's job now, not ours. What remains our
 - **Held Component**: a Component whose CURRENT version was written by someone who is not a
   member: a guest (through `guest_edit_source`, or through the agent of their own conversation)
   or the voice agent once a guest has been in its huddle. A Component is code that runs in a
-  member's browser; since ADR-0018 it runs in a sandboxed frame with no session, but a held
+  member's browser; since ADR-0019 it runs in a sandboxed frame with no session, but a held
   Component is still kept out of it until a member approves it (what a card can still show, and
   do on a click, is the remaining risk): the edge answers a member's request for the module with
   a stand-in (`worker/held-components.ts`, marked in an `x-held-component` header the page's
@@ -884,7 +886,7 @@ and reconnect/resume are the sync protocol's job now, not ours. What remains our
   its sandboxed frame, exactly like one a member wrote: no access to the member's account, but it
   can show anything and, on a click in the card, send a message into the chat or place a
   component as that member. So an approval is of the author as much as of the text. (Before
-  ADR-0018 it ran in the pad's own page with the member's whole session and could approve its
+  ADR-0019 it ran in the pad's own page with the member's whole session and could approve its
   later versions itself.) An approval is of ONE version,
   the one the member's page was shown the placeholder for (the stand-in carries its `rev` and
   the approval names it back): if the Component has changed since, nothing is approved, and a

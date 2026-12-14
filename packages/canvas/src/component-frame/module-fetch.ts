@@ -51,6 +51,38 @@ const WRITTEN_ON_DEMAND: ReadonlySet<ModuleTier> = new Set(['own', 'shared', 'pl
 const COMPONENT_REUSE_MS = 3_000;
 
 const forbidden: ModuleAnswer = { status: 403, body: '' };
+const tooMany: ModuleAnswer = { status: 429, body: '' };
+
+/** How many different queries one path is fetched under for a page. The loader uses a handful
+ *  per module (a nonce per tier and retry, a revision per edit); this is room for a long
+ *  session of edits and no room for a loop. */
+export const MAX_VARIANTS_PER_PATH = 200;
+
+/** The query keys the loader and vite use on a module request, and what a value may look like.
+ *  Anything else is a way to ask the shared dev server for something new under the same path. */
+const QUERY_KEYS = ['c', 'import', 'n', 'r', 't', 'v'] as const;
+const QUERY_VALUE = /^[A-Za-z0-9_.-]{0,64}$/;
+
+/**
+ * The query to fetch a module under, or null when the request carries one that is not ours.
+ * A dependency or a core file has no use for any (vite's `?v=` and `?t=` are cache hints and
+ * the same file comes back without them), so it is fetched under none: one spelling, shared
+ * by every card. A component file keeps only the loader's own keys, in a fixed order.
+ */
+export function canonicalQuery(params: URLSearchParams, tier: ModuleTier): string | null {
+  for (const [k, v] of params) {
+    if (!(QUERY_KEYS as readonly string[]).includes(k) || !QUERY_VALUE.test(v)) return null;
+  }
+  if (tier === 'deps' || tier === 'core') return '';
+  const kept = QUERY_KEYS.flatMap((k) => {
+    const all = params.getAll(k);
+    if (all.length > 1) return [null];
+    // vite's `?import` is a bare flag: `?import=` is not the same request to it.
+    return all.length === 1 ? [k === 'import' && all[0] === '' ? k : `${k}=${all[0]}`] : [];
+  });
+  if (kept.includes(null)) return null;
+  return kept.length ? `?${kept.join('&')}` : '';
+}
 
 /**
  * Build the page's module fetcher for one canvas. `fetchModule(url)` never throws: a refusal,
@@ -62,6 +94,7 @@ export function createModuleFetcher(deps: ModuleFetcherDeps): (url: string) => P
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const delays = deps.retryDelaysMs ?? DEFAULT_DELAYS;
   const reuse = new Map<string, Promise<ModuleAnswer>>();
+  const variants = new Map<string, Set<string>>();
 
   async function load(path: string, tier: ModuleTier, isEntry: boolean): Promise<ModuleAnswer> {
     // The entry URL of a load carries its own nonce and the frame's loader walks the tiers and
@@ -96,9 +129,17 @@ export function createModuleFetcher(deps: ModuleFetcherDeps): (url: string) => P
     if (url.origin !== deps.origin || url.hash) return forbidden;
     const tier = componentModuleTier(url.pathname, url.search, deps.canvasId);
     if (!tier) return forbidden;
-    const key = `${url.pathname}${url.search}`;
+    const query = canonicalQuery(url.searchParams, tier);
+    if (query === null) return forbidden;
+    const key = `${url.pathname}${query}`;
     const kept = reuse.get(key);
     if (kept) return kept;
+    // A card could ask for one path under endless queries and have the shared dev server
+    // compile each: only so many spellings of a path are fetched for a page.
+    const spellings = variants.get(url.pathname) ?? new Set<string>();
+    if (!spellings.has(key) && spellings.size >= MAX_VARIANTS_PER_PATH) return tooMany;
+    spellings.add(key);
+    variants.set(url.pathname, spellings);
     const pending = load(key, tier, url.searchParams.has('n'));
     reuse.set(key, pending);
     // A failure is never kept, and neither is a component file for long: the next ask asks again.

@@ -1,6 +1,6 @@
 // A Component's card: the sandboxed frame it renders in, and the page's end of its protocol.
 //
-//   <iframe sandbox="allow-scripts allow-forms allow-popups" srcdoc>
+//   <iframe sandbox="allow-scripts allow-forms" srcdoc>
 //
 // There is no `allow-same-origin`, so the frame's origin is opaque: its code has no cookies, no
 // storage, no reach into this page and no session on any request it makes. The page is the only
@@ -44,12 +44,18 @@ const readToken = (name: string): string => getComputedStyle(document.documentEl
 
 /** A person's own click or key press has just reached this frame: the page's transient user
  *  activation is live (a gesture in a child frame activates every ancestor, whatever its origin)
- *  and this frame holds focus. A frame cannot fake either: a script's `.click()` or
- *  `postMessage` activates nothing. */
+ *  and this frame holds focus. The pad is itself a frame of the Shell, and activation spreads
+ *  from a sibling frame (typing in the Shell's chat keeps the pad's activation live), so the
+ *  pad document must also hold focus (`document.hasFocus()` is false while the keyboard is in
+ *  another frame). A frame cannot fake any of it: a script's `.click()` or `postMessage`
+ *  activates nothing. */
 const personActiveIn = (frame: HTMLIFrameElement | null): boolean =>
-  !!frame && navigator.userActivation?.isActive === true && document.activeElement === frame;
+  !!frame &&
+  navigator.userActivation?.isActive === true &&
+  document.activeElement === frame &&
+  document.hasFocus();
 
-export interface ComponentFrameHandlers extends Omit<FrameHandlers, 'gesture' | 'held' | 'ready'> {
+export interface ComponentFrameHandlers extends Omit<FrameHandlers, 'gesture' | 'held' | 'ready' | 'openLink'> {
   gesture(gesture: Parameters<FrameHandlers['gesture']>[0], frame: HTMLIFrameElement): void;
   held(info: HeldInfo): void;
 }
@@ -118,6 +124,8 @@ export function ComponentFrame(props: ComponentFrameProps) {
       canvasId,
       fetchModule: fetcherFor(canvasId),
       userActive: () => personActiveIn(frameRef.current),
+      pageOrigin: window.location.origin,
+      frameSize: () => (frameRef.current ? { w: frameRef.current.offsetWidth, h: frameRef.current.offsetHeight } : null),
       handlers: {
         ready: () => {
           started.current = true;
@@ -131,6 +139,7 @@ export function ComponentFrame(props: ComponentFrameProps) {
         listComponents: () => latest.current.handlers.listComponents(),
         gesture: (g) => frameRef.current && latest.current.handlers.gesture(g, frameRef.current),
         held: (info) => latest.current.handlers.held(info),
+        openLink: (url) => void window.open(url, '_blank', 'noopener,noreferrer'),
       },
     });
     hostRef.current = host;

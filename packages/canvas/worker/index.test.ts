@@ -1133,6 +1133,20 @@ describe('the container proxy serves only a workspace the session belongs to', (
     expect(servedContainer).toEqual([resolve({ id: 'ws_mine' })]);
   });
 
+  // A Component's frame has an opaque origin: a window it opens, or a frame it navigates, is a
+  // cross-site request that still carries the member's Lax cookie on a top-level GET.
+  test('/__recycle refuses a request another site started, and still serves one typed or from this page', async () => {
+    for (const site of ['cross-site', 'same-site']) {
+      expect((await as('ws_mine', '/__recycle', { headers: { 'sec-fetch-site': site } })).status).toBe(403);
+    }
+    expect(servedContainer).toEqual([]);
+    for (const site of ['none', 'same-origin']) {
+      expect(await (await as('ws_mine', '/__recycle', { headers: { 'sec-fetch-site': site } })).text()).toBe('container');
+    }
+    expect(servedContainer).toHaveLength(2);
+    expect((await as('ws_mine', '/__bootlog', { headers: { 'sec-fetch-site': 'cross-site' } })).status).toBe(200);
+  });
+
   test('a member of `default` with no cookie still lands on the legacy container', async () => {
     session = { user: { id: 'u_2' } };
     const res = await as(null, '/src/main.tsx');
