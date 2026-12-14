@@ -48,6 +48,14 @@ export function sessionIdentity(user: { id: string; email?: string; name?: strin
   return { id: user.id, ...(name ? { name } : {}), ...(user.email ? { email: user.email } : {}), color: colorFor(user.id), kind: 'user' };
 }
 
+/** What a Component is told about who is looking: the id, name, colour and kind, and NOT the
+ * email. A Component's code is untrusted and runs in a frame (`component-frame/`): what it is
+ * given is what it can leak, and an address is a member's, not the card's to hold. */
+export function viewerOf(user: CurrentUser | null): { id: string; name?: string; color: string; kind: 'user' | 'guest' } | null {
+  if (!user) return null;
+  return { id: user.id, ...(user.name ? { name: user.name } : {}), color: user.color, kind: user.kind };
+}
+
 /** Resolve who this browser is: the Better Auth session if one exists, else the guest.
  * A fetch failure (local dev bridge without the edge, network blip) degrades to guest. */
 export async function resolveIdentity(deps: IdentityDeps): Promise<CurrentUser> {

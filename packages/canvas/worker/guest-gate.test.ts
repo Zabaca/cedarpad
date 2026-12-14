@@ -18,6 +18,11 @@ const nothing = NO_GUEST_CAPABILITIES;
 
 const allow = (pathname: string, method = 'GET', canvas?: string) =>
   decideGuestGate({ pathname, method, canvas: canvas ?? null }, guest, nothing).decision === 'allow';
+/** A request URL as the edge sees it: the path and the query the gate is handed apart. */
+const allowUrl = (url: string, method = 'GET') => {
+  const [pathname = '', search = ''] = url.split('?');
+  return decideGuestGate({ pathname, search: search ? `?${search}` : '', method, canvas: null }, guest, nothing).decision === 'allow';
+};
 const allowWith = (caps: GuestCapabilities, pathname: string, method = 'GET', canvas?: string) =>
   decideGuestGate({ pathname, method, canvas: canvas ?? null }, guest, caps).decision === 'allow';
 
@@ -36,7 +41,7 @@ describe('decideGuestGate — Shell + pad surface', () => {
   test('vite dev-server module paths are allowed GET-only (the pad cannot boot without them)', () => {
     // /shared/* is a real import prefix of the pad app (chat-store.ts, dock-messages.ts) —
     // its 401 broke the whole module graph for guests in prod (2026-07-16).
-    for (const p of ['/src/App.tsx', '/shared/chat-store.ts', '/@vite/client', '/@fs/x', '/@id/y', '/node_modules/react/index.js', '/@react-refresh']) {
+    for (const p of ['/src/App.tsx', '/shared/chat-store.ts', '/@vite/client', '/@fs/x/node_modules/y/index.js', '/@id/y', '/node_modules/react/index.js', '/@react-refresh']) {
       expect(allow(p)).toBe(true);
       expect(allow(p, 'POST')).toBe(false);
     }
@@ -224,6 +229,68 @@ describe('decideGuestGate — chat (#220 slice 6)', () => {
   test('config/fork stay denied even on a guestChat link (server-owned ChatMeta is not guest surface)', () => {
     expect(allowFor(chatty, '/api/chat/c1/config', 'POST', 'cv_g')).toBe(false);
     expect(allowFor(chatty, '/api/chat/c1/fork', 'POST', 'cv_g')).toBe(false);
+  });
+});
+
+// The module surface a guest's browser may read (`shared/component-module-paths.ts`, the one
+// list the pad's own frame host answers from). The pad is served by the vite dev server, so a
+// guest needs the pad's own modules; what it must NOT reach is another canvas's component
+// source, which lives in the same directory tree, under every spelling vite accepts.
+describe('decideGuestGate: vite module paths are the component allowlist, not a free pass', () => {
+  const OTHER = 'cv_other';
+
+  test("another canvas's component source is denied, under every spelling", () => {
+    for (const p of [
+      `/src/canvas-${OTHER}/components/Secret.tsx`,
+      `/src/canvas-${OTHER}/components/Secret.tsx?r=1&n=2`,
+      `/src/canvas-${OTHER}/components/Secret`,
+      `/src/canvas-${OTHER}/components/rows.json`,
+      `/src/canvas-${OTHER}/components/rows.json?import`,
+      `/@fs/app/packages/canvas/src/canvas-${OTHER}/components/Secret.tsx`,
+      `/@fs//app/packages/canvas/src/canvas-${OTHER}/components/Secret.tsx`,
+      `/src/canvas-%63v_other/components/Secret.tsx`,
+      `/src/canvas-cv_g/../canvas-${OTHER}/components/Secret.tsx`,
+      `/src/CANVAS-${OTHER}/components/Secret.tsx`,
+      `/src\\canvas-${OTHER}\\components\\Secret.tsx`,
+      `/src/canvas-${OTHER}/`,
+      `/src/canvas-${OTHER}/anything.ts`,
+      `/src/canvas-default/components/Secret.tsx`,
+    ]) {
+      expect([p, allowUrl(p)]).toEqual([p, false]);
+    }
+  });
+
+  test("the guest's own canvas tier, the shared library for it, the platform tier and the pad's modules are allowed", () => {
+    for (const p of [
+      '/src/canvas-cv_g/components/Card.tsx',
+      '/src/canvas-cv_g/components/Card.tsx?r=3&n=1',
+      '/src/canvas-cv_g/components/rows.json?import',
+      '/shared/components/Roadmap.tsx?r=1&n=1&c=cv_g',
+      '/shared/components/Roadmap.tsx',
+      '/src/canvas-components/MarkdownCard.tsx?r=1&n=1',
+      '/src/App.tsx',
+      '/src/component-frame/runtime.tsx',
+      '/shared/chat-store.ts',
+      '/node_modules/.vite/deps/react.js?v=abc',
+      '/@fs/app/node_modules/.bun/vite@6/node_modules/vite/dist/client/env.mjs',
+    ]) {
+      expect([p, allowUrl(p)]).toEqual([p, true]);
+    }
+  });
+
+  test("the shared library is asked for BY a canvas: one that names another is denied", () => {
+    expect(allowUrl(`/shared/components/Roadmap.tsx?c=${OTHER}`)).toBe(false);
+    expect(allowUrl("/shared/components/Roadmap.tsx?c=cv_g&c=cv_other")).toBe(false);
+  });
+
+  test('a module path outside the dev server paths, or a write to one, is still denied', () => {
+    expect(allow('/@fs/etc/passwd')).toBe(false);
+    expect(allow('/@fs/app/packages/canvas/server/bridge.ts')).toBe(false);
+    expect(allow('/src/canvas-cv_g/components/Card.tsx', 'PUT')).toBe(false);
+  });
+
+  test('the guest gate reads no query it was not given: a path with none is judged on the path', () => {
+    expect(decideGuestGate({ pathname: '/shared/components/Roadmap.tsx', method: 'GET', canvas: null }, guest, nothing).decision).toBe('allow');
   });
 });
 

@@ -30,6 +30,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameS
 import { fileURLToPath } from 'node:url';
 import { assertDataFileName, assertDataFileSource, COMPONENT_NAME_RE } from '../shared/bridge-wire.ts';
 import { leadingComment } from '../shared/component-description.ts';
+import { CANVAS_ID_RE } from '../shared/component-module-paths.ts';
 import { describeOutsideAuthor } from '../shared/guest-author.ts';
 import type { ComponentCatalogEntry, ComponentTier, ComponentVersion } from '../shared/platform-rpc.ts';
 import type { PlatformRpc } from './platform-rpc-client.ts';
@@ -42,7 +43,7 @@ const SHARED_DIR = fileURLToPath(new URL('../shared/components/', import.meta.ur
 // no tool ever writes here; editing a base module shadows it into the canvas own dir.
 const BASE_DIR = `${SRC}canvas-components/`;
 const NAME = COMPONENT_NAME_RE;
-const CANVAS_ID = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+const CANVAS_ID = CANVAS_ID_RE;
 
 /** The own component dir for a canvas — uniform for every canvas, default included
  * (ADR-0014: `src/canvas-components/` is the read-only platform tier, not default's own dir). */

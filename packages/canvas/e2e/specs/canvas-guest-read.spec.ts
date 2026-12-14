@@ -14,8 +14,13 @@
  * The pad is selected by PATH — a `?canvas=` URL silently lands on `default`. Here the
  * guest never picks a path at all: the link's own canvas is what the pad opens.
  */
+import type { Page } from '@playwright/test';
+
 import { expect, test } from '../fixtures/test.ts';
 import { OWNER_STATE } from '../fixtures/test.ts';
+
+/** The shared component renders in its own sandboxed frame, not in the page. */
+const card = (page: Page) => page.frameLocator('iframe[data-component-frame="GithubRepoCard"]');
 
 const shapeId = () => `shape:${crypto.randomUUID()}`;
 
@@ -61,7 +66,7 @@ test('a guest link renders the shared component and follows a member edit — an
   // The component-scoped surface: this ONE component, fullscreen. No tldraw canvas.
   await expect(guest.locator('.component-fullscreen-title')).toHaveText('GithubRepoCard', { timeout: 30_000 });
   await expect(guest.locator('.tl-canvas')).toHaveCount(0);
-  await expect(guest.getByText(before)).toBeVisible({ timeout: 30_000 });
+  await expect(card(guest).getByText(before)).toBeVisible({ timeout: 30_000 });
 
   // The member edits the shape in the room; the guest's page follows, live.
   const after = `zabaca/after-${Date.now()}`;
@@ -69,7 +74,7 @@ test('a guest link renders the shared component and follows a member edit — an
     data: { op: 'upsert', shapes: [component(id, after)] },
   });
   expect(edited.ok()).toBeTruthy();
-  await expect(guest.getByText(after)).toBeVisible({ timeout: 30_000 });
+  await expect(card(guest).getByText(after)).toBeVisible({ timeout: 30_000 });
 
   // The guest cannot write. Asserted with the guest's OWN cookie, from their page:
   // the room's mutate door has no member session to authorize.

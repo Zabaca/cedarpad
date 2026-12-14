@@ -319,7 +319,7 @@ export default {
         const live = await getActiveShareLink(createDbForWorker(env as unknown as Bindings), guest.linkId);
         if (live && live.canvasId === guest.canvasId) {
           const caps = guestCapabilities({ ...live, shapeId: live.shapeId ?? guest.shapeId });
-          const guestGate = decideGuestGate({ pathname: url.pathname, method: request.method, canvas }, guest, caps);
+          const guestGate = decideGuestGate({ pathname: url.pathname, search: url.search, method: request.method, canvas }, guest, caps);
           if (isGuestProbe || guestHuddleMatch || guestGate.decision === 'allow') {
             if (isGuestProbe) {
               return Response.json({
@@ -724,6 +724,15 @@ export default {
     // workspace's container (the next request boots fresh) and `/__bootlog` reports its last
     // boot. The CanvasContainer DO answers both itself, without booting anything.
     if (url.pathname === '/__recycle' || url.pathname === '/__bootlog') {
+      // `/__recycle` is a GET that destroys the container, and a SameSite=Lax cookie rides a
+      // top-level GET from anywhere. So a request the browser itself says another site started
+      // (a link or window a page opened, a component frame's) is refused: only one typed or
+      // bookmarked (`sec-fetch-site: none`), the same site's own, or one from a client that sends
+      // no such header (curl) is served.
+      const site = request.headers.get('sec-fetch-site');
+      if (url.pathname === '/__recycle' && site !== null && site !== 'none' && site !== 'same-origin') {
+        return new Response('refused: not started from this page', { status: 403 });
+      }
       return serveCanvasContainer(request, env, coords);
     }
 

@@ -488,8 +488,9 @@ A `CanvasShape` is one of:
   dragging the shape. `Kanban.tsx` is the worked example (a ticket board: add /
   move / edit / delete cards, all persisted via `setData`).
 - **Components know who is looking (`currentUser`, #211)**: every instance also
-  receives `currentUser` (`{id, name?, email?, color, kind: 'user'|'guest'}`) and
-  `setDisplayName(name)`. One identity source (`src/identity.ts`): the Better Auth
+  receives `currentUser` (`{id, name?, color, kind: 'user'|'guest'}`, no email: a card is
+  untrusted code in a frame, see "Component frame" below, so it is told a name and a stable id,
+  never an address) and `setDisplayName(name)`. One identity source (`src/identity.ts`): the Better Auth
   session (`/api/auth/get-session`) when logged in — name falls back to the email
   local-part — else a stable per-browser guest (`guest_<uuid>` + derived color in
   `localStorage`), degrading to guest when the endpoint is absent (local dev).
@@ -501,7 +502,10 @@ A `CanvasShape` is one of:
   at send time by `resolveReplyTarget` (`src/reply-target.ts`): the linked chat is
   authoritative, else the focused card, else it refuses rather than posting to a stale or
   wrong chat. The message rides the same `/api/chat/<id>/send` route the card uses, so the
-  reply streams back into that card. `activeChatId` (`src/agent-link.ts`) now tracks only
+  reply streams back into that card. It is forwarded only for a real click or key press in
+  the card (the page checks transient user activation and that the frame holds focus), at most
+  one a second, and arrives prefixed `[from component <Module>]` so the agent can tell a card's
+  words from the member's; a Component that calls it on mount is told no. `activeChatId` (`src/agent-link.ts`) now tracks only
   the *focused* card — the fork anchor and that fallback — never the reply target itself.
 - **Live presence (#212, moved onto sync by #293)**: **both** transport and rendering
   are tldraw's now. `useSync` takes a `users: TLUserStore` built from our identity
@@ -635,15 +639,54 @@ The round-trip:
 2. `place_component({ module, x, y, w?, h?, data? })` creates a `component` shape
    referencing the module + props + a `rev` token. `set_component_data(id, data)`
    updates just the props.
-3. The browser's `ComponentShapeUtil` (`src/ComponentShape.tsx`) renders the shape
-   via `loadComponent(module, rev)` (`src/component-loader.ts`), which
-   **dynamic-imports** the module (own dir → `@shared` → platform base). **vite** is
-   the compiler — it transpiles the file on request and resolves all its imports
-   (react, other components, mermaid, data files) exactly like any app module.
+3. The browser's `ComponentShapeUtil` (`src/ComponentShape.tsx`) renders the shape in its
+   **component frame** (below), where `loadComponent(module, rev)`
+   (`src/component-loader.ts`) **imports** the module (own dir → `@shared` → platform
+   base) through the page's module allowlist. **vite** is the compiler: it transpiles
+   the file on request and resolves all its imports (react, other components, mermaid,
+   data files) exactly like any app module.
 4. Editing a file bumps `rev` on **every** placed component (`bumpAllComponents`,
-   via `nextComponentRev`), so the open canvas re-imports the recompiled modules
-   live. Reload-all (not just the edited module) is deliberate: a leaf edit must
-   reach the containers that import it; vite refreshes the transitive imports.
+   via `nextComponentRev`), so the open canvas makes each card's frame again with the
+   recompiled modules live. Reload-all (not just the edited module) is deliberate: a leaf
+   edit must reach the containers that import it, and a frame caches its imports by URL,
+   so a fresh frame is what picks the change up.
+
+### Component frame
+
+- **Component frame**, the sandboxed `<iframe sandbox="allow-scripts allow-forms
+  allow-popups" srcdoc>` a Component renders in (ADR-0019, `src/component-frame/`).
+  There is no `allow-same-origin`, so its origin is opaque: no cookies, no storage, no
+  reach into the pad's DOM, and no session on any request it makes. Everything a card's code
+  can ask of the app crosses one postMessage contract (`shared/component-frame-messages.ts`,
+  zod on both sides): the page sends `render {module, rev, canvasId, data, viewer,
+  unguarded}`; the frame sends `setData` (its own card's data only, size-capped, no shape
+  id to name), `sendToAgent`, `place` and `openLink` (only on a real click; a link opens in a new
+  tab only when it is a plain web link to another site, the frame having no `allow-popups`),
+  `setDisplayName`, `status`, `listComponents`, `gesture` (a press only on a click and inside the
+  card's box) and the snapshot reply. A page reads a message only from
+  that card's own frame window (`event.source`), and unknown or oversized ones are dropped.
+  _Avoid_: calling it a "sandbox" for the held-Component hold (that is a different, older
+  mechanism) or expecting a card to read the page (`window.parent.document`, cookies and
+  `localStorage` are the frame's own and empty).
+- **Module allowlist** (`shared/component-module-paths.ts`), the one list of what a frame's
+  `import` is answered: the canvas's own folder, the shared library named for it, the
+  platform tier, vite's pre-bundled dependencies and a few core files. The frame's imports
+  run through es-module-shims, whose `source` hook asks the page, which fetches with the
+  viewer's session for allowlisted paths only and answers 403 otherwise (`module-fetch.ts`).
+  The guest gate answers vite module paths from the same list. A new pad file a platform
+  component imports must be added to `CORE_MODULES`; the allowlist test walks the tree and
+  fails when one is missing.
+- **Gestures**: a drag on a card's background moves the card and ctrl+wheel zooms the board,
+  both tldraw's, but an event inside a frame never reaches the page. The frame forwards the
+  trusted ones it does not own (not a control, not a scrollbar) and the page dispatches them
+  to the editor (`component-frame/gestures.ts`). Fullscreen and guest views are `unguarded`:
+  no board, nothing to forward.
+- **`view_canvas` of a card**: the export draws a frame's content from a PNG the frame makes
+  of its own DOM (computed styles inlined, drawn to a canvas) and sends as pixels only; a
+  frame that does not answer in eight seconds exports as its box and module name.
+- Cost: each card is its own realm that loads React and its imports (measured headless:
+  about 16 MB and 40 ms more per light card, 43 MB and 120 ms with mermaid); tldraw mounts
+  only the shapes in view.
 
 - **Shared library (`@shared`, #55)**: besides its own dir, a canvas can `promote_component`
   a module into the workspace `shared/components/` dir (one live source; vite resolves the
@@ -694,11 +737,12 @@ The round-trip:
 
 > **Dependency on the dev server / security.** Because vite is the compiler, this
 > path is **dev-server-only** (a static `vite build` has no compiler for files
-> written after the build). Agent-written components run with full browser
-> capability once compiled in — same trust level as the agent's own shell access, on your
-> machine, in an isolated worktree. The agent's file access is scoped to the
-> components dir, but the code it writes is not sandboxed. Fine for a local POC;
-> revisit before any non-local exposure.
+> written after the build). Components render in the sandboxed component frame above:
+> their code has no session and no reach into the pad, and can ask the app only what the
+> message contract and the module allowlist let through. The frame is a browser-side
+> boundary only: the code still runs in the viewer's browser (CPU, memory, its own
+> `fetch` to the public internet, what it draws), and the dev server that compiles it is
+> still the same one that serves the pad, so what it may READ is the allowlist's job.
 
 ## Sync invariants (ADR-0019)
 
@@ -815,11 +859,13 @@ and reconnect/resume are the sync protocol's job now, not ours. What remains our
   merge conflict, not a delete; the per-session identity is what tells you what to remove.
 - **Held Component**: a Component whose CURRENT version was written by someone who is not a
   member: a guest (through `guest_edit_source`, or through the agent of their own conversation)
-  or the voice agent once a guest has been in its huddle. A Component is code the pad
-  imports into its own page, and a member's page carries the member's session, so a held
-  Component is kept out of it: the edge answers a member's request for the module with a
-  stand-in (`worker/held-components.ts`) and the member sees a placeholder that says who wrote
-  it, with one button. The edge asks the store AFTER the container has answered, because a
+  or the voice agent once a guest has been in its huddle. A Component is code that runs in a
+  member's browser; since ADR-0019 it runs in a sandboxed frame with no session, but a held
+  Component is still kept out of it until a member approves it (what a card can still show, and
+  do on a click, is the remaining risk): the edge answers a member's request for the module with
+  a stand-in (`worker/held-components.ts`, marked in an `x-held-component` header the page's
+  module fetcher reads, so the PAGE shows the placeholder card and the frame is never given the
+  stand-in) and the member sees a placeholder that says who wrote it, with one button. The edge asks the store AFTER the container has answered, because a
   write reaches the store before the container's disk. The server keeps out of it too:
   `call_component` imports nothing from a canvas's own library while that library holds one
   (`server/component-commands.ts`), and a held Component cannot be promoted. Guests are served
@@ -836,10 +882,12 @@ and reconnect/resume are the sync protocol's job now, not ours. What remains our
   answered at the edge from the store, to a member's own page only, as `text/plain` with
   `nosniff`, and the card shows it as text in a read-only block (never rendered or imported),
   with its size and the lines changed since the newest earlier version that ran for members.
-  **Approving is full trust, and the card says so:** an approved Component runs for every
-  member with that member's own access, exactly like one a member wrote, and code that runs
-  with a member's access can do what the member can, approving a later version included. So an
-  approval is of the author as much as of the text. An approval is of ONE version,
+  **What approving gives, and the card says so:** an approved Component runs for every member in
+  its sandboxed frame, exactly like one a member wrote: no access to the member's account, but it
+  can show anything and, on a click in the card, send a message into the chat or place a
+  component as that member. So an approval is of the author as much as of the text. (Before
+  ADR-0019 it ran in the pad's own page with the member's whole session and could approve its
+  later versions itself.) An approval is of ONE version,
   the one the member's page was shown the placeholder for (the stand-in carries its `rev` and
   the approval names it back): if the Component has changed since, nothing is approved, and a
   guest's edit after an approval is held again. Before the approval is recorded the container
@@ -848,8 +896,11 @@ and reconnect/resume are the sync protocol's job now, not ours. What remains our
   a guest has spoken in stays a guest's** (`ChatMeta.guest`): a member's send into it, a fork
   of it, or an agent's message to it starts a guest's turn, whose Components are held. A
   version from before authors carried these marks has no author and is not held. _Avoid_:
-  "sandboxed" (a held Component is not run at all for members; an approved one runs like any
-  other).
+  "sandboxed" for the hold (a held Component is not run at all for members; the frame is what an
+  approved one, and every other, runs in).
+- **The gate's vite-path allowance** is the PAD's source, not Components': a guest's browser is
+  sent another canvas's component files under no spelling (`/src/` or `/@fs/`, with or without
+  an extension, escaped or in another case), only through `shared/component-module-paths.ts`.
 - Known v1 gaps: the bridge's chat→canvas / guest-owned-chat maps are in-memory (a recycle
   locks guests out of their pre-recycle chats, fails closed); `guestChat` links carry no
   turn budget (revocation is the only cost brake).

@@ -1,22 +1,25 @@
 // The one custom tldraw shape behind file-based components. A `component` shape
 // references a real module the agent authored under src/canvas-components/ (by
-// name + props + rev), and this ShapeUtil dynamic-imports that vite-compiled
-// module and renders it. Editing the file + bumping rev re-imports it live.
+// name + props + rev), and this ShapeUtil renders it in a sandboxed frame
+// (`component-frame/`): the module's code never runs in this page, which carries the member's
+// session. Editing the file + bumping rev makes the card's frame again.
 
 import * as React from 'react';
 import { type Editor, type TLBaseShape } from 'tldraw';
 
-import { type AgentComponent, LOAD_ATTEMPTS, loadComponent } from './component-loader';
-import { activeCanvasId } from './active-canvas';
+import { dropUndefined, jsonBytes, MAX_MERGED_DATA_BYTES, type Viewer } from '../shared/component-frame-messages';
+import { activeCanvasId, withCanvasHeader } from './active-canvas';
+import { getActiveChat, postMessageToChat } from './agent-link';
 import { requestExpand } from './component-expand';
-import { HeldCard, heldInfoOf } from './held-component';
-import { setDisplayName, useCurrentUser } from './identity';
+import { ComponentFrame, type ComponentFrameHandlers, type Snapshotter } from './component-frame/ComponentFrame';
+import { dispatchGesture } from './component-frame/gestures';
+import { HeldCard, type HeldInfo } from './held-component';
+import { setDisplayName, useCurrentUser, viewerOf } from './identity';
 import { type EventGuards, InteractiveBoxShapeUtil } from './InteractiveBoxShapeUtil';
 import { isInteractiveControl } from './predicates';
+import { resolveReplyTarget } from './reply-target';
 import { componentShapeProps } from './shape-props';
 import { readPage } from './tldraw-bridge';
-import { resolveReplyTarget } from './reply-target';
-import { getActiveChat, postMessageToChat } from './agent-link';
 // ComponentStatus is the read bridge's concern too, so it lives in the model
 // (shapes.ts); pureFromTldrawShape lifts `meta.status` onto the model field there.
 import type { CanvasShape, ComponentStatus } from './shapes';
@@ -56,95 +59,7 @@ declare module '@tldraw/tlschema' {
   }
 }
 
-// The throw site is in the error's stack, not its message. Pull the first of OUR
-// source frames (vite serves them as `…/Thing.tsx?r=..:LINE:COL`), e.g.
-// `captureRig.tsx:73`, so the card names where it actually broke, not just the
-// generic hook message. Skip this file (the boundary) and react internals.
-function topAppFrame(stack?: string | null): string {
-  if (!stack) return '';
-  for (const line of stack.split('\n')) {
-    const m = line.match(/\/([\w.-]+\.tsx)(?:\?[^:]*)?:(\d+):\d+/);
-    if (m && m[1] !== 'ComponentShape.tsx') return `${m[1]}:${m[2]}`;
-  }
-  return '';
-}
-
-// "Cannot read properties of null (reading 'useX')" is the dispatcher-null shape:
-// some component threw earlier in this render pass and left React's hook dispatcher
-// null, so every component after it throws this too. Can't tell culprit from
-// collateral per-card (both look identical) — only render ORDER does, so point at
-// the console where the FIRST such line is the root cause.
-const isHookNullError = (msg: string) => /Cannot read propert.*of null \(reading 'use[A-Z]/.test(msg);
-
-/** Friendly red card shown when a component fails to load or render. Names the
- * module and the exact source frame the throw came from. */
-function ErrorCard({ module, message, where }: { module: string; message: string; where: string }) {
-  return (
-    <div
-      style={{
-        width: '100%',
-        height: '100%',
-        boxSizing: 'border-box',
-        padding: 12,
-        overflow: 'auto',
-        background: 'var(--surface)',
-        border: '1px solid var(--danger)',
-        borderRadius: 10,
-        color: 'var(--muted)',
-        font: '12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace',
-        whiteSpace: 'pre-wrap',
-      }}
-    >
-      <strong style={{ color: 'var(--danger)' }}>Component error · {module}</strong>
-      {where && (
-        <>
-          {'\n'}
-          <span style={{ color: 'var(--warning)' }}>at {where}</span>
-        </>
-      )}
-      {'\n'}
-      {message}
-      {isHookNullError(message) && (
-        <>
-          {'\n\n'}
-          <span style={{ color: 'var(--muted)', opacity: 0.8 }}>
-            Hook-dispatcher null. If several cards show this, the cause is the FIRST `[component error]` line in the
-            console (render order); the rest are collateral.
-          </span>
-        </>
-      )}
-    </div>
-  );
-}
-
-/** Catches render-time throws so one bad component never takes down the canvas. */
-class ComponentErrorBoundary extends React.Component<
-  { module: string; onRenderError?: (message: string, where: string) => void; children: React.ReactNode },
-  { error: Error | null; where: string }
-> {
-  state = { error: null as Error | null, where: '' };
-  static getDerivedStateFromError(error: Error) {
-    return { error, where: topAppFrame(error.stack) };
-  }
-  // Logged in render order: the FIRST line is the cascade's root cause. The source
-  // frame + React component stack localize it (this is what the message alone hid).
-  componentDidCatch(error: Error, info: React.ErrorInfo) {
-    const where = topAppFrame(error.stack);
-    console.error(`[component error] ${this.props.module}${where ? ` @ ${where}` : ''}: ${error.message}`, info.componentStack);
-    // Mirror the render failure onto the shape's status. The host owns the shape
-    // write (it holds editor + shapeId); the boundary only reports. Prefer the
-    // component-stack frame (it names the failing component) and fall back to the
-    // throw-stack frame when the env emits no source-located component stack.
-    this.props.onRenderError?.(error.message, topAppFrame(info.componentStack) || where);
-  }
-  render() {
-    if (this.state.error)
-      return <ErrorCard module={this.props.module} message={this.state.error.message} where={this.state.where} />;
-    return this.props.children;
-  }
-}
-
-/** Bump `rev` on every placed component, so each open pad imports its modules again. The
+/** Bump `rev` on every placed component, so each open pad makes its cards' frames again. The
  * client twin of `bumpAllComponents` (canvas-ops.ts), for the one reload a member starts
  * from the pad. Best-effort: the hosts with no document around them have nothing to bump. */
 function bumpComponentRevs(editor: Editor): void {
@@ -157,27 +72,66 @@ function bumpComponentRevs(editor: Editor): void {
   }
 }
 
-/** Loads `module@rev` and renders it with `data` as props; shows loading / errors.
- * Also injects `setData`, letting an interactive component persist its own state
- * by merging a patch into its shape's `data` (which then syncs + survives reload). */
+/** The frames showing each shape right now (a card, and the fullscreen overlay of the same one),
+ *  so the board export can ask one to draw itself. */
+const snapshotters = new Map<string, Set<React.MutableRefObject<Snapshotter | null>>>();
+
+/** What one board export may take from cards' frames in all: each picture is capped where the
+ *  frame's message is read, but a board of many hostile cards could still send a picture each.
+ *  Exports run a few seconds; the budget is per window of `EXPORT_WINDOW_MS`, and a card over it
+ *  is drawn as its box and module name. */
+export const EXPORT_PNG_BUDGET_CHARS = 12_000_000;
+const EXPORT_WINDOW_MS = 20_000;
+const exportSpent = { windowStart: 0, chars: 0 };
+
+/** A picture of what the card `shapeId` shows now, or null when no frame can give one (or the
+ *  export has taken what it may). */
+export async function takeSnapshot(shapeId: string, w: number, h: number, now: () => number = Date.now): Promise<string | null> {
+  if (now() - exportSpent.windowStart > EXPORT_WINDOW_MS) {
+    exportSpent.windowStart = now();
+    exportSpent.chars = 0;
+  }
+  for (const ref of snapshotters.get(shapeId) ?? []) {
+    if (exportSpent.chars >= EXPORT_PNG_BUDGET_CHARS) return null;
+    const png = await ref.current?.(w, h, 2);
+    if (png && exportSpent.chars + png.length <= EXPORT_PNG_BUDGET_CHARS) {
+      exportSpent.chars += png.length;
+      return png;
+    }
+  }
+  return null;
+}
+
+/** For tests: start the next export with its whole budget. */
+export function resetExportBudget(): void {
+  exportSpent.windowStart = 0;
+  exportSpent.chars = 0;
+}
+
+/** Placing beside the card: how far to its right. */
+const PLACE_GAP = 24;
+
+/** Renders `module@rev` in its frame with `data` as props; mirrors the load lifecycle onto the
+ * shape's status. The frame's requests (`setData`, `sendToAgent`, …) arrive here already
+ * validated (`component-frame/frame-host.ts`); this is where they meet the editor and the shape.
+ * `setData` lets an interactive component persist its own state by merging a patch into its
+ * shape's `data` (which then syncs + survives reload). */
 export function ComponentHost({
   shapeId,
   editor,
   module,
   data,
   rev,
-  load = (module, rev) => loadComponent(module, rev, activeCanvasId()),
   readShapes = () => readPage(editor),
   post = postMessageToChat,
   unguarded = false,
+  Frame = ComponentFrame,
 }: {
   shapeId: string;
   editor: Editor;
   module: string;
   data: Record<string, unknown>;
   rev: number;
-  /** The module loader. Defaults to the real vite dynamic-import loader; injected in tests. */
-  load?: (module: string, rev: number) => Promise<AgentComponent>;
   /** Reads all page shapes to resolve this component's reply target; injected in tests. */
   readShapes?: () => CanvasShape[];
   /** Posts a component's reply into a chat session; injected in tests. */
@@ -195,24 +149,29 @@ export function ComponentHost({
    * matching pointerup. Anything gesture-driven should offer itself only when this is true.
    */
   unguarded?: boolean;
+  /** The card's frame. Injected in tests, which stand in for the frame's messages. */
+  Frame?: React.ComponentType<React.ComponentProps<typeof ComponentFrame>>;
 }) {
-  const [Comp, setComp] = React.useState<AgentComponent | null>(null);
-  const [error, setError] = React.useState<string | null>(null);
   const currentUser = useCurrentUser();
-  // Attempts at loading THIS module@rev. Reset to the first attempt on every fresh
-  // load below; retries (a later slice) bump it so a `loading` status carries which try.
-  const attemptRef = React.useRef(0);
+  const canvasId = activeCanvasId();
+  // The version of THIS card the edge answered a stand-in for (a held Component), if it did, and
+  // the load it was for: a new revision is a new load, and what was held then says nothing now.
+  const loadKey = `${module}@${rev}`;
+  const [heldFor, setHeldFor] = React.useState<{ key: string; info: HeldInfo } | null>(null);
+  const held = heldFor?.key === loadKey ? heldFor.info : null;
 
   // Merge a patch into this shape's `data`. Reads the shape fresh each call so
   // rapid successive updates compose instead of clobbering a stale snapshot.
   // Keys whose value is `undefined` are dropped: `data` is validated as JSON, and an
   // undefined value makes that check throw — which blanks the whole tab, not just the card.
+  // A patch that would take the card's data past what the store can hold is refused whole.
   const setData = React.useCallback(
     (patch: Record<string, unknown>) => {
       const cur = editor.getShape(shapeId as never) as { type?: string; props?: { data?: Record<string, unknown> } } | undefined;
       if (!cur || cur.type !== 'component') return;
-      const defined = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
-      editor.updateShape({ id: shapeId as never, type: 'component', props: { data: { ...(cur.props?.data ?? {}), ...defined } } });
+      const merged = { ...(cur.props?.data ?? {}), ...dropUndefined(patch) };
+      if (jsonBytes(merged) > MAX_MERGED_DATA_BYTES) return;
+      editor.updateShape({ id: shapeId as never, type: 'component', props: { data: merged } });
     },
     [editor, shapeId],
   );
@@ -220,7 +179,8 @@ export function ComponentHost({
   // The component's reply capability: resolve WHICH chat this instance answers to (its
   // attached chat via the inbound arrow, else the focused chat) fresh at send time, then
   // post there. Injected so a component's button reaches the right chat instead of reaching
-  // into a global. Null target => surface, never POST to a dead/wrong chat.
+  // into a global. Null target => surface, never POST to a dead/wrong chat. The frame host has
+  // already refused a send that no person's click made, and prefixed it `[from component X]`.
   const sendToAgent = React.useCallback(
     async (message: string) => {
       const target = resolveReplyTarget(readShapes(), shapeId, getActiveChat() || undefined);
@@ -243,37 +203,63 @@ export function ComponentHost({
     [editor, shapeId],
   );
 
+  // The board export (`view_canvas`) finds this card's frame here.
+  const snapshotRef = React.useRef<Snapshotter | null>(null);
   React.useEffect(() => {
-    let alive = true;
-    attemptRef.current = 1;
-    setComp(null);
-    setError(null);
-    writeStatus({ phase: 'loading', attempt: attemptRef.current });
-    load(module, rev)
-      .then((C) => {
-        if (!alive) return;
-        setComp(() => C);
-        writeStatus({ phase: 'ready' });
-      })
-      .catch((e: Error) => {
-        if (!alive) return;
-        // The load rejected only after the loader exhausted its retry budget. Keep the
-        // per-host error state + ErrorCard untouched; mirror the failure onto status too.
-        setError(e.message);
-        writeStatus({ phase: 'load_error', message: e.message, attempts: LOAD_ATTEMPTS });
-      });
+    const refs = snapshotters.get(shapeId) ?? new Set();
+    refs.add(snapshotRef);
+    snapshotters.set(shapeId, refs);
     return () => {
-      alive = false;
+      const now = snapshotters.get(shapeId);
+      now?.delete(snapshotRef);
+      if (now?.size === 0) snapshotters.delete(shapeId);
     };
+  }, [shapeId]);
+
+  // A fresh frame is a fresh load: the card is `loading` until its frame says otherwise.
+  React.useEffect(() => {
+    writeStatus({ phase: 'loading', attempt: 1 });
     // writeStatus is stable (keyed on editor+shapeId); a fresh load is driven by module@rev.
   }, [module, rev]);
 
-  if (error) return <ErrorCard module={module} message={error} where="" />;
-  if (!Comp) return <div style={{ padding: 12, color: 'var(--muted)', font: '12px ui-sans-serif' }}>loading {module}…</div>;
-  // A held Component (src/held-component.tsx): the edge sent a stand-in, not the code. A
-  // member's approval reloads every placed instance for everyone (the same blunt bump a
-  // write makes), then this page, because a module another one imports is cached by URL.
-  const held = heldInfoOf(Comp);
+  const handlers = React.useMemo<ComponentFrameHandlers>(
+    () => ({
+      setData,
+      sendToAgent,
+      setDisplayName,
+      // The frame reports `ready`, `load_error` and `render_error`; `loading` is written above.
+      status: (status) => writeStatus(status),
+      // Put another library component beside this card, as the member: the same POST the palette
+      // makes. The canvas's own rules answer (a guest's session is refused at the edge).
+      place: async (body) => {
+        const bounds = editor.getShapePageBounds?.(shapeId as never);
+        if (!bounds) throw new Error('this card cannot place components here');
+        const res = await fetch('/api/components/place', {
+          method: 'POST',
+          headers: withCanvasHeader({ 'content-type': 'application/json' }),
+          body: JSON.stringify({ ...body, x: bounds.maxX + PLACE_GAP, y: bounds.minY, page: editor.getCurrentPageId?.() }),
+        });
+        if (!res.ok) throw new Error(`place failed (${res.status})`);
+      },
+      listComponents: async () => {
+        const res = await fetch('/api/components', { headers: withCanvasHeader() });
+        if (!res.ok) throw new Error(`list failed (${res.status})`);
+        const { components } = (await res.json()) as { components: string[] };
+        return components;
+      },
+      gesture: (g, frame) => dispatchGesture(editor, frame, g),
+      held: (info) => {
+        setHeldFor({ key: loadKey, info });
+        writeStatus({ phase: 'ready' });
+      },
+    }),
+    [setData, sendToAgent, writeStatus, editor, shapeId, loadKey],
+  );
+
+  // A held Component (src/held-component.tsx): the edge sent a stand-in, not the code, and the
+  // frame was never given it. A member's approval reloads every placed instance for everyone
+  // (the same blunt bump a write makes), then this page, because a module another one imports
+  // is cached by URL.
   if (held) {
     return (
       <HeldCard
@@ -286,17 +272,16 @@ export function ComponentHost({
     );
   }
   return (
-    <ComponentErrorBoundary
-      key={`${module}@${rev}`}
+    <Frame
       module={module}
-      onRenderError={(message, where) => writeStatus({ phase: 'render_error', message, where })}
-    >
-      <div style={{ width: '100%', height: '100%', overflow: 'auto' }}>
-        {/* #211: identity rides alongside data/setData. `currentUser` is null until
-            resolved; `setDisplayName` is the ask-once guest naming (no-op for users). */}
-        <Comp {...data} setData={setData} sendToAgent={sendToAgent} currentUser={currentUser ?? undefined} setDisplayName={setDisplayName} unguarded={unguarded} />
-      </div>
-    </ComponentErrorBoundary>
+      rev={rev}
+      canvasId={canvasId}
+      data={data}
+      viewer={viewerOf(currentUser) as Viewer | null}
+      unguarded={unguarded}
+      handlers={handlers}
+      snapshotRef={snapshotRef}
+    />
   );
 }
 
@@ -321,8 +306,33 @@ export class ComponentShapeUtil extends InteractiveBoxShapeUtil<
   // the board does not move under the cursor. The zoom gesture is no longer caught with it:
   // `InteractiveBoxShapeUtil` lets ctrl+wheel (and trackpad pinch) through ahead of this
   // predicate, so zooming no longer means finding a gap between cards first.
+  // The card's content is a frame now, so these predicates never see an event from inside it:
+  // the frame's own runtime applies the same rule (`isInteractiveControl`, the scrollbar) and
+  // sends the gestures the board owns (see component-frame/gestures.ts).
   override readonly guards: EventGuards = { pointer: isInteractiveControl, wheel: () => true };
   override containerStyle = { background: 'var(--surface)', boxShadow: 'var(--shadow-float), 0 0 0 1px var(--line)' };
+
+  // What the board export draws for a card (`view_canvas`, the agent's eyes). A card's content is
+  // in a frame the page cannot draw from outside, so the frame draws itself and sends pixels
+  // (`frame-runtime.tsx` "a picture of the card"). A frame that is not up, or does not answer in
+  // time, leaves the card's box and its module name, which is what the agent can still act on.
+  override async toSvg(shape: ComponentShapeTl) {
+    const { w, h, module } = shape.props;
+    const png = await takeSnapshot(shape.id, w, h);
+    const surface = getComputedStyle(document.documentElement).getPropertyValue('--surface').trim() || '#1a1a1a';
+    return (
+      <g>
+        <rect width={w} height={h} rx={this.cornerRadius} fill={surface} />
+        {png ? (
+          <image href={png} width={w} height={h} />
+        ) : (
+          <text x={12} y={24} fill="#888" fontSize={14} fontFamily="sans-serif">
+            {module}
+          </text>
+        )}
+      </g>
+    );
+  }
 
   protected override renderContent(shape: ComponentShapeTl) {
     return (

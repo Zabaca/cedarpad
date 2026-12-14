@@ -1,4 +1,5 @@
 import { BRIDGE_ROUTES } from '../shared/bridge-wire.ts';
+import { guestMayFetchModule } from '../shared/component-module-paths.ts';
 import type { GuestCapabilities } from '../shared/guest-capabilities.ts';
 import type { GuestSession } from './guest-session.ts';
 
@@ -7,10 +8,14 @@ import type { GuestSession } from './guest-session.ts';
 // explicitly allows, scoped to the link's canvas. Every new edge or bridge route is
 // guest-denied until deliberately listed here; guest-gate.test.ts is the spec.
 //
-// Accepted consequence (ADR-0015): allowing the vite module paths exposes the app's
+// Accepted consequence (ADR-0015): allowing the vite module paths exposes the PAD's own
 // source to a guest — the pad IS served by the vite dev server, so it cannot boot
 // without them. That is a scoped relaxation of PRD #42's pre-auth-disclosure goal:
-// post-capability (a member minted the link), never anonymous.
+// post-capability (a member minted the link), never anonymous. It does NOT extend to
+// Components' source: another canvas's component files sit in the same tree, and the gate
+// answers a guest for them only through `shared/component-module-paths.ts`, the one list the
+// pad's component frames are answered from too (this canvas's folder, the shared library named
+// for it, the platform tier and the dependencies). `/@fs/` reaches packages only.
 
 export type GuestGate = { decision: 'allow' } | { decision: 'deny' };
 
@@ -19,12 +24,16 @@ export type GuestGate = { decision: 'allow' } | { decision: 'deny' };
  * contract). Null when the request names no canvas. */
 export interface GuestRequest {
   pathname: string;
+  /** The URL's query (`?c=…`), for the one module path whose answer depends on it. */
+  search?: string;
   method: string;
   canvas: string | null;
 }
 
 /** GET-only vite dev-server surface — the pad's own modules. /shared/ is the pad app's
- * second import root (shared/chat-store.ts etc.) — omitting it 401'd the module graph. */
+ * second import root (shared/chat-store.ts etc.), omitting it 401'd the module graph.
+ * A prefix is only the first test: `guestMayFetchModule` decides which paths under it a guest
+ * is sent, because Components' source lives in the same tree (see below). */
 const VITE_PREFIXES = ['/src/', '/shared/', '/@vite/', '/@fs/', '/@id/', '/node_modules/'];
 
 /** Bridge API ops a guest may use, ALWAYS scoped to the link's canvas via the request's
@@ -73,9 +82,12 @@ export function decideGuestGate(req: GuestRequest, guest: GuestSession, caps: Gu
   // The guest's own pad — exact canvas + workspace, nothing else.
   if (pathname === `/w/${guest.workspaceId}/canvas/${guest.canvasId}/pad`) return allow;
 
-  // Vite module surface, GET-only.
+  // Vite module surface, GET-only. The pad's own modules are the guest's to read; another
+  // canvas's component source is not, whichever way the path is spelled, and `/@fs/` reaches
+  // only packages (`shared/component-module-paths.ts`, the list the pad's frame host answers
+  // from). This used to be the prefix alone, which served any canvas's private source.
   if (method === 'GET' && (VITE_PREFIXES.some((p) => pathname.startsWith(p)) || pathname === '/@react-refresh')) {
-    return allow;
+    return guestMayFetchModule(pathname, req.search ?? '', guest.canvasId) ? allow : deny;
   }
 
   // Chat surface (#220 slice 6). The shared SSE stream carries EVERY chat and an

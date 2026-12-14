@@ -6,6 +6,9 @@
  * inside a CSS-transformed, user-resizable shape whose host injects props and whose pointer
  * guards decide what reaches it. This is the hop those miss.
  *
+ * The component renders in its own sandboxed frame (`component-frame/`), so the spec looks
+ * inside that frame, not at the page.
+ *
  * Every layer is the real one — real edge gate, real bridge `place_component`, real
  * Durable-Object room, real signed-in browser, real vite-compiled component.
  *
@@ -55,13 +58,14 @@ test('a placed ChartCard draws a real chart inside its shape', async ({ page, ow
   expect(placed.ok()).toBeTruthy();
 
   // The chart itself, not merely the card: vega renders marks into an SVG inside the shape.
-  const chart = page.locator('.tl-shape svg').first();
+  const card = page.frameLocator('iframe[data-component-frame="ChartCard"]');
+  const chart = card.locator('svg').first();
   await expect(chart).toBeVisible({ timeout: 30_000 });
-  await expect(page.locator('.tl-shape svg path').first()).toBeVisible();
+  await expect(card.locator('svg path').first()).toBeVisible();
 
   // Flint derived the chrome the agent never wrote — a legend from `group`, axis labels
   // from the data. Their absence is exactly the silent-wrong render the guard exists for.
-  const shape = page.locator('.tl-shape', { hasText: 'Revenue by quarter' }).first();
+  const shape = card.locator('body');
   for (const label of ['North', 'South', 'West', 'Q1', 'Q2']) {
     await expect(shape).toContainText(label);
   }
@@ -95,7 +99,7 @@ test('an undeclared channel is reported instead of silently drawn', async ({ pag
   });
   expect(placed.ok()).toBeTruthy();
 
-  const shape = page.locator('.tl-shape', { hasText: 'Wrong channel' }).first();
+  const shape = page.frameLocator('iframe[data-component-frame="ChartCard"]').locator('body');
   await expect(shape).toContainText('has no "color" channel', { timeout: 30_000 });
   await expect(shape).toContainText('group');
 });

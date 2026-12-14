@@ -16,7 +16,6 @@
 
 import { Component, useEffect, useState, type ComponentType, type ReactNode } from 'react';
 
-import { activeCanvasId } from '../active-canvas';
 import { loadComponent } from '../component-loader';
 
 type Variant = {
@@ -32,12 +31,14 @@ type User = { id: string; name?: string };
 
 const voteKey = (userId: string) => `vote_${userId}`;
 
-/** Live-embed one library component, resolved exactly like a placed instance. */
+/** Live-embed one library component, resolved exactly like a placed instance. It loads inside
+ *  this card's own frame, through the same module list as the board itself (no canvas named:
+ *  the frame's own canvas is the default), and a variant has no `setData` of its own. */
 function EmbeddedVariant({ module, data }: { module: string; data: Record<string, unknown> }) {
   const [state, setState] = useState<{ Comp?: ComponentType<Record<string, unknown>>; error?: string }>({});
   useEffect(() => {
     let alive = true;
-    loadComponent(module, 0, activeCanvasId())
+    loadComponent(module, 0)
       .then((Comp) => alive && setState({ Comp }))
       .catch((e) => alive && setState({ error: (e as Error).message }));
     return () => {

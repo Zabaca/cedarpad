@@ -40,6 +40,7 @@
     "aws4fetch": "^1.0.20",
     "better-auth": "^1.6.0",
     "drizzle-orm": "^0.38.3",
+    "es-module-shims": "^2.8.4",
     "flint-chart": "^0.4.1",
     "hono": "^4.6.20",
     "livekit-client": "^2.20.1",

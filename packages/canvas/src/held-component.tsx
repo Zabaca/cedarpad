@@ -142,9 +142,10 @@ function HeldCode({ code, changes, onlyChanges }: { code: HeldSource; changes: D
 }
 
 /** What approving is, said once, next to the button: the whole of the trust it gives. An
- *  approved Component is not confined to this canvas or to this version. */
+ *  approved Component runs in a sandboxed frame (`src/component-frame/`): it has no session and
+ *  no reach into this page, so what it can do as a member is what the page lets a click do. */
 export const APPROVE_MEANS =
-  'Approving runs this code for every member who opens the canvas, with that member\'s own access to cedarpad, and code a member has approved can approve its later versions by itself. Approve only code from someone you trust.';
+  'Approving runs this code on this canvas for every member who opens it, in a sandbox that has no access to your cedarpad account. It can still show anything in its card, and when you click in the card it can send a message into the chat or add a component to the canvas as you, and it can offer links that open in a new tab. Approve only code from someone you trust.';
 
 /** The placeholder for a placed instance: who wrote it, what approving means, the code to
  *  read first, one button. */
