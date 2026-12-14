@@ -70,6 +70,16 @@ export const CANVAS_VIEWER_HEADER = 'x-canvas-viewer';
  * author rather than a fixed one.
  */
 export const CANVAS_AUTHOR_HEADER = 'x-canvas-author';
+/**
+ * The canvas a chat send runs on has, or has had, a share link that lets a guest put text in
+ * front of an agent: one that grants interact, edit, edit-source or chat, live or revoked
+ * (a revoked link leaves what its guests wrote). Stamped `1` by the edge on a member's chat
+ * send and on nothing else; a client's copy is stripped first, a guest's included, so only the
+ * edge ever says it. The bridge reads it to taint the turn (`server/turn-permissions.ts`).
+ * It only ever narrows what a turn may do, so absence is the ordinary answer and a forged
+ * copy gains nothing.
+ */
+export const CANVAS_EXPOSED_HEADER = 'x-canvas-exposed';
 /** A send with no subscriber by design (the e2e suite), bypassing the subscribe-before-send guard. */
 export const HEADLESS_SEND_HEADER = 'x-headless-send';
 /** Huddles (ADR-0017): the canvas whose voice room the agent worker should join. */
@@ -204,6 +214,9 @@ export const CallComponentBody = z.object({
   command: z.string().min(1),
   args: z.record(z.unknown()).default({}),
 });
+/** The member's answer to a confirm card (`POST /api/chat/:id/confirm`): the card's id, and yes or no. */
+export const ConfirmBody = z.object({ id: z.string().min(1), allow: z.boolean() });
+export type ConfirmBody = z.infer<typeof ConfirmBody>;
 export const WriteComponentBody = z.object({ source: z.string().min(1) });
 /**
  * A CONTENT-anchored edit: `old_string` becomes `new_string`. The anchor must occur exactly

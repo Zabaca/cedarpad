@@ -13,8 +13,11 @@ import type { Persistable } from './persistable.ts';
 /** `mcp` is the per-chat opt-out of connected external MCP servers/tools (absent = all on).
  *  `guest`: a guest has spoken in this conversation, and this is their mark
  *  (`shared/guest-author.ts`). Every later turn in it is run as a guest's, whoever sends.
+ *  `tainted`: a turn of this chat ran on a canvas exposed to guests, or was sent into by a tainted
+ *  turn, so its session may hold text a guest wrote (`server/turn-permissions.ts`). Like `guest` it
+ *  is never cleared: what the session read stays in it. A chat with `guest` is tainted too.
  *  `canvas`: the canvas the chat was last sent on, kept so the binding survives a recycle. */
-export type ChatMeta = { sessionId: string | null; model: string; effort: string; forkNext: boolean; mcp?: McpSelection; guest?: string; canvas?: string };
+export type ChatMeta = { sessionId: string | null; model: string; effort: string; forkNext: boolean; mcp?: McpSelection; guest?: string; tainted?: boolean; canvas?: string };
 
 const defaults = (): ChatMeta => ({ sessionId: null, model: DEFAULT_MODEL, effort: DEFAULT_EFFORT, forkNext: false });
 

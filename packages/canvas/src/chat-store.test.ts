@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, test } from 'bun:test';
 
 import { type ChatEvent, isChatFrame } from '../shared/chat-wire.ts';
 import type { ChatSnapshot } from '../shared/chat-store';
-import { __closeSharedStreamForTests, armFirstPrompt, ensureSession, forkSession, getSnapshot, interrupt, isSubscribed, openStream, routeChatFrame, send, setCanvasOverride, subscribe, takeFirstPrompt, toolDetail, toolNameOf, toolParts } from '../shared/chat-store';
+import { __closeSharedStreamForTests, answerConfirm, armFirstPrompt, ensureSession, forkSession, getSnapshot, interrupt, isSubscribed, openStream, routeChatFrame, send, setCanvasOverride, subscribe, takeFirstPrompt, toolDetail, toolNameOf, toolParts } from '../shared/chat-store';
 
 /** Serialize a wire frame the way the bridge does: a ChatEvent tagged with its chatId. */
 const frame = (chatId: string, ev: ChatEvent): string => JSON.stringify({ chatId, ...ev });
@@ -201,6 +201,90 @@ describe('forkSession (server-driven)', () => {
         ['user', 'hi'],
         ['agent', 'yo'],
       ]);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+});
+
+// A tainted turn's outward tool waits on a card in the chat (server/confirm-broker.ts). The card
+// arrives as a `confirm` frame without a decision and closes in place when one with a decision
+// arrives; answering posts to /confirm and never closes the card itself.
+describe('confirm cards', () => {
+  const card = { kind: 'confirm', id: 'c1', tool: 'mcp__canvas__write_skill', summary: 'Save the workspace skill "x"', detail: '{"name":"x"}' } as const satisfies ChatEvent;
+  const cards = (chatId: string) => getSnapshot(chatId).items.filter((it) => it.kind === 'confirm');
+
+  test('a card is put in the transcript and the chat says it is waiting for the member', () => {
+    ensureSession('chat_confirm_1');
+    routeChatFrame(frame('chat_confirm_1', { kind: 'init', sessionId: 's' }));
+    routeChatFrame(frame('chat_confirm_1', card));
+    expect(cards('chat_confirm_1')).toMatchObject([{ confirmId: 'c1', tool: 'mcp__canvas__write_skill', summary: 'Save the workspace skill "x"', detail: '{"name":"x"}' }]);
+    expect(cards('chat_confirm_1')[0]).not.toHaveProperty('decision');
+    expect(getSnapshot('chat_confirm_1').status).toBe('waiting for you');
+  });
+
+  test('the same card twice (a replay after the stream) is one card', () => {
+    ensureSession('chat_confirm_2');
+    routeChatFrame(frame('chat_confirm_2', card));
+    routeChatFrame(frame('chat_confirm_2', card));
+    expect(cards('chat_confirm_2')).toHaveLength(1);
+  });
+
+  test('the settled frame closes the card in place with its decision, and the turn goes on working', () => {
+    ensureSession('chat_confirm_3');
+    routeChatFrame(frame('chat_confirm_3', { kind: 'init', sessionId: 's' }));
+    routeChatFrame(frame('chat_confirm_3', card));
+    routeChatFrame(frame('chat_confirm_3', { ...card, decision: 'timeout' }));
+    expect(cards('chat_confirm_3')).toMatchObject([{ confirmId: 'c1', decision: 'timeout' }]);
+    expect(cards('chat_confirm_3')).toHaveLength(1);
+    expect(getSnapshot('chat_confirm_3').status).not.toBe('waiting for you');
+  });
+
+  test('a settle for a card this tab never saw adds nothing', () => {
+    ensureSession('chat_confirm_4');
+    routeChatFrame(frame('chat_confirm_4', { ...card, decision: 'deny' }));
+    expect(cards('chat_confirm_4')).toEqual([]);
+  });
+
+  test('answering POSTs {id, allow} to /confirm and leaves the card open until the server settles it', async () => {
+    const realFetch = globalThis.fetch;
+    const calls: Array<{ url: string; body?: string }> = [];
+    globalThis.fetch = (async (url: unknown, init?: { body?: string }) => (calls.push({ url: String(url), body: init?.body }), new Response('{"ok":true}'))) as typeof fetch;
+    try {
+      ensureSession('chat_confirm_5');
+      routeChatFrame(frame('chat_confirm_5', card));
+      await answerConfirm('chat_confirm_5', 'c1', true);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.url).toBe('/api/chat/chat_confirm_5/confirm');
+      expect(JSON.parse(calls[0]!.body!)).toEqual({ id: 'c1', allow: true });
+      expect(cards('chat_confirm_5')[0]).not.toHaveProperty('decision');
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  test('a refusal is said on the card: another member is told only the starter can answer', async () => {
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url: unknown) => new Response('{}', { status: 403 })) as typeof fetch;
+    try {
+      ensureSession('chat_confirm_6');
+      routeChatFrame(frame('chat_confirm_6', card));
+      await answerConfirm('chat_confirm_6', 'c1', true);
+      expect(cards('chat_confirm_6')[0]).toMatchObject({ note: 'Only the member who started this turn can answer.' });
+      expect(cards('chat_confirm_6')[0]).not.toHaveProperty('decision');
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+
+  test('a card still waiting when a tab opens comes with the transcript', async () => {
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: unknown) =>
+      String(url).endsWith('/transcript') ? new Response(JSON.stringify({ config: {}, events: [], busy: true, confirms: [card] })) : new Response('{"ok":true}')) as typeof fetch;
+    try {
+      forkSession('chat_confirm_parent', 'chat_confirm_7');
+      await new Promise((r) => setTimeout(r, 0));
+      expect(cards('chat_confirm_7')).toMatchObject([{ confirmId: 'c1' }]);
     } finally {
       globalThis.fetch = realFetch;
     }

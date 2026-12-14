@@ -25,6 +25,7 @@ let servedMcpTokenHeaders: Array<string | null> = [];
 let servedGuestCanvasHeaders: Array<string | null> = [];
 let servedViewerHeaders: Array<string | null> = [];
 let servedAuthorHeaders: Array<string | null> = [];
+let servedExposedHeaders: Array<string | null> = [];
 let servedAllowedHeaders: Array<string | null> = [];
 let servedHiddenHeaders: Array<string | null> = [];
 let servedPassive: boolean[] = [];
@@ -42,6 +43,7 @@ mock.module('./sandbox-runtime.ts', () => ({
     servedGuestCanvasHeaders.push(req.headers.get('x-guest-canvas'));
     servedViewerHeaders.push(req.headers.get('x-canvas-viewer'));
     servedAuthorHeaders.push(req.headers.get('x-canvas-author'));
+    servedExposedHeaders.push(req.headers.get('x-canvas-exposed'));
     servedAllowedHeaders.push(req.headers.get('x-canvas-allowed'));
     servedHiddenHeaders.push(req.headers.get('x-canvas-hidden'));
     return new Response('pad-html');
@@ -101,12 +103,23 @@ afterAll(() => {
 const realGetActiveShareLink = realShareLinks.getActiveShareLink;
 let shareLinkRow: { id: string; canvasId: string } | null = null;
 let getActiveShareLinkImpl: typeof realGetActiveShareLink = () => Promise.resolve(shareLinkRow as never);
+// The exposed-canvas lookup (the edge stamps x-canvas-exposed from it) is swappable the same
+// way; its own query is tested against a real DB in share-links.test.ts (web-poc).
+const realCanvasIsExposed = realShareLinks.canvasIsExposed;
+let exposedCanvases = new Set<string>();
+let exposedAsked: string[] = [];
+let canvasIsExposedImpl: typeof realCanvasIsExposed = (_db, canvasId) => {
+  exposedAsked.push(canvasId);
+  return Promise.resolve(exposedCanvases.has(canvasId));
+};
 mock.module('../web-poc/lib/db/queries/share-links.ts', () => ({
   ...realShareLinks,
   getActiveShareLink: (...args: Parameters<typeof realGetActiveShareLink>) => getActiveShareLinkImpl(...args),
+  canvasIsExposed: (...args: Parameters<typeof realCanvasIsExposed>) => canvasIsExposedImpl(...args),
 }));
 afterAll(() => {
   getActiveShareLinkImpl = realGetActiveShareLink;
+  canvasIsExposedImpl = realCanvasIsExposed;
 });
 // ADR-0013 train 2 (#176): the chat-send fallthrough reads a workspace's connected
 // external-MCP tokens before attaching them to a chat send —
@@ -909,6 +922,80 @@ describe('the edge owns x-canvas-author', () => {
       env,
     );
     expect(servedAuthorHeaders).toEqual([null]);
+  });
+});
+
+// x-canvas-exposed tells the bridge that a send's canvas has (or had) a share link letting a guest
+// write text the agent will read, so the turn is tainted (confirms outward tools). The edge is its
+// only writer: stamped on a chat send for such a canvas, and a client-sent value never survives.
+// Whether the link is live is not asked: the lookup (canvasIsExposed) counts a revoked one, and
+// its own test (web-poc share-links.test.ts) pins that against a real DB.
+describe('the edge owns x-canvas-exposed', () => {
+  beforeEach(() => {
+    workspaceRecord = { id: 'default' };
+    canvasRecord = { workspaceId: 'default', visibility: 'workspace', createdBy: 'u_1' } as never;
+    exposedCanvases = new Set();
+    exposedAsked = [];
+    servedExposedHeaders = [];
+  });
+  afterAll(() => {
+    exposedCanvases = new Set();
+    canvasRecord = null;
+  });
+
+  const send = (headers: Record<string, string> = {}) =>
+    worker.fetch(new Request('https://app.cedarpad.com/api/chat/chat_1/send', { method: 'POST', headers }), env);
+
+  test('a send on a canvas with a share link is stamped, and the lookup is for the canvas the send names', async () => {
+    exposedCanvases = new Set(['cv_shared']);
+    await send({ 'x-canvas-id': 'cv_shared' });
+    expect(servedExposedHeaders).toEqual(['1']);
+    expect(exposedAsked).toEqual(['cv_shared']);
+  });
+
+  test('a send on a canvas with no link is not stamped', async () => {
+    exposedCanvases = new Set(['cv_shared']);
+    await send({ 'x-canvas-id': 'cv_plain' });
+    expect(servedExposedHeaders).toEqual([null]);
+  });
+
+  test('an unaddressed send is the default canvas, and that is the one asked about', async () => {
+    exposedCanvases = new Set(['default']);
+    await send();
+    expect(exposedAsked).toEqual(['default']);
+    expect(servedExposedHeaders).toEqual(['1']);
+  });
+
+  test('a CLIENT-SENT copy never reaches the container: not on a send for an unexposed canvas', async () => {
+    await send({ 'x-canvas-id': 'cv_plain', 'x-canvas-exposed': '1' });
+    expect(servedExposedHeaders).toEqual([null]);
+  });
+
+  test('nor on a request that is not a send (a taint on a chat is only ever set by a send)', async () => {
+    exposedCanvases = new Set(['cv_shared']);
+    await worker.fetch(
+      new Request('https://app.cedarpad.com/api/chat/chat_1/transcript', { headers: { 'x-canvas-id': 'cv_shared', 'x-canvas-exposed': '1' } }),
+      env,
+    );
+    await worker.fetch(
+      new Request('https://app.cedarpad.com/api/components/Card', { method: 'PUT', headers: { 'x-canvas-id': 'cv_plain', 'x-canvas-exposed': '1' } }),
+      env,
+    );
+    expect(servedExposedHeaders).toEqual([null, null]);
+    expect(exposedAsked).toEqual([]); // no lookup is spent on what it cannot taint
+  });
+
+  test('a guest request cannot forge it either', async () => {
+    session = null;
+    shareLinkRow = { id: 'sl_exp', canvasId: 'cv_g', guestChat: true } as never;
+    const cookie = `cs_guest=${await mintGuestCookie('test-secret-at-least-32-characters-long!!', { linkId: 'sl_exp', canvasId: 'cv_g', workspaceId: 'ws_g', guestChat: true })}`;
+    await worker.fetch(
+      new Request('https://app.cedarpad.com/api/chat/chat_1/send', { method: 'POST', headers: { cookie, 'x-canvas-exposed': '1', 'x-canvas-id': 'cv_g' } }),
+      env,
+    );
+    expect(servedExposedHeaders).toEqual([null]); // the bridge taints a guest's own send by x-guest-canvas
+    session = { user: { id: 'u_1' } };
+    shareLinkRow = null;
   });
 });
 

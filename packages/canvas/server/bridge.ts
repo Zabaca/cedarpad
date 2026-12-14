@@ -16,6 +16,7 @@ import type { RemoteCanvasStore } from '../src/remote-store.ts';
 import { BlobStore, selectBackend } from './blob-store.ts';
 import { type CanvasSubscriber, type ScreenshotChannel, createScreenshotChannels } from './screenshot-channel.ts';
 import { createChatHub } from './chat-hub.ts';
+import { createConfirmBroker } from './confirm-broker.ts';
 import { createChatHomeIndex, shapeIdsInHistory } from './chat-home.ts';
 import { findSessionJsonl } from './session-jsonl.ts';
 import { sseComment } from './sse.ts';
@@ -28,8 +29,10 @@ import {
   CANVAS_AUTHOR_HEADER,
   CANVAS_ID_HEADER,
   CANVAS_ALLOWED_HEADER,
+  CANVAS_EXPOSED_HEADER,
   CANVAS_HIDDEN_HEADER,
   CANVAS_VIEWER_HEADER,
+  ConfirmBody,
   CreateShapesBody,
   DeleteShapesBody,
   AGENT_CALL_HEADER,
@@ -434,6 +437,10 @@ function broadcastChat(chatId: string, ev: ChatEvent): void {
 /** Test seam (#220): drive the shared chat broadcast directly to pin the guest filter. */
 export const broadcastChatEvent = broadcastChat;
 
+/** The confirm cards of tainted turns (server/confirm-broker.ts), asked into and answered on the
+ *  chat plane. Exported so a test asks a card without a model in the loop. */
+export const confirmBroker = createConfirmBroker({ broadcast: broadcastChat });
+
 /** Subscribe to ALL chats' events (SSE), one stream per client. Subscribe BEFORE sending.
  * A guest subscription (#220) registers with its canvas so broadcastChat filters frames. */
 function chatStream(guestCanvas?: string, allowedCanvases?: ReadonlySet<string>): Response {
@@ -550,7 +557,8 @@ const turnDeps: TurnDeps = {
   // at the moment it is needed. Deliberately NOT `.catch`ed: a failed fetch must fail the turn
   // rather than let the agent resume with no history and answer as if there were none.
   materializeTranscript: (sessionId) => transcripts.materialize(sessionId, CANVAS_CWD),
-  sendToChat: (targetChatId, message, canvasId) => sendToChat(targetChatId, message, canvasId),
+  sendToChat: (targetChatId, message, canvasId, author, tainted) => sendToChat(targetChatId, message, canvasId, author, tainted),
+  confirms: confirmBroker,
 };
 
 /** Cross-chat messaging (the agent's send_message tool): post into another chat card's
@@ -558,15 +566,34 @@ const turnDeps: TurnDeps = {
  * concerns (subscriber gate, guest gates: an agent-initiated send is member-context by
  * construction). One turn per chat still holds: an in-flight target refuses delivery.
  * Exported for tests (paired with setChatTurnDispatcher). */
-export function sendToChat(targetChatId: string, message: string, canvasId?: string, author?: string | null): { ok: true } | { ok: false; error: string } {
+export function sendToChat(targetChatId: string, message: string, canvasId?: string, author?: string | null, tainted = false): { ok: true } | { ok: false; error: string } {
   if (chatHub.busy(targetChatId)) return { ok: false, error: 'that chat has a turn in flight — try again after it settles' };
   const meta = chatMeta.get(targetChatId);
   const effort = meta.effort && meta.effort !== 'default' ? meta.effort : undefined;
   // The SENDER's canvas routes the turn (the target card was validated against that store);
   // the recycled-away hub canvas binding is the fallback, not the source of truth.
   const as = asConversationOwner(targetChatId, author ?? undefined, false);
-  dispatchChatTurn(targetChatId, message, meta.sessionId, [], meta.model, false, effort, canvasId ?? chatHub.canvasOf(targetChatId), undefined, undefined, undefined, as.author, as.guest);
+  // A tainted turn's message carries whatever steered it, so the chat it lands in is tainted
+  // from here on, and this turn of it too (see `taintChat`).
+  const targetTainted = taintChat(targetChatId, tainted);
+  dispatchChatTurn(targetChatId, message, meta.sessionId, [], meta.model, false, effort, canvasId ?? chatHub.canvasOf(targetChatId), undefined, undefined, undefined, as.author, as.guest, targetTainted);
   return { ok: true };
+}
+
+/**
+ * Is the turn about to run in `chatId` tainted (`server/turn-permissions.ts`)? It is if the caller
+ * says so (`now`: the canvas is exposed, or the message came from a tainted turn) or the chat
+ * already is: a guest has spoken in it, or an earlier turn of it was tainted. A tainted turn
+ * marks its chat, and the mark is kept with the conversation like the guest's is.
+ */
+function taintChat(chatId: string, now: boolean): boolean {
+  const meta = chatMeta.get(chatId);
+  const tainted = now || !!meta.tainted || !!meta.guest;
+  if (tainted && !meta.tainted) {
+    chatMeta.set(chatId, { tainted: true });
+    void sink.flush('chatMeta');
+  }
+  return tainted;
 }
 
 /**
@@ -666,8 +693,8 @@ export function setTurnRunChat(fn: TurnDeps['runChat']): () => void {
  * The turn runs against the session for `requestCanvasId` (the request's active canvas, #79)
  * so the agent reads/draws on the canvas the human is on; absent ⇒ the default store.
  * The lifecycle itself lives in `server/turn.ts`. */
-function runChatTurn(chatId: string, message: string, sessionId: string | null, images: CanvasImage[], model?: string, forkSession?: boolean, effort?: string, requestCanvasId?: string, mcpTokens?: Record<string, string>, mcpDisallowed?: string[], viewer?: string, author?: string, guest?: boolean): void {
-  runTurn({ chatId, message, sessionId, images, model, forkSession, effort, canvasId: requestCanvasId, mcpTokens, mcpDisallowedTools: mcpDisallowed, viewer, author, guest }, turnDeps);
+function runChatTurn(chatId: string, message: string, sessionId: string | null, images: CanvasImage[], model?: string, forkSession?: boolean, effort?: string, requestCanvasId?: string, mcpTokens?: Record<string, string>, mcpDisallowed?: string[], viewer?: string, author?: string, guest?: boolean, tainted?: boolean): void {
+  runTurn({ chatId, message, sessionId, images, model, forkSession, effort, canvasId: requestCanvasId, mcpTokens, mcpDisallowedTools: mcpDisallowed, viewer, author, guest, tainted }, turnDeps);
 }
 
 // Test seam: the turn dispatcher is indirected so a test can substitute a spy and
@@ -1160,6 +1187,10 @@ export async function handleRequest(req: Request): Promise<Response> {
       // it is never even connected; disabled tools ride as SDK disallowedTools.
       const mcpSelection = chatMeta.get(chatId).mcp;
       const mcpTokens = applyMcpSelection(decodeMcpTokens(req.headers.get(MCP_TOKENS_HEADER)), mcpSelection);
+      // Tainted: the edge says the canvas is exposed to guests (CANVAS_EXPOSED_HEADER), or this
+      // chat already is one a guest spoke in or a tainted turn ran in. A tainted turn asks its
+      // member before an outward tool runs (server/turn-permissions.ts), and the chat stays so.
+      const tainted = taintChat(chatId, req.headers.get(CANVAS_EXPOSED_HEADER) === '1' || !!guestCanvas);
       // WHOSE SCREEN this turn may move (presentation only — see CANVAS_VIEWER_HEADER).
       const viewer = req.headers.get(CANVAS_VIEWER_HEADER) ?? undefined;
       // Belt on top of the edge gate: a guest turn is a PLAIN chat turn on the link's canvas —
@@ -1188,6 +1219,7 @@ export async function handleRequest(req: Request): Promise<Response> {
         // Its own argument, never read off the missing author: the voice agent and a headless
         // send have no author either, and they are not guests.
         as.guest,
+        tainted,
       );
       return json({ ok: true }, 202);
     }
@@ -1227,7 +1259,7 @@ export async function handleRequest(req: Request): Promise<Response> {
       const parentCanvas = chatHub.canvasOf(parentId);
       // A fork resumes its parent's session, so a guest's conversation forks into a guest's and a
       // chat on one canvas forks onto the same canvas.
-      chatMeta.set(childId, { sessionId: parent.sessionId, model: parent.model, effort: parent.effort, forkNext: !!parent.sessionId, ...(parent.guest ? { guest: parent.guest } : {}), ...(parentCanvas ? { canvas: parentCanvas } : {}) });
+      chatMeta.set(childId, { sessionId: parent.sessionId, model: parent.model, effort: parent.effort, forkNext: !!parent.sessionId, ...(parent.guest ? { guest: parent.guest } : {}), ...(parent.tainted ? { tainted: true } : {}), ...(parentCanvas ? { canvas: parentCanvas } : {}) });
       await sink.flush('chatMeta');
       return json({ ok: true });
     }
@@ -1247,7 +1279,8 @@ export async function handleRequest(req: Request): Promise<Response> {
       const events = meta.sessionId ? await loadSessionTranscript(SESSIONS_DIR, meta.sessionId) : [];
       // `busy`: is a turn in flight for this chat RIGHT NOW (ADR-0011)? A mid-run opener
       // missed the init frame, so rehydrate is how it learns to queue sends instead of 409ing.
-      return json({ config: { model: meta.model, effort: meta.effort, forkNext: meta.forkNext, ...(meta.mcp ? { mcp: meta.mcp } : {}) }, events, busy: chatHub.busy(chatId) });
+      // `confirms`: the cards still waiting on a member, so a tab that opens mid-turn shows them.
+      return json({ config: { model: meta.model, effort: meta.effort, forkNext: meta.forkNext, ...(meta.mcp ? { mcp: meta.mcp } : {}) }, events, busy: chatHub.busy(chatId), confirms: confirmBroker.pending(chatId) });
     }
     // POST /api/chat/:id/interrupt — abort the in-flight turn (Esc / Stop).
     const interruptRoute = /^\/api\/chat\/([^/]+)\/interrupt$/.exec(path);
@@ -1258,6 +1291,22 @@ export async function handleRequest(req: Request): Promise<Response> {
       // #220: a guest may stop only turns of chats THEY started — never a member's.
       if (req.headers.get(GUEST_CANVAS_HEADER) && !chatHub.isGuestChat(chatId)) return json({ error: 'not found' }, 404);
       chatHub.abort(chatId);
+      return json({ ok: true });
+    }
+    // POST /api/chat/:id/confirm: the member's answer to a confirm card (server/confirm-broker.ts).
+    // Only the member who started the turn answers: the author is the edge-stamped one, never
+    // anything in the body, and a guest's request (or the voice agent's) is refused outright.
+    const confirmRoute = /^\/api\/chat\/([^/]+)\/confirm$/.exec(path);
+    if (confirmRoute && req.method === 'POST') {
+      const chatId = decodeURIComponent(confirmRoute[1] as string);
+      const confirmRefused = await chatRefused(req, chatId);
+      if (confirmRefused) return confirmRefused;
+      if (guestCaps || huddleGuest) return json({ error: 'guest_not_permitted' }, 403);
+      const parsed = ConfirmBody.safeParse(await readBody(req));
+      if (!parsed.success) return json({ error: wireError(parsed.error) }, 400);
+      const answered = confirmBroker.answer(chatId, parsed.data.id, authorOf(req), parsed.data.allow);
+      if (answered === 'unknown') return json({ error: 'not found' }, 404);
+      if (answered === 'not_starter') return json({ error: 'not_the_member_who_started_the_turn' }, 403);
       return json({ ok: true });
     }
 

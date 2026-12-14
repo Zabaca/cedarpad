@@ -4,7 +4,7 @@ import { createClient } from "@libsql/client";
 import { drizzle } from "drizzle-orm/libsql";
 import { beforeAll, describe, expect, it } from "vitest";
 import * as schema from "../schema.js";
-import { createShareLink, getActiveShareLink, listShareLinks, revokeShareLink } from "./share-links.js";
+import { canvasIsExposed, createShareLink, getActiveShareLink, listShareLinks, revokeShareLink } from "./share-links.js";
 
 /** In-memory DB built from the real migrations (mirrors the other query tests). */
 const MIGRATIONS_DIR = fileURLToPath(new URL("../migrations", import.meta.url));
@@ -122,5 +122,53 @@ describe("share links — the guest door's credential rows (ADR-0015)", () => {
     await createShareLink(db, { canvasId: "cv_other", workspaceId: "ws_1", createdBy: "u", guestChat: false });
     const listed = await listShareLinks(db, "cv_l");
     expect(listed.map((l) => l.id)).toEqual([b.id, a.id]);
+  });
+});
+
+// The edge stamps x-canvas-exposed from this (a member's agent turn on such a canvas is tainted:
+// it reads text a guest could have written). Whether the link is still live does not matter.
+describe("canvasIsExposed: has a guest ever been able to put text in front of an agent here", () => {
+  const mint = (canvasId: string, caps: { guestChat?: boolean; guestHuddle?: boolean; guestInteract?: boolean; guestEdit?: boolean; guestEditSource?: boolean }) =>
+    createShareLink(db, { canvasId, workspaceId: "ws_1", createdBy: "u", guestChat: false, ...caps });
+
+  it("a canvas with no link is not exposed", async () => {
+    expect(await canvasIsExposed(db, "cv_x_none")).toBe(false);
+  });
+
+  it("a default link (interact on) exposes it", async () => {
+    await mint("cv_x_default", {});
+    expect(await canvasIsExposed(db, "cv_x_default")).toBe(true);
+  });
+
+  it("each capability alone exposes it: interact, edit, edit-source, chat", async () => {
+    const off = { guestInteract: false, guestEdit: false, guestEditSource: false, guestChat: false };
+    for (const [canvas, on] of [
+      ["cv_x_interact", { guestInteract: true }],
+      ["cv_x_edit", { guestEdit: true }],
+      ["cv_x_source", { guestEditSource: true }],
+      ["cv_x_chat", { guestChat: true }],
+    ] as const) {
+      await mint(canvas, { ...off, ...on });
+      expect(await canvasIsExposed(db, canvas), canvas).toBe(true);
+    }
+  });
+
+  it("a revoked link still counts: revoking takes back nothing already written", async () => {
+    const link = await mint("cv_x_revoked", { guestEdit: true });
+    await revokeShareLink(db, link.id);
+    expect(await getActiveShareLink(db, link.id)).toBeNull();
+    expect(await canvasIsExposed(db, "cv_x_revoked")).toBe(true);
+  });
+
+  it("a huddle-only link does not (voice, not canvas text), nor a link that grants nothing", async () => {
+    await mint("cv_x_huddle", { guestHuddle: true, guestInteract: false });
+    await mint("cv_x_nothing", { guestInteract: false });
+    expect(await canvasIsExposed(db, "cv_x_huddle")).toBe(false);
+    expect(await canvasIsExposed(db, "cv_x_nothing")).toBe(false);
+  });
+
+  it("a link on another canvas does not expose this one", async () => {
+    await mint("cv_x_other", {});
+    expect(await canvasIsExposed(db, "cv_x_neighbour")).toBe(false);
   });
 });

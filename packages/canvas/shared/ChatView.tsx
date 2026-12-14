@@ -7,7 +7,7 @@
 import * as React from 'react';
 
 import { requestFork, setActiveChat } from '../src/agent-link';
-import { EFFORTS, ensureSession, getSnapshot, interrupt, type McpSelection, MODELS, openStream, type PendingImage, send, setEffort, setMcpSelection, setModel, subscribe, takeFirstPrompt, toolNameOf } from './chat-store';
+import { answerConfirm, type ChatItem, EFFORTS, ensureSession, getSnapshot, interrupt, type McpSelection, MODELS, openStream, type PendingImage, send, setEffort, setMcpSelection, setModel, subscribe, takeFirstPrompt, toolNameOf } from './chat-store';
 import { useGuestScope } from './guest-scope';
 import { MarkdownMessage } from './MarkdownMessage';
 
@@ -351,6 +351,7 @@ export function ChatView({ chatId, title, onDock }: { chatId: string; title: str
             </div>
           )}
           {snap.items.map((it) => {
+            if (it.kind === 'confirm') return <ConfirmCard key={it.id} chatId={chatId} item={it} canAnswer={!guest} />;
             const nested = it.parentId ? ' nested' : '';
             if (it.kind === 'tool') {
               // A Task chip gains a subagent label + live status once task_* events arrive.
@@ -491,6 +492,51 @@ export function ChatView({ chatId, title, onDock }: { chatId: string; title: str
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+const CONFIRM_RESULT = { allow: 'Allowed.', deny: 'Declined.', timeout: 'No answer in 5 minutes, which counts as a no.' } as const;
+
+/** A tainted turn asking before an outward tool runs. Everything the card shows about the tool is
+ *  text (`detail` sits in a <pre>), never markup, because it is what a steered agent wanted to send. A
+ *  guest sees the card and cannot answer it; any member may press a button, and the server
+ *  accepts only the member who started the turn. */
+function ConfirmCard({ chatId, item, canAnswer }: { chatId: string; item: Extract<ChatItem, { kind: 'confirm' }>; canAnswer: boolean }) {
+  return (
+    <div className={`confirm-card${item.decision ? ` ${item.decision}` : ''}`} role="group" aria-label="Permission needed">
+      <div>
+        <span aria-hidden className="confirm-glyph">
+          ⚠
+        </span>
+        <span className="confirm-summary">{item.summary}</span>
+      </div>
+      {!item.decision && <div className="confirm-why">This chat has read text that someone with a share link could have written. Allow it only if you asked for it.</div>}
+      {item.detail && (
+        <details className="confirm-detail">
+          <summary>What it would be given</summary>
+          <pre>{item.detail}</pre>
+        </details>
+      )}
+      {item.decision ? (
+        <div className="confirm-result">{CONFIRM_RESULT[item.decision]}</div>
+      ) : (
+        canAnswer && (
+          <div className="confirm-actions">
+            <button type="button" className="confirm-allow" onPointerDown={(e) => e.stopPropagation()} onClick={() => void answerConfirm(chatId, item.confirmId, true)}>
+              Allow
+            </button>
+            <button type="button" onPointerDown={(e) => e.stopPropagation()} onClick={() => void answerConfirm(chatId, item.confirmId, false)}>
+              Deny
+            </button>
+          </div>
+        )
+      )}
+      {item.note && !item.decision && (
+        <div className="confirm-note" role="alert">
+          {item.note}
+        </div>
+      )}
     </div>
   );
 }

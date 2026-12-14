@@ -8,7 +8,7 @@
 // closeSession() runs only when the chat shape is actually deleted (App watches
 // the editor for removed chat shapes).
 
-import { type ChatEvent, type ChatFrame, type TaskStatus, type TodoStatus, isChatFrame } from './chat-wire.ts';
+import { type ChatEvent, type ChatFrame, type ConfirmDecision, type TaskStatus, type TodoStatus, isChatFrame } from './chat-wire.ts';
 import { registerStream, setBusyCheck } from '../src/idle.ts';
 import { withCanvasParam, withPadCanvasHeader } from '../src/active-canvas.ts';
 import { CANVAS_ID_HEADER } from './bridge-wire.ts';
@@ -18,7 +18,11 @@ import { CANVAS_ID_HEADER } from './bridge-wire.ts';
 // event can find and decorate the Task chip with its subagent type + live status.
 export type ChatItem =
   | { id: string; kind: 'msg'; role: 'user' | 'agent'; text: string; images?: string[]; parentId?: string }
-  | { id: string; kind: 'tool'; label: string; arg?: string; detail?: string; parentId?: string; toolUseId?: string; subagentType?: string; status?: TaskStatus; summary?: string };
+  | { id: string; kind: 'tool'; label: string; arg?: string; detail?: string; parentId?: string; toolUseId?: string; subagentType?: string; status?: TaskStatus; summary?: string }
+  // A tainted turn asking the member before an outward tool runs (`confirm` event). `confirmId` is
+  // what the answer names; `decision` is set once it is settled, and `note` is why an answer was
+  // refused (another member's, or one that came too late).
+  | { id: string; kind: 'confirm'; confirmId: string; tool: string; summary: string; detail?: string; decision?: ConfirmDecision; note?: string };
 
 export interface ChatSnapshot {
   items: ChatItem[];
@@ -236,7 +240,7 @@ async function rehydrate(chatId: string): Promise<void> {
   try {
     const res = await fetch(`/api/chat/${chatId}/transcript`, { headers: chatHeaders(chatId) });
     if (!res.ok) return;
-    const { config, events, busy } = (await res.json()) as { config?: { model?: string; effort?: string; forkNext?: boolean; mcp?: McpSelection }; events?: ChatEvent[]; busy?: boolean };
+    const { config, events, busy, confirms } = (await res.json()) as { config?: { model?: string; effort?: string; forkNext?: boolean; mcp?: McpSelection }; events?: ChatEvent[]; busy?: boolean; confirms?: ChatEvent[] };
     clearBubbles(chatId);
     update(chatId, (s) => ({
       ...s,
@@ -251,6 +255,8 @@ async function rehydrate(chatId: string): Promise<void> {
       ...(busy ? { busy: true, status: s.status || 'working' } : {}),
     }));
     for (const ev of events ?? []) applyEvent(chatId, ev);
+    // A card still waiting on a member: the replay above is the settled transcript and has none.
+    for (const ev of confirms ?? []) applyEvent(chatId, ev);
   } catch {
     /* offline / bridge not ready — leave state as-is */
   }
@@ -526,6 +532,19 @@ function applyEvent(chatId: string, ev: ChatEvent) {
       }
       return { ...s, todos };
     });
+  } else if (ev.kind === 'confirm') {
+    update(chatId, (s) => {
+      const known = s.items.some((it) => it.kind === 'confirm' && it.confirmId === ev.id);
+      // Settled: close the card in place. A settle for a card this tab never saw has nothing to close.
+      if (ev.decision) {
+        const decision = ev.decision;
+        return { ...s, status: s.busy ? 'working' : s.status, items: s.items.map((it) => (it.kind === 'confirm' && it.confirmId === ev.id ? { ...it, decision, note: undefined } : it)) };
+      }
+      if (known) return s;
+      openBubble.set(bubbleKey(chatId), null); // the text after the card starts a fresh bubble
+      const item: ChatItem = { id: nextItemId(), kind: 'confirm', confirmId: ev.id, tool: ev.tool, summary: ev.summary, ...(ev.detail ? { detail: ev.detail } : {}) };
+      return { ...s, status: 'waiting for you', items: [...s.items, item] };
+    });
   } else if (ev.kind === 'done') {
     clearBubbles(chatId);
     update(
@@ -591,6 +610,26 @@ export async function interrupt(chatId: string): Promise<void> {
     await fetch(`/api/chat/${chatId}/interrupt`, { method: 'POST', headers: chatHeaders(chatId) });
   } catch {
     /* ignore */
+  }
+}
+
+/** Answer a confirm card (Allow or Deny). The card closes when the server's settled `confirm`
+ *  frame arrives, not before: the answer is the server's to accept, and only the member who
+ *  started the turn can give it. A refusal is shown on the card rather than lost. */
+export async function answerConfirm(chatId: string, confirmId: string, allow: boolean): Promise<void> {
+  const note = (text: string) =>
+    update(chatId, (s) => ({ ...s, items: s.items.map((it) => (it.kind === 'confirm' && it.confirmId === confirmId && !it.decision ? { ...it, note: text } : it)) }));
+  try {
+    const res = await fetch(`/api/chat/${chatId}/confirm`, {
+      method: 'POST',
+      headers: chatHeaders(chatId, { 'content-type': 'application/json' }),
+      body: JSON.stringify({ id: confirmId, allow }),
+    });
+    if (res.status === 403) note('Only the member who started this turn can answer.');
+    else if (res.status === 404) note('This is no longer waiting for an answer.');
+    else if (!res.ok) note(`Could not send your answer (${res.status}).`);
+  } catch {
+    note('Could not send your answer.');
   }
 }
 

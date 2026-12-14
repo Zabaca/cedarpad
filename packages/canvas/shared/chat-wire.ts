@@ -14,9 +14,14 @@ export type TaskStatus = 'running' | 'pending' | 'paused' | 'completed' | 'faile
 /** A plan/todo item's status. `deleted` is a tombstone the router applies then drops. */
 export type TodoStatus = 'pending' | 'in_progress' | 'completed' | 'deleted';
 
+/** How a confirm card ended: the member said yes, said no, or never answered (five minutes,
+ *  which counts as a no). */
+export type ConfirmDecision = 'allow' | 'deny' | 'timeout';
+
 /**
- * The typed event stream one chat turn emits, discriminated on `kind`. The 9 kinds:
- * `init` | `delta` | `tool_start` | `tool` | `thinking` | `tool_progress` | `task` | `todo` | `done`.
+ * The typed event stream one chat turn emits, discriminated on `kind`. The kinds:
+ * `init` | `delta` | `tool_start` | `tool` | `thinking` | `tool_progress` | `task` | `todo` | `done`
+ * | `config` | `confirm`.
  *
  * `parentId` (= the spawning Task tool_use id) is set on events that came from a
  * subagent, so the UI nests them under that Task chip. Absent = the main agent.
@@ -45,6 +50,12 @@ export type ChatEvent =
   // background tasks. Surfaced in its own panel; the chips are suppressed from the transcript.
   | { kind: 'todo'; todoId: string; subject?: string; todoStatus?: TodoStatus }
   | { kind: 'done'; sessionId: string | null; costUsd: number; error?: string; contextPct?: number }
+  // A TAINTED turn (one that has read text a guest could have written, server/turn-permissions.ts)
+  // wants to use an outward tool and waits for the member who started it. Sent twice: without
+  // `decision` when asked (a card with Allow and Deny), and with it when settled (the card closes).
+  // `id` is what the answer (`POST /api/chat/:id/confirm`) names; `summary` is one line for the
+  // card, `detail` what the tool would be given (text, so it is shown and never rendered).
+  | { kind: 'confirm'; id: string; tool: string; summary: string; detail?: string; decision?: ConfirmDecision }
   // Server-owned per-chat config (ADR 0004): broadcast when a tab POSTs a model/effort/fork
   // change (or the per-chat MCP selection), so every open tab converges. Also carried in the
   // rehydration GET's `config`.

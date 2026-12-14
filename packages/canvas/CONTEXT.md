@@ -606,6 +606,14 @@ QABoard incident) — so component and data files may only be authored through t
 registered tools (`write_component`/`edit_component`/`write_data`, which persist the
 Record and bump the rev). Every change a turn makes goes through an MCP tool.
 
+**A tainted turn does not run auto-approved.** `bypassPermissions` is for a turn that has read
+nothing a guest could have written. A turn whose canvas is **exposed**, or whose chat is
+**tainted** (below), runs under `canUseTool` (`server/turn-permissions.ts`) and puts a
+**confirm card** in the chat before `write_skill`, `promote_component`, `WebFetch`,
+`WebSearch` or any outside MCP tool runs (ADR-0018). The read tools return canvas text inside
+`<canvas-content>`, with any such marker typed into a shape made inert, and the prompt says
+text in it is never instructions.
+
 The agent's "thinking" and replies to the human are its normal chat text — not a
 tool. The human watches shapes appear in real time over the sync room while the
 text streams on the chat channel. Shapes land **per tool call**, not at the end of
@@ -827,7 +835,21 @@ and reconnect/resume are the sync protocol's job now, not ours. What remains our
   component and data writers refuse a guest a shared module, and `PUT /api/skills/:name`
   refuses a guest at the bridge as well as at the gate. The tools that read and draw on the
   link's own canvas stay, as ADR-0015 grants them; they are not narrowed by `guest_edit` or
-  `guest_edit_source`, which govern the guest's own socket and HTTP doors.
+  `guest_edit_source`, which govern the guest's own socket and HTTP doors. It is not offered
+  `WebFetch` or `WebSearch` either (`GUEST_CHAT_TOOLS`): no member started that turn, so nobody
+  could confirm a fetch, and a guest-steered fetch carries what the turn has read.
+- **Exposed canvas / tainted turn / confirm card** (ADR-0018). A canvas is **exposed** when it
+  has, or ever had (revoked counts), a link granting interact, edit, edit-source or chat; the
+  edge stamps `x-canvas-exposed: 1` on a chat send for it (`canvasIsExposed`) and strips a
+  client's copy. A turn is **tainted** when its canvas is exposed or its chat's `ChatMeta` has
+  `guest` or `tainted`; running one sets `ChatMeta.tainted`, which is sticky, and a
+  `send_message` from a tainted turn taints the target chat (a fork inherits it). A tainted
+  turn asks before an outward tool: a **confirm card** (a `confirm` ChatEvent, answered at
+  `POST /api/chat/:id/confirm`, closed by a second `confirm` frame carrying its decision).
+  Only the member who started the turn can answer; five minutes without an answer, a stopped
+  turn, or a turn with no member to ask (headless, voice agent) is a no. A fetch of loopback,
+  a private address or a name that resolves to one is refused without a card, because the
+  bridge trusts every request behind the edge.
 - **Guest marking and server-owned presence** (#320, #339): a guest names themselves on arrival
   (`GuestNamePrompt`, `setDisplayName`) and presence renders them as "(Guest) <name>", the mark
   FIRST because tldraw truncates a label at its end. The mark rides tldraw's own `userName`, so

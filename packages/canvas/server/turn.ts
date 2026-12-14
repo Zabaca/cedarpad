@@ -13,6 +13,7 @@
 import type { CanvasImage, CaptureView, ChatEvent, SendToChat, runChat } from './agent.ts';
 import type { FetchAsset } from '../src/canvas-ops.ts';
 import type { RemoteCanvasStore } from '../src/remote-store.ts';
+import type { ConfirmBroker } from './confirm-broker.ts';
 import { openTurnCanvasStore } from './turn-canvas-store.ts';
 
 /** What varies per turn — the request's parameters. */
@@ -46,6 +47,10 @@ export interface TurnInput {
   /** The send came from a guest (the edge-stamped x-guest-canvas). The turn's agent then gets
    *  the canvas-scoped tools only: nothing that writes what the rest of the workspace loads. */
   guest?: boolean;
+  /** The turn's canvas is exposed to guests, or its chat has been steered by one or by text one
+   *  could have written (server/turn-permissions.ts). The turn then runs without bypass and asks
+   *  the member who started it (`author`) before an outward tool runs. */
+  tainted?: boolean;
 }
 
 /** The stable collaborators a turn sequences. bridge.ts binds each to its singleton; every one
@@ -102,6 +107,9 @@ export interface TurnDeps {
    *  narrows it (#333 made the `src` guest-writable). Optional — absent in tests ⇒ only
    *  legacy inline data URLs are readable. */
   fetchAsset?: (canvasId: string) => FetchAsset;
+  /** Where a tainted turn's confirm cards are asked and settled (server/confirm-broker.ts).
+   *  Absent in tests ⇒ a tainted turn has no one to ask and refuses its outward tools. */
+  confirms?: Pick<ConfirmBroker, 'ask' | 'settle'>;
 }
 
 /**
@@ -111,7 +119,7 @@ export interface TurnDeps {
  * first await) so a concurrent /send sees the in-flight turn.
  */
 export async function runTurnAsync(input: TurnInput, deps: TurnDeps): Promise<void> {
-  const { chatId, message, sessionId, images, model, forkSession, effort, canvasId, mcpTokens, mcpDisallowedTools, viewer, author, guest } = input;
+  const { chatId, message, sessionId, images, model, forkSession, effort, canvasId, mcpTokens, mcpDisallowedTools, viewer, author, guest, tainted } = input;
   const ac = new AbortController();
   deps.aborters.set(chatId, ac);
   let finalSessionId = sessionId;
@@ -150,7 +158,9 @@ export async function runTurnAsync(input: TurnInput, deps: TurnDeps): Promise<vo
       // shared module bumps the agent's OWN canvas (agent.ts's `reloadAfterAuthor` fallback).
       undefined,
       mcpTokens,
-      deps.sendToChat,
+      // What a tainted turn sends into another chat carries what steered it: bound here, so the
+      // tool cannot be asked to leave it out, and the chat it lands in is tainted too.
+      tainted && deps.sendToChat ? (t, m, c, a) => deps.sendToChat!(t, m, c, a, true) : deps.sendToChat,
       mcpDisallowedTools,
       // Reading a pasted screenshot is scoped to the SAME canvas the store was opened on just above.
       deps.fetchAsset?.(activeCanvasId),
@@ -161,6 +171,10 @@ export async function runTurnAsync(input: TurnInput, deps: TurnDeps): Promise<vo
       viewer ? (pageId: string) => deps.selectPage(activeCanvasId)(pageId, viewer) : undefined,
       author ?? null,
       guest ?? false,
+      // The member asked is whoever started the turn. A guest's turn has none (its author is a
+      // guest's mark), and the broker denies at once rather than wait for an answer nobody may give.
+      tainted ?? false,
+      deps.confirms ? (req) => deps.confirms!.ask(chatId, author ?? null, req) : undefined,
     )) {
       if (ev.kind === 'done' && ev.sessionId) finalSessionId = ev.sessionId;
       if (ev.kind === 'init') {
@@ -174,6 +188,7 @@ export async function runTurnAsync(input: TurnInput, deps: TurnDeps): Promise<vo
     deps.broadcast(chatId, { kind: 'done', sessionId, costUsd: 0, error: (e as Error).message } satisfies ChatEvent);
   } finally {
     deps.aborters.delete(chatId);
+    deps.confirms?.settle(chatId); // a card still open when the turn ends is a no, not a leftover
     // ADR 0004: stamp the (possibly new/forked) sessionId so resume + rehydrate find the JSONL.
     if (finalSessionId && finalSessionId !== sessionId) deps.stampSession(chatId, finalSessionId);
     // ADR 0003: persist sessions/components/skills now that the turn settled.
