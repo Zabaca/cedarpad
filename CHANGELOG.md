@@ -39,6 +39,11 @@ from the site.
 
 <!-- Releases below, newest first. The /release skill prepends each one here. -->
 
+## [0.5.7] - 2026-12-14
+
+### Changed
+- **Older chats follow canvas access.** A chat from before 0.5.6, which kept no canvas, now goes only to people who can open the canvas it sits on. (#487)
+
 ## [0.5.6] - 2026-12-14
 
 ### Changed
