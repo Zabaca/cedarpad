@@ -87,6 +87,25 @@ describe('guest broadcast filter (#220 slice 6)', () => {
     expect(member.frames).toHaveLength(3);
   });
 
+  // A confirm card names what a member's agent was about to send out. A guest cannot answer it
+  // and has no business reading it, even in a chat of their own canvas.
+  test('a confirm card never reaches a guest subscriber, and reaches a member of that canvas', () => {
+    const hub = createChatHub();
+    const guest = recorder();
+    const member = recorder();
+    hub.subscribe(guest.controller, 'cv_g');
+    hub.subscribe(member.controller);
+    hub.bindCanvas('mine', 'cv_g');
+
+    hub.broadcast({ chatId: 'mine', kind: 'confirm', id: 'c1', tool: 'WebFetch', summary: 'Fetch https://example.com/?q=private', detail: '{"url":"https://example.com/?q=private"}' });
+    hub.broadcast({ chatId: 'mine', kind: 'confirm', id: 'c1', tool: 'WebFetch', summary: 's', decision: 'deny' });
+    hub.broadcast(frame('mine'));
+
+    expect(guest.frames).toHaveLength(1);
+    expect(guest.frames[0]).not.toContain('private');
+    expect(member.frames).toHaveLength(3);
+  });
+
   test('an unbound chat fails CLOSED for a guest, even after another chat binds to its canvas', () => {
     const hub = createChatHub();
     const guest = recorder();

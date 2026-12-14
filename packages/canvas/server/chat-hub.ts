@@ -98,6 +98,9 @@ export function createChatHub(opts: { persistedCanvas?: (chatId: string) => stri
         // filtered too (fail closed — never leak a frame we can't place).
         const guestCanvas = guestStreamCanvas.get(c);
         if (guestCanvas !== undefined && canvasOf(frame.chatId) !== guestCanvas) continue;
+        // A confirm card names what a member's agent was about to send out, and a guest cannot
+        // answer it: it is never on a guest's stream (nor in a guest's transcript, bridge.ts).
+        if (guestCanvas !== undefined && frame.kind === 'confirm') continue;
         // A member's stream carries the chats of canvases they may open. A chat with no
         // binding is the workspace's default store, which every member may open.
         const allowed = memberStreamCanvases.get(c);

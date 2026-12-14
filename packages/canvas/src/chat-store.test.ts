@@ -291,6 +291,26 @@ describe('confirm cards', () => {
   });
 });
 
+describe('confirm cards read off the transcript are checked, not cast', () => {
+  test('a malformed entry (no id, wrong types, not an object, not an array) adds no card and breaks nothing', async () => {
+    const realFetch = globalThis.fetch;
+    const reply = (confirms: unknown) => (async (url: unknown) => (String(url).endsWith('/transcript') ? new Response(JSON.stringify({ config: {}, events: [], confirms })) : new Response('{"ok":true}'))) as typeof fetch;
+    const good = { kind: 'confirm', id: 'c9', tool: 'WebSearch', summary: 'Search the web for "x"' };
+    try {
+      globalThis.fetch = reply([good, { kind: 'confirm' }, { kind: 'confirm', id: 7, tool: 'x', summary: 'y' }, { kind: 'confirm', id: 'c8', tool: 'x', summary: 'y', decision: 'maybe' }, 'nope', null]);
+      forkSession('chat_confirm_parent', 'chat_confirm_8');
+      await new Promise((r) => setTimeout(r, 0));
+      expect(getSnapshot('chat_confirm_8').items.filter((it) => it.kind === 'confirm')).toMatchObject([{ confirmId: 'c9' }]);
+      globalThis.fetch = reply({ not: 'an array' });
+      forkSession('chat_confirm_parent', 'chat_confirm_9');
+      await new Promise((r) => setTimeout(r, 0));
+      expect(getSnapshot('chat_confirm_9').items.filter((it) => it.kind === 'confirm')).toEqual([]);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
+});
+
 describe('routeChatFrame: the SSE chat routing seam', () => {
   beforeEach(() => localStorage.clear());
 

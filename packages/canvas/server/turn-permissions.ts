@@ -6,11 +6,13 @@
 // write a skill every later turn loads, put code into the shared library, send what it has read
 // to a web address, or use a connected outside server. A turn that has read such text is
 // TAINTED, and a tainted turn does not bypass: its permission decision is `canUseTool`, which
-// lets everything through except those outward tools, and for each of those asks the member who
+// lets through only the tools named below as safe and for every other one asks the member who
 // started the turn (a `confirm` card in the chat, `server/confirm-broker.ts`).
 //
 // Tainted is a property of the conversation and it sticks (`ChatMeta.tainted`): the session a
 // turn resumes carries what an earlier turn read, so it is the chat that is tainted, not one turn.
+// Whether a turn is tainted is decided once, by `taintChat` in `server/bridge.ts`; this module
+// only says what a tainted turn does.
 
 import type { CanUseTool, PermissionResult } from '@anthropic-ai/claude-agent-sdk';
 import { lookup } from 'node:dns/promises';
@@ -23,16 +25,44 @@ import type { ConfirmDecision } from '../shared/chat-wire.ts';
 export type ConfirmRequest = { tool: string; summary: string; detail?: string; signal: AbortSignal };
 export type ConfirmTool = (req: ConfirmRequest) => Promise<ConfirmDecision>;
 
+/** What a turn is given to decide with. `tainted` decides bypass or ask; `confirm` is how the
+ *  member who started the turn is asked (absent with `tainted` set: nobody can be asked, and
+ *  everything that needs asking is refused); `resolve` names addresses without a network (tests). */
+export type TurnPermissionInput = { tainted: boolean; confirm?: ConfirmTool; resolve?: ResolveHost };
+
 /** The in-process server the canvas tools are registered under (`createCanvasMcpServer`). */
 const CANVAS_SERVER = 'canvas';
-/** The canvas tools that write something the rest of the workspace later loads. */
-const OUTWARD_CANVAS_TOOLS = new Set(['write_skill', 'promote_component']);
-/** The built-in tools that send text off the machine. */
-const OUTWARD_BUILTINS = new Set(['WebFetch', 'WebSearch']);
+
+/**
+ * The canvas tools a tainted turn runs without asking: reading, drawing and moving shapes, and
+ * the component and data tools that change what is placed on the canvas or data a component
+ * reads, none of which put code or anything else in front of another member. ANY OTHER tool
+ * (one the SDK or this server gains later, and every tool of an outside server) is asked about
+ * by default, so a new tool is safe until someone reads it and adds it here.
+ * `server/turn-permissions.test.ts` fails for a canvas tool in neither this set nor ASKED_CANVAS_TOOLS.
+ */
+export const SAFE_CANVAS_TOOLS: ReadonlySet<string> = new Set([
+  'read_canvas', 'read_connected', 'read_image', 'view_canvas', 'select_page',
+  'create_shapes', 'update_shapes', 'align_shapes',
+  'list_components', 'read_component', 'component_history',
+  'write_data', 'adopt_shared_component', 'place_component', 'set_component_data', 'call_component',
+  'send_message',
+]);
+
+/** The canvas tools a tainted turn asks about, with what the card says. Each writes something a
+ *  member's page or later turns load (a skill, a component, the shared library), or removes
+ *  what others made (shapes). Listed so the test can tell a classified tool from a forgotten one. */
+export const ASKED_CANVAS_TOOLS: ReadonlySet<string> = new Set([
+  'write_skill', 'promote_component', 'write_component', 'edit_component', 'restore_component', 'clear_canvas', 'delete_shapes',
+]);
+
+/** The built-in tools a tainted turn runs without asking (`CHAT_TOOLS` is Skill, WebSearch,
+ *  WebFetch, TodoWrite): the two that send nothing anywhere. */
+const SAFE_BUILTINS = new Set(['Skill', 'TodoWrite']);
 
 const DETAIL_MAX = 2000;
 
-export interface Outward {
+export interface Asked {
   tool: string;
   summary: string;
   detail?: string;
@@ -49,34 +79,54 @@ function detailOf(input: Record<string, unknown>): string | undefined {
 }
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+const count = (n: number, one: string): string => `${n} ${one}${n === 1 ? '' : 's'}`;
+
+/** The card's line for an asked canvas tool. */
+function canvasSummary(tool: string, input: Record<string, unknown>): string {
+  const mod = clip(str(input.module), 80);
+  switch (tool) {
+    case 'write_skill':
+      return `Save the workspace skill "${clip(str(input.name), 80)}" (${count(Array.isArray(input.files) ? input.files.length : 0, 'file')}); every chat in this workspace loads it`;
+    case 'promote_component':
+      return `Move the component "${mod}" into the shared library, where every canvas can place it`;
+    case 'write_component':
+      return `Write the component "${mod}" (${count(str(input.source).length, 'character')} of code); it runs in the page of everyone who opens this canvas`;
+    case 'edit_component':
+      return `Change the code of the component "${mod}"; it runs in the page of everyone who opens this canvas`;
+    case 'restore_component':
+      return `Put the component "${mod}" back to version ${typeof input.version === 'number' ? input.version : '?'}; it runs in the page of everyone who opens this canvas`;
+    case 'delete_shapes':
+      return `Delete ${count(Array.isArray(input.ids) ? input.ids.length : 0, 'shape')} from the canvas`;
+    case 'clear_canvas':
+      return 'Delete every shape on the canvas';
+    default:
+      return `Use "${tool}" on this canvas`;
+  }
+}
 
 /**
- * Is this call one a tainted turn must ask about, and if so what does the card say? Null for
- * every other tool: reading and drawing on the canvas, writing a component or data file (a
- * member sees those held or reloaded on the canvas itself), the Skill and TodoWrite tools.
+ * Must a tainted turn ask before this call, and if so what does the card say? Null only for a tool
+ * named safe: the in-process canvas tools in SAFE_CANVAS_TOOLS, and Skill and TodoWrite. Everything
+ * else is asked about: WebFetch and WebSearch, every outside server's tool, the canvas tools that
+ * write code or remove shapes, and any tool not yet classified.
  *
  * `mcpServer` is the SDK's own answer to "which server is this tool from": `source: 'sdk'` is an
  * in-process server this process registered, and trust follows that, never the name in the
  * tool's prefix. An SDK too old to say falls back to the prefix.
  */
-export function outwardCall(toolName: string, input: Record<string, unknown>, mcpServer?: { name: string; source: string }): Outward | null {
-  if (OUTWARD_BUILTINS.has(toolName)) {
-    const summary = toolName === 'WebFetch' ? `Fetch ${clip(str(input.url), 200)} and read what is there` : `Search the web for "${clip(str(input.query), 200)}"`;
-    return { tool: toolName, summary, detail: detailOf(input) };
-  }
-  if (!toolName.startsWith('mcp__')) return null;
+export function askAbout(toolName: string, input: Record<string, unknown>, mcpServer?: { name: string; source: string }): Asked | null {
+  if (SAFE_BUILTINS.has(toolName)) return null;
+  if (toolName === 'WebFetch') return { tool: toolName, summary: `Fetch ${clip(str(input.url), 200)} and read what is there`, detail: detailOf(input) };
+  if (toolName === 'WebSearch') return { tool: toolName, summary: `Search the web for "${clip(str(input.query), 200)}"`, detail: detailOf(input) };
+  if (!toolName.startsWith('mcp__')) return { tool: toolName, summary: `Use the tool "${clip(toolName, 80)}"`, detail: detailOf(input) };
   const rest = toolName.slice('mcp__'.length);
   const cut = rest.indexOf('__');
   const server = cut < 0 ? rest : rest.slice(0, cut);
   const tool = cut < 0 ? '' : rest.slice(cut + 2);
   const inProcess = mcpServer ? mcpServer.source === 'sdk' && mcpServer.name === CANVAS_SERVER : server === CANVAS_SERVER;
   if (!inProcess) return { tool: toolName, summary: `Use ${tool || 'a tool'} on the connected server "${clip(mcpServer?.name ?? server, 80)}"`, detail: detailOf(input) };
-  if (!OUTWARD_CANVAS_TOOLS.has(tool)) return null;
-  if (tool === 'write_skill') {
-    const files = Array.isArray(input.files) ? input.files.length : 0;
-    return { tool: toolName, summary: `Save the workspace skill "${clip(str(input.name), 80)}" (${files} file${files === 1 ? '' : 's'}); every chat in this workspace loads it`, detail: detailOf(input) };
-  }
-  return { tool: toolName, summary: `Move the component "${clip(str(input.module), 80)}" into the shared library, where every canvas can place it`, detail: detailOf(input) };
+  if (SAFE_CANVAS_TOOLS.has(tool)) return null;
+  return { tool: toolName, summary: canvasSummary(tool, input), detail: detailOf(input) };
 }
 
 // --- where a fetch may go ----------------------------------------------------------------------
@@ -108,13 +158,17 @@ export function isPrivateAddress(ip: string): boolean {
     // An IPv4 address carried inside an IPv6 one (`::ffff:127.0.0.1`, NAT64's `64:ff9b::`).
     const embedded = /(?:^|:)(\d+\.\d+\.\d+\.\d+)$/.exec(lower)?.[1];
     if (embedded) return isPrivateAddress(embedded);
-    const hex = /^(?:::ffff:|64:ff9b::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(lower);
+    // The same carried in hex (`::ffff:7f00:1`, `64:ff9b::7f00:1`) and the deprecated IPv4-compatible
+    // form (`::7f00:1`).
+    const hex = /^(?:::ffff:|64:ff9b::|::)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(lower);
     if (hex) {
       const hi = parseInt(hex[1] as string, 16);
       const lo = parseInt(hex[2] as string, 16);
       return isPrivateAddress(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
     }
-    return lower === '::' || lower === '::1' || /^f[cd]/.test(lower) || /^fe[89ab]/.test(lower) || lower.startsWith('ff');
+    // `64:ff9b:1::/48` is local-use NAT64 and `fec0::/10` site-local; `fc00::/7` is unique-local,
+    // `fe80::/10` link-local and `ff00::/8` multicast.
+    return lower === '::' || lower === '::1' || lower.startsWith('64:ff9b:1:') || /^f[cd]/.test(lower) || /^fe[89a-f]/.test(lower) || lower.startsWith('ff');
   }
   return true;
 }
@@ -158,21 +212,26 @@ const DECLINED: Record<ConfirmDecision, string> = {
 };
 
 /**
- * The permission decision of a tainted turn. Every tool but the outward ones is allowed as it
- * is under bypass; an outward one is asked about, and a fetch to an address that is not on the
- * public internet is refused before anyone is asked. With no one to ask (`confirm` absent: a
- * guest's turn, a turn nobody started) it is a no, never a yes.
+ * The permission decision of a tainted turn. A tool named safe is allowed as it is under bypass;
+ * every other tool is asked about, and a fetch to an address that is not on the public internet is
+ * refused before anyone is asked. With no one to ask (`confirm` absent: a turn nobody started) it
+ * is a no, never a yes.
+ *
+ * The address check is best effort: the name is resolved here and fetched later by the tool, so a
+ * name that answers differently the second time (DNS rebinding) or a redirect to a private address
+ * gets past it. The member's yes is what stops a steered fetch; an egress policy on the container
+ * that blocks private ranges is the real fix for the machine's own addresses (see the ADR on turns that read guest text).
  */
 export function taintedCanUseTool(confirm: ConfirmTool | undefined, resolve?: ResolveHost): CanUseTool {
   return async (toolName, input, options) => {
-    const outward = outwardCall(toolName, input, options.mcpServer);
-    if (!outward) return { behavior: 'allow', updatedInput: input };
+    const asked = askAbout(toolName, input, options.mcpServer);
+    if (!asked) return { behavior: 'allow', updatedInput: input };
     if (toolName === 'WebFetch') {
       const why = await fetchRefusal(str(input.url), resolve);
       if (why) return deny(`Refused: ${why}.`);
     }
     if (!confirm) return deny('Refused: no member is here to allow it.');
-    const decision = await confirm({ ...outward, signal: options.signal });
+    const decision = await confirm({ ...asked, signal: options.signal });
     return decision === 'allow' ? { behavior: 'allow', updatedInput: input } : deny(DECLINED[decision]);
   };
 }
@@ -182,7 +241,7 @@ export function taintedCanUseTool(confirm: ConfirmTool | undefined, resolve?: Re
  * the `default` mode with `canUseTool` and no bypass at all, so no tool runs that this callback
  * did not let through.
  */
-export function turnPermissions(tainted: boolean, confirm?: ConfirmTool, resolve?: ResolveHost) {
+export function turnPermissions({ tainted, confirm, resolve }: TurnPermissionInput) {
   return tainted
     ? ({ permissionMode: 'default' as const, canUseTool: taintedCanUseTool(confirm, resolve) })
     : ({ permissionMode: 'bypassPermissions' as const });

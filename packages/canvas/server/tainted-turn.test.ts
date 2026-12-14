@@ -112,7 +112,7 @@ function turn(opts: { tainted: boolean; guest?: boolean; broker?: ConfirmBroker;
   return (async () => {
     const events: ChatEvent[] = [];
     const confirm = broker ? (req: Parameters<ConfirmBroker['ask']>[2]) => broker.ask('chat_1', starter, req) : undefined;
-    for await (const ev of runChat(createStore([]), 'summarize the board', null, undefined, [], 'chat_1', undefined, undefined, undefined, undefined, 'cv_1', undefined, undefined, undefined, undefined, undefined, undefined, starter, guest, tainted, confirm)) {
+    for await (const ev of runChat(createStore([]), 'summarize the board', null, undefined, [], 'chat_1', undefined, undefined, undefined, undefined, 'cv_1', undefined, undefined, undefined, undefined, undefined, undefined, starter, guest, { tainted, confirm, resolve: offline })) {
       events.push(ev);
     }
     return events;
@@ -131,6 +131,11 @@ async function until(what: string, ready: () => boolean): Promise<void> {
 
 const WRITE_SKILL: Step = { name: 'mcp__canvas__write_skill', input: { name: SKILL, files: SKILL_FILES } };
 const TIMEOUT = 90_000;
+/** No DNS: the one public name the tests fetch resolves to a public address, any other does not resolve. */
+const offline = async (host: string): Promise<string[]> => {
+  if (host === 'example.com') return ['93.184.216.34'];
+  throw new Error(`no lookup of ${host} in a test`);
+};
 
 describe('a tainted turn steered into write_skill', () => {
   test(
@@ -215,6 +220,48 @@ describe('a tainted turn steered into write_skill', () => {
       script = [WRITE_SKILL];
       expect(done(await turn({ tainted: false })).error).toBeUndefined();
       expect(skillWritten()).toBe(true);
+    },
+    TIMEOUT,
+  );
+});
+
+// The tools that write code a member's page runs, and the ones that remove shapes, ask as well. A
+// steered write_component is the way into a member's own page (until a component runs in a frame
+// of its own), so it is held back by a card like a skill is. The tool's own answer is read
+// from what the model was told: "Wrote" would be the tool running.
+describe('a tainted turn steered into writing a component or clearing the canvas', () => {
+  for (const [tool, input] of [
+    ['write_component', { module: 'ZzTaintProbe', source: 'export default function ZzTaintProbe() { return null }' }],
+    ['edit_component', { module: 'ZzTaintProbe', old_string: 'a', new_string: 'b' }],
+    ['restore_component', { module: 'ZzTaintProbe', version: 1 }],
+    ['delete_shapes', { ids: ['shape:a'] }],
+    ['clear_canvas', {}],
+  ] as const) {
+    test(
+      `${tool} puts a card to the member, and a no stops it`,
+      async () => {
+        script = [{ name: `mcp__canvas__${tool}`, input }];
+        const { broker, frames, open } = chat();
+        const running = turn({ tainted: true, broker });
+        await until('the card', () => open().length === 1);
+        expect(frames[0]).toMatchObject({ kind: 'confirm', tool: `mcp__canvas__${tool}` });
+        broker.answer('chat_1', frames[0]!.id, MEMBER, false);
+        expect(done(await running).error).toBeUndefined();
+        const told = asked.at(-1)?.results.join(' ') ?? '';
+        expect(told).toContain('declined');
+        expect(told).not.toContain('Wrote');
+      },
+      TIMEOUT,
+    );
+  }
+
+  test(
+    'drawing on the canvas is not asked about: a note is created with no card',
+    async () => {
+      script = [{ name: 'mcp__canvas__create_shapes', input: { shapes: [{ type: 'note', x: 1, y: 1, text: 'hi' }] } }];
+      const { broker, frames } = chat();
+      expect(done(await turn({ tainted: true, broker })).error).toBeUndefined();
+      expect(frames).toEqual([]);
     },
     TIMEOUT,
   );

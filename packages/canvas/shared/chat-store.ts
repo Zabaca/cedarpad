@@ -8,7 +8,7 @@
 // closeSession() runs only when the chat shape is actually deleted (App watches
 // the editor for removed chat shapes).
 
-import { type ChatEvent, type ChatFrame, type ConfirmDecision, type TaskStatus, type TodoStatus, isChatFrame } from './chat-wire.ts';
+import { type ChatEvent, type ChatFrame, type ConfirmDecision, type TaskStatus, type TodoStatus, isChatFrame, isConfirmEvent } from './chat-wire.ts';
 import { registerStream, setBusyCheck } from '../src/idle.ts';
 import { withCanvasParam, withPadCanvasHeader } from '../src/active-canvas.ts';
 import { CANVAS_ID_HEADER } from './bridge-wire.ts';
@@ -240,7 +240,7 @@ async function rehydrate(chatId: string): Promise<void> {
   try {
     const res = await fetch(`/api/chat/${chatId}/transcript`, { headers: chatHeaders(chatId) });
     if (!res.ok) return;
-    const { config, events, busy, confirms } = (await res.json()) as { config?: { model?: string; effort?: string; forkNext?: boolean; mcp?: McpSelection }; events?: ChatEvent[]; busy?: boolean; confirms?: ChatEvent[] };
+    const { config, events, busy, confirms } = (await res.json()) as { config?: { model?: string; effort?: string; forkNext?: boolean; mcp?: McpSelection }; events?: ChatEvent[]; busy?: boolean; confirms?: unknown };
     clearBubbles(chatId);
     update(chatId, (s) => ({
       ...s,
@@ -256,7 +256,7 @@ async function rehydrate(chatId: string): Promise<void> {
     }));
     for (const ev of events ?? []) applyEvent(chatId, ev);
     // A card still waiting on a member: the replay above is the settled transcript and has none.
-    for (const ev of confirms ?? []) applyEvent(chatId, ev);
+    for (const ev of Array.isArray(confirms) ? confirms : []) if (isConfirmEvent(ev)) applyEvent(chatId, ev);
   } catch {
     /* offline / bridge not ready — leave state as-is */
   }

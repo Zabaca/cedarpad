@@ -79,3 +79,17 @@ export function isChatFrame(x: unknown): x is ChatFrame {
   const o = x as Record<string, unknown>;
   return typeof o.chatId === 'string' && typeof o.kind === 'string';
 }
+
+/** Runtime guard for a confirm card read off the transcript GET (`confirms`), which no schema parses. */
+export function isConfirmEvent(x: unknown): x is Extract<ChatEvent, { kind: 'confirm' }> {
+  if (!x || typeof x !== 'object') return false;
+  const o = x as Record<string, unknown>;
+  return (
+    o.kind === 'confirm' &&
+    typeof o.id === 'string' &&
+    typeof o.tool === 'string' &&
+    typeof o.summary === 'string' &&
+    (o.detail === undefined || typeof o.detail === 'string') &&
+    (o.decision === undefined || o.decision === 'allow' || o.decision === 'deny' || o.decision === 'timeout')
+  );
+}

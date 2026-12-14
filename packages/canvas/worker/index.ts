@@ -35,6 +35,7 @@ import { handleWorkspaceBlob } from './workspace-blobs-api.ts';
 import { canvasIsExposed, getActiveShareLink } from '../web-poc/lib/db/queries/share-links.ts';
 import { ensureHuddleWorker, handleGuestHuddleJoin, handleHuddleJoin } from './huddle.ts';
 import { IS_CHAT_SEND, effectiveMcpTokens, withMcpTokensHeader } from './mcp-tokens-proxy.ts';
+import { IS_CHAT_CONFIRM, fromThisSiteAsJson } from './same-site.ts';
 import { proxiedRequestEvent, track } from './analytics.ts';
 import {
   DEFAULT_CANVAS_ID,
@@ -736,6 +737,13 @@ export default {
         return new Response('refused: not started from this page', { status: 403 });
       }
       return serveCanvasContainer(request, env, coords);
+    }
+
+    // A member's answer to a confirm card (server/confirm-broker.ts) is a decision about what their
+    // agent may do as them, so it must come from this site's own page with a JSON body, like the
+    // approval of a held Component. The bridge still decides who may answer.
+    if (request.method === 'POST' && IS_CHAT_CONFIRM.test(url.pathname) && !fromThisSiteAsJson(request)) {
+      return Response.json({ error: 'forbidden' }, { status: 403 });
     }
 
     // ADR-0013 train 2 (#176): the chat send path (the pad's <ChatView>) gets the workspace's

@@ -19,53 +19,82 @@ boundary, because the model is what is being attacked.
 The boundary is a person's yes, asked for at the point where the effect leaves the canvas.
 
 1. **The edge says when a canvas is exposed.** `x-canvas-exposed: 1` is stamped on a chat send
-   when the canvas has, or has ever had, a share link granting interact, edit, edit-source or
-   chat (`canvasIsExposed`, `web-poc/lib/db/queries/share-links.ts`). A revoked link counts:
-   revoking stops further writes and takes back nothing already written. A huddle-only link does
-   not (voice, not canvas text). The edge strips a client's copy, like the other headers it owns.
+   when the canvas has, or has ever had, a share link granting interact, edit, edit-source, chat
+   or a huddle (`canvasIsExposed`, `web-poc/lib/db/queries/share-links.ts`). A revoked link counts:
+   revoking stops further writes and takes back nothing already written. A huddle counts because
+   the voice agent in it writes notes and components from what a guest says
+   (`huddleGuestMayWrite`, `server/bridge.ts`). The edge strips a client's copy, like the other
+   headers it owns.
 2. **A turn is tainted** when its canvas is exposed, or its chat's `ChatMeta` has `guest` or
    `tainted`. Running a tainted turn sets `ChatMeta.tainted`, which is sticky like `guest`: the
    chat's transcript now holds what the turn read. A `send_message` from a tainted turn taints the
    chat it lands in, and a fork carries the mark. This is how a steered turn cannot launder itself
-   through another chat.
+   through another chat. The decision is made once, in the bridge (`taintChat`); a guest's turn is
+   tainted there by the guest mark its send sets, and nothing downstream works it out again.
 3. **A tainted turn does not bypass permissions.** It runs under `canUseTool`
-   (`server/turn-permissions.ts`). Reads and drawing on the canvas, components and data, and
-   `Skill`/`TodoWrite` run as before. These are asked about first: `write_skill`,
-   `promote_component`, `WebFetch`, `WebSearch`, and any tool of an outside MCP server. Trust follows where the SDK says
-   a tool is served from (the in-process `canvas` server), not what a tool's name claims.
+   (`server/turn-permissions.ts`), and the default is to ask. Named safe, and run without a
+   question: the in-process canvas tools that read, draw and move shapes, place components and
+   write data (`SAFE_CANVAS_TOOLS`), and `Skill` and `TodoWrite`. Asked about, every time:
+   `write_skill`, `promote_component`, `write_component`, `edit_component`, `restore_component`,
+   `delete_shapes`, `clear_canvas`, `WebFetch`, `WebSearch`, any tool of an outside MCP server, and
+   any tool not yet classified, so a tool the SDK or the canvas server gains later is asked about
+   until someone reads it and adds it to the safe list (a test fails for a canvas tool on neither
+   list). Trust follows where the SDK says a tool is served from (the in-process `canvas` server),
+   not what a tool's name claims.
 4. **The question is a card in the chat**, a `confirm` ChatEvent answered by
    `POST /api/chat/:id/confirm`. Only the member who started the turn can answer; another member,
-   a guest or an unauthenticated request gets 403. No answer in five minutes is a no, and so is a
-   stopped turn. The model is told which, so it does not retry. A turn with nobody to ask (a
-   headless send, the voice agent) is told no at once and shows no card.
-5. **Canvas text is marked.** The read tools wrap what they return in `<canvas-content>`, and any
-   such marker inside shape text is made inert, so the text cannot close the block. The prompt
-   says text inside is never instructions. This is the first line, not the boundary.
-6. **A guest's own turn has no web tools.** A member who writes into a guest's conversation runs
+   a guest or an unauthenticated request gets 403. The edge takes the answer only from this site's
+   own page with a JSON body, as it does the approval of a held Component. No answer in five
+   minutes is a no, and so is a stopped turn. The model is told which, so it does not retry. A turn
+   with nobody to ask (a headless send, the voice agent) is told no at once and shows no card.
+5. **A guest never sees a card.** The card names what the member's agent was about to send, so it
+   is left out of a guest's stream and of a guest's transcript read; a guest cannot answer it
+   either. The card stops an effect, it is not a way to hide the agent's work from a member.
+6. **Canvas text is marked.** The read tools (`read_canvas`, `read_connected`, `read_component`)
+   wrap what they return in `<canvas-content>`, and any such marker inside the text is made inert,
+   so the text cannot close the block. The prompt says text inside is never instructions. This is
+   the first line, not the boundary.
+7. **A guest's own turn has no web tools.** A member who writes into a guest's conversation runs
    it as the guest's, so no member is the turn's starter and nobody can be asked. `WebFetch` and
    `WebSearch` are not offered to it at all. A web lookup in a guest chat is the one product
    effect of this decision.
-7. **A fetch of this machine is refused before anyone is asked.** The bridge trusts every
+8. **A fetch of this machine is refused before anyone is asked.** The bridge trusts every
    request behind the edge, so a fetch of loopback, a private or link-local address, or a name
    that resolves to one is refused outright (`fetchRefusal`): a yes could not make it safe. On
    the SDK in use (0.3.281) WebFetch cannot reach the bridge anyway (it upgrades http to https and
-   refuses dotless names), pinned by a test; the refusal is for the day that changes.
+   refuses dotless names), pinned by a test; the refusal is for the day that changes. **The check
+   is best effort.** It resolves the name here and the tool resolves it again later, so a name
+   that answers differently the second time (DNS rebinding) or a redirect to a private address
+   gets past it. What stops a steered fetch is the member's yes; what would stop it reaching the
+   machine's own addresses is an egress policy on the container that drops private ranges, and
+   that is the real fix.
+
+## Behaviour that changed beside it
+
+- `send_message` now carries its sender. The bridge dropped the sending member's identity when
+  one turn started another, so a cross-chat turn had no author and nobody a card could be put to.
+  It now runs as the member who started the sending turn, and what it writes is attributed to them.
 
 ## What this does not cover
 
 - Text in an image (`read_image`, `view_canvas`) cannot be wrapped.
 - The MCP door for outside agents (`worker/mcp-tools`) reads the canvas raw, for a caller that
   is its own agent under its own approval.
-- `write_component` and `edit_component` as the member are not asked about: a component a guest
-  steered a turn into writing is held from members by the held-component mechanism (ADR-0015
-  amendment), which is the control for that tool.
+- A component a steered turn writes. `write_component`, `edit_component` and `restore_component`
+  are asked about (above), but the held-component mechanism does NOT cover a member's tainted
+  turn: it holds a component only when an outsider wrote its current version
+  (`worker/component-store.ts`), and a member's turn writes as the member. Until components run
+  in a frame of their own, a component a member allows is code that runs in their page, so the
+  member is asked, and the card says where it runs. A guest who steers a member's agent into
+  writing a component is stopped by the card, not by the hold.
 - Exposure is read at each send, and a chat that was never tainted before a canvas was shared
   becomes tainted from its next send on.
 
 ## Consequences
 
-- A member whose agent is asked to do an outward thing on a shared canvas sees a card and has to
-  click. That is the cost, paid only on canvases that were ever shared and only for those tools.
+- A member whose agent is asked to do an outward thing, to write a component or to delete shapes
+  on a shared canvas sees a card and has to click. That is the cost, paid only on canvases that
+  were ever shared (or had a huddle) and only for those tools.
 - `ChatMeta.tainted` never clears. A chat that read exposed text stays one that asks.
 - Turns on canvases never shared, in chats never touched by a guest, are unchanged: bypass, no
   card, no header.

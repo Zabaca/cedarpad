@@ -925,6 +925,46 @@ describe('the edge owns x-canvas-author', () => {
   });
 });
 
+// A member's answer to a confirm card decides what their agent may do as them, so the edge takes it
+// only from this site's own page, with a JSON body, as the approval of a held Component does. What
+// the bridge does with an answer (who may give it) is tested in server/tainted-chat.test.ts.
+describe('the confirm answer comes from this site’s own page', () => {
+  beforeEach(() => {
+    workspaceRecord = { id: 'default' };
+    served = [];
+  });
+  const body = JSON.stringify({ id: 'c1', allow: true });
+  const answer = (headers: Record<string, string>) =>
+    worker.fetch(new Request('https://app.cedarpad.com/api/chat/chat_1/confirm', { method: 'POST', headers, body }), env);
+  const OWN = { origin: 'https://app.cedarpad.com', 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' };
+
+  test('this site, JSON: reaches the bridge, stamped with the member as author', async () => {
+    servedAuthorHeaders = [];
+    const res = await answer(OWN);
+    expect(res.status).toBe(200);
+    expect(served).toHaveLength(1);
+    expect(servedAuthorHeaders).toEqual(['u_1']);
+  });
+
+  test('another site, no Origin and no Sec-Fetch-Site, or a body that is not JSON: 403, and the bridge is never asked', async () => {
+    for (const headers of [
+      { ...OWN, origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' },
+      { ...OWN, 'sec-fetch-site': 'cross-site' },
+      { 'content-type': 'application/json' },
+      { ...OWN, 'content-type': 'text/plain' },
+      { origin: 'https://app.cedarpad.com', 'sec-fetch-site': 'same-origin' },
+    ]) {
+      expect((await answer(headers)).status, JSON.stringify(headers)).toBe(403);
+    }
+    expect(served).toEqual([]);
+  });
+
+  test('the check is for the answer only: a send and a transcript read are not held to it', async () => {
+    expect((await worker.fetch(new Request('https://app.cedarpad.com/api/chat/chat_1/transcript'), env)).status).toBe(200);
+    expect(served).toHaveLength(1);
+  });
+});
+
 // x-canvas-exposed tells the bridge that a send's canvas has (or had) a share link letting a guest
 // write text the agent will read, so the turn is tainted (confirms outward tools). The edge is its
 // only writer: stamped on a chat send for such a canvas, and a client-sent value never survives.

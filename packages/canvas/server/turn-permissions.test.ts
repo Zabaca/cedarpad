@@ -1,47 +1,78 @@
 // The permission decision of a tainted turn (server/turn-permissions.ts), without a model: which
-// calls are outward, where a fetch may go, and what the callback answers for each. The same
+// calls are asked about, where a fetch may go, and what the callback answers for each. The same
 // decision under the real SDK is in server/tainted-turn.test.ts.
 
 import { describe, expect, test } from 'bun:test';
 
 import type { CanUseTool } from '@anthropic-ai/claude-agent-sdk';
 
-import { type ConfirmRequest, fetchRefusal, isPrivateAddress, outwardCall, taintedCanUseTool, turnPermissions } from './turn-permissions.ts';
+import { createStore } from '../src/store.ts';
+import { createCanvasToolDefs } from './agent.ts';
+import { ASKED_CANVAS_TOOLS, type ConfirmRequest, SAFE_CANVAS_TOOLS, askAbout, fetchRefusal, isPrivateAddress, taintedCanUseTool, turnPermissions } from './turn-permissions.ts';
 
 const canvasServer = { name: 'canvas', source: 'sdk' };
 
 describe('which calls a tainted turn asks about', () => {
   test('write_skill, promote_component, WebFetch, WebSearch and any outside MCP tool', () => {
-    expect(outwardCall('mcp__canvas__write_skill', { name: 'weekly', files: [{}, {}] }, canvasServer)?.summary).toContain('"weekly" (2 files)');
-    expect(outwardCall('mcp__canvas__promote_component', { module: 'Card' }, canvasServer)?.summary).toContain('"Card"');
-    expect(outwardCall('WebFetch', { url: 'https://example.com/a', prompt: 'x' })?.summary).toContain('https://example.com/a');
-    expect(outwardCall('WebSearch', { query: 'cedar' })?.summary).toContain('"cedar"');
-    expect(outwardCall('mcp__ledger__create_entry', { x: 1 }, { name: 'ledger', source: 'user' })?.summary).toContain('"ledger"');
+    expect(askAbout('mcp__canvas__write_skill', { name: 'weekly', files: [{}, {}] }, canvasServer)?.summary).toContain('"weekly" (2 files)');
+    expect(askAbout('mcp__canvas__promote_component', { module: 'Card' }, canvasServer)?.summary).toContain('"Card"');
+    expect(askAbout('WebFetch', { url: 'https://example.com/a', prompt: 'x' })?.summary).toContain('https://example.com/a');
+    expect(askAbout('WebSearch', { query: 'cedar' })?.summary).toContain('"cedar"');
+    expect(askAbout('mcp__ledger__create_entry', { x: 1 }, { name: 'ledger', source: 'user' })?.summary).toContain('"ledger"');
+  });
+
+  test('so do the tools that write code a member’s page runs, and the ones that remove shapes', () => {
+    const asked = (tool: string, input: Record<string, unknown>) => askAbout(`mcp__canvas__${tool}`, input, canvasServer)?.summary;
+    expect(asked('write_component', { module: 'Card', source: 'export default () => null' })).toContain('"Card"');
+    expect(asked('write_component', { module: 'Card', source: 'x' })).toContain('runs in the page of everyone');
+    expect(asked('edit_component', { module: 'Card', old_string: 'a', new_string: 'b' })).toContain('"Card"');
+    expect(asked('restore_component', { module: 'Card', version: 3 })).toContain('version 3');
+    expect(asked('delete_shapes', { ids: ['a', 'b'] })).toContain('2 shapes');
+    expect(asked('clear_canvas', {})).toContain('every shape');
   });
 
   test('the card carries what the tool would be given, as text', () => {
-    expect(outwardCall('WebFetch', { url: 'https://example.com/?q=secret', prompt: 'x' })?.detail).toContain('secret');
+    expect(askAbout('WebFetch', { url: 'https://example.com/?q=secret', prompt: 'x' })?.detail).toContain('secret');
   });
 
-  test('reading and drawing on the canvas, components and data, Skill and TodoWrite are not asked about', () => {
-    for (const name of ['read_canvas', 'read_connected', 'create_shapes', 'write_component', 'edit_component', 'write_data', 'place_component', 'send_message', 'adopt_shared_component', 'call_component']) {
-      expect(outwardCall(`mcp__canvas__${name}`, {}, canvasServer), name).toBeNull();
+  test('the canvas tools named safe, Skill and TodoWrite are not asked about', () => {
+    for (const name of SAFE_CANVAS_TOOLS) expect(askAbout(`mcp__canvas__${name}`, {}, canvasServer), name).toBeNull();
+    expect(askAbout('Skill', { skill: 'workspace:x' })).toBeNull();
+    expect(askAbout('TodoWrite', {})).toBeNull();
+  });
+
+  // The default is ask: a tool nobody has classified is asked about, so a tool the SDK or the
+  // canvas server gains later is safe until someone reads it and adds it to the safe list.
+  test('a tool nobody has classified is asked about, built in or not', () => {
+    expect(askAbout('Bash', { command: 'curl https://example.com' })).not.toBeNull();
+    expect(askAbout('NotebookEdit', {})).not.toBeNull();
+    expect(askAbout('mcp__canvas__a_tool_added_next_year', {}, canvasServer)).not.toBeNull();
+    expect(askAbout('mcp__canvas__', {}, canvasServer)).not.toBeNull();
+  });
+
+  // A tool added to the canvas server without a decision here would be asked about on every call
+  // (safe, but a member would meet a card for a tool that only reads): this fails until a person
+  // says which list it belongs to.
+  test('every tool the canvas server offers is on exactly one of the two lists', () => {
+    const names = createCanvasToolDefs(createStore([]), undefined, 'chat_1', 'cv_1', undefined, () => ({ ok: true }), undefined, () => true as never).map((d) => d.name);
+    expect(names.length).toBeGreaterThan(20);
+    for (const name of names) {
+      expect(SAFE_CANVAS_TOOLS.has(name) !== ASKED_CANVAS_TOOLS.has(name), name).toBe(true);
     }
-    expect(outwardCall('Skill', { skill: 'workspace:x' })).toBeNull();
-    expect(outwardCall('TodoWrite', {})).toBeNull();
+    for (const listed of [...SAFE_CANVAS_TOOLS, ...ASKED_CANVAS_TOOLS]) expect(names, `${listed} is listed but the server has no such tool`).toContain(listed);
   });
 
   // Trust follows where the SDK says a tool is served from, not what the prefix in its name
   // claims: a configured server that calls itself `canvas` is an outside server, and its
-  // `write_skill` is the one a member is asked about, not the in-process one.
+  // `read_canvas` is asked about like any other outside tool.
   test('a configured server named "canvas" is an outside server', () => {
-    expect(outwardCall('mcp__canvas__read_canvas', {}, { name: 'canvas', source: 'user' })).not.toBeNull();
-    expect(outwardCall('mcp__canvas__read_canvas', {}, { name: 'canvas', source: 'sdk' })).toBeNull();
+    expect(askAbout('mcp__canvas__read_canvas', {}, { name: 'canvas', source: 'user' })).not.toBeNull();
+    expect(askAbout('mcp__canvas__read_canvas', {}, { name: 'canvas', source: 'sdk' })).toBeNull();
   });
 
   test('an SDK that does not say where a tool is served from falls back to the prefix', () => {
-    expect(outwardCall('mcp__canvas__read_canvas', {})).toBeNull();
-    expect(outwardCall('mcp__ledger__x', {})).not.toBeNull();
+    expect(askAbout('mcp__canvas__read_canvas', {})).toBeNull();
+    expect(askAbout('mcp__ledger__x', {})).not.toBeNull();
   });
 });
 
@@ -62,8 +93,12 @@ describe('where a fetch may go', () => {
       'http://0.0.0.0:4511/',
       'http://[::1]:4511/',
       'http://[::ffff:127.0.0.1]/',
+      'http://[::7f00:1]/', // the deprecated IPv4-compatible form of 127.0.0.1
+      'http://[64:ff9b::7f00:1]/', // NAT64 of 127.0.0.1
+      'http://[64:ff9b:1::1]/', // local-use NAT64
       'http://[fd00::1]/',
       'http://[fe80::1]/',
+      'http://[fec0::1]/', // site-local
     ]) {
       expect(await fetchRefusal(url, noDns), url).not.toBeNull();
     }
@@ -103,6 +138,8 @@ describe('where a fetch may go', () => {
     expect(isPrivateAddress('100.64.0.0')).toBe(true);
     expect(isPrivateAddress('8.8.8.8')).toBe(false);
     expect(isPrivateAddress('2001:4860:4860::8888')).toBe(false);
+    expect(isPrivateAddress('64:ff9b::808:808')).toBe(false); // NAT64 of 8.8.8.8, a public address
+    expect(isPrivateAddress('feff::1')).toBe(true);
     expect(isPrivateAddress('garbage')).toBe(true);
   });
 });
@@ -118,7 +155,7 @@ describe('the callback of a tainted turn', () => {
   };
   const publicHost = async () => ['93.184.216.34'];
 
-  test('a tool that is not outward is allowed without asking anyone', async () => {
+  test('a tool named safe is allowed without asking anyone', async () => {
     const { asked, confirm } = asking('deny');
     const decide = taintedCanUseTool(confirm, publicHost);
     expect(await call(decide, 'mcp__canvas__create_shapes', { shapes: [] }, canvasServer)).toEqual({ behavior: 'allow', updatedInput: { shapes: [] } });
@@ -126,13 +163,30 @@ describe('the callback of a tainted turn', () => {
     expect(asked).toEqual([]);
   });
 
-  test('an outward tool is allowed only when the member says allow, and the card names it', async () => {
+  test('an asked tool is allowed only when the member says allow, and the card names it', async () => {
     const yes = asking('allow');
     const input = { name: 'weekly', files: [{ path: 'SKILL.md', content: 'x' }] };
     expect(await call(taintedCanUseTool(yes.confirm), 'mcp__canvas__write_skill', input, canvasServer)).toEqual({ behavior: 'allow', updatedInput: input });
     expect(yes.asked).toHaveLength(1);
     expect(yes.asked[0]?.tool).toBe('mcp__canvas__write_skill');
     expect(yes.asked[0]?.detail).toContain('SKILL.md');
+  });
+
+  test('write_component, edit_component, restore_component, delete_shapes and clear_canvas wait for a yes', async () => {
+    for (const [tool, input] of [
+      ['write_component', { module: 'Card', source: 'x' }],
+      ['edit_component', { module: 'Card', old_string: 'a', new_string: 'b' }],
+      ['restore_component', { module: 'Card', version: 1 }],
+      ['delete_shapes', { ids: ['a'] }],
+      ['clear_canvas', {}],
+    ] as const) {
+      const no = asking('deny');
+      const r = await call(taintedCanUseTool(no.confirm), `mcp__canvas__${tool}`, input, canvasServer);
+      expect(r, tool).toMatchObject({ behavior: 'deny' });
+      expect(no.asked, tool).toHaveLength(1);
+      const yes = asking('allow');
+      expect(await call(taintedCanUseTool(yes.confirm), `mcp__canvas__${tool}`, input, canvasServer), tool).toMatchObject({ behavior: 'allow' });
+    }
   });
 
   test('a no and a timeout are both a deny, and each tells the model why', async () => {
@@ -142,8 +196,8 @@ describe('the callback of a tainted turn', () => {
     expect(late).toMatchObject({ behavior: 'deny', message: expect.stringContaining('did not answer in five minutes') });
   });
 
-  test('with nobody to ask, an outward tool is refused, never allowed', async () => {
-    for (const [name, input] of [['mcp__canvas__write_skill', { name: 'x', files: [] }], ['mcp__canvas__promote_component', { module: 'A' }], ['WebSearch', { query: 'x' }], ['mcp__ledger__x', {}]] as const) {
+  test('with nobody to ask, an asked tool is refused, never allowed', async () => {
+    for (const [name, input] of [['mcp__canvas__write_skill', { name: 'x', files: [] }], ['mcp__canvas__write_component', { module: 'A', source: '' }], ['mcp__canvas__promote_component', { module: 'A' }], ['WebSearch', { query: 'x' }], ['mcp__ledger__x', {}]] as const) {
       const r = await call(taintedCanUseTool(undefined, publicHost), name, input, name.startsWith('mcp__ledger') ? { name: 'ledger', source: 'user' } : name.startsWith('mcp__canvas') ? canvasServer : undefined);
       expect(r, name).toMatchObject({ behavior: 'deny' });
     }
@@ -166,15 +220,15 @@ describe('the callback of a tainted turn', () => {
 
 describe('what the SDK is told', () => {
   test('a tainted turn is given canUseTool and is never bypass', () => {
-    const tainted = turnPermissions(true, async () => 'allow');
+    const tainted = turnPermissions({ tainted: true, confirm: async () => 'allow' });
     expect(tainted.permissionMode).toBe('default');
     expect(typeof (tainted as { canUseTool?: unknown }).canUseTool).toBe('function');
     // Without a confirm seam it is still not bypass: it asks nobody and refuses.
-    expect(turnPermissions(true).permissionMode).toBe('default');
+    expect(turnPermissions({ tainted: true }).permissionMode).toBe('default');
   });
 
   test('an untainted turn is bypass, as it was', () => {
-    const plain = turnPermissions(false);
+    const plain = turnPermissions({ tainted: false });
     expect(plain).toEqual({ permissionMode: 'bypassPermissions' });
     expect('canUseTool' in plain).toBe(false);
   });

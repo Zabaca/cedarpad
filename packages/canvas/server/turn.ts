@@ -173,8 +173,7 @@ export async function runTurnAsync(input: TurnInput, deps: TurnDeps): Promise<vo
       guest ?? false,
       // The member asked is whoever started the turn. A guest's turn has none (its author is a
       // guest's mark), and the broker denies at once rather than wait for an answer nobody may give.
-      tainted ?? false,
-      deps.confirms ? (req) => deps.confirms!.ask(chatId, author ?? null, req) : undefined,
+      { tainted: tainted ?? false, confirm: deps.confirms ? (req) => deps.confirms!.ask(chatId, author ?? null, req) : undefined },
     )) {
       if (ev.kind === 'done' && ev.sessionId) finalSessionId = ev.sessionId;
       if (ev.kind === 'init') {

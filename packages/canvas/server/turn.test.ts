@@ -240,7 +240,7 @@ describe('runTurnAsync: the agent draws into the room (#310)', () => {
 describe('runTurnAsync: the turn is attributed to whoever started it', () => {
   // The Records a turn's tools land name its author (ADR-0022 decision 4); runChat binds the
   // canvas tools' stores to it. A guest send has none, and nothing stands in for it.
-  // Two of runChat's arguments (17 and 18, before `tainted` and `confirm`): who the turn is by,
+  // Two of runChat's arguments (17 and 18, before `permissions`): who the turn is by,
   // then whether it is a guest's.
   const lastArgs = async (over: Partial<TurnInput>) => {
     let seen: unknown[] = ['unset'];
@@ -371,8 +371,7 @@ describe('mcpTokens reach runChat', () => {
 // to the chat and to the member who started the turn, binds the sender's taint into send_message,
 // and closes any card still open when it ends.
 describe('a tainted turn', () => {
-  const TAINTED_ARG = 19; // runChat(…, author, guest, tainted, confirm)
-  const CONFIRM_ARG = 20;
+  const PERMISSIONS_ARG = 19; // runChat(…, author, guest, { tainted, confirm })
   const SEND_ARG = 13;
 
   /** A runChat that records what it was given, and asks once through the confirm seam it was handed. */
@@ -380,7 +379,7 @@ describe('a tainted turn', () => {
     const seen: unknown[][] = [];
     const runChat = (async function* (...args: unknown[]): AsyncGenerator<ChatEvent> {
       seen.push(args);
-      if (ask) await (args[CONFIRM_ARG] as (r: unknown) => Promise<unknown>)({ tool: 'WebSearch', summary: 's', signal: new AbortController().signal });
+      if (ask) await ((args[PERMISSIONS_ARG] as { confirm: (r: unknown) => Promise<unknown> }).confirm)({ tool: 'WebSearch', summary: 's', signal: new AbortController().signal });
       yield { kind: 'done', sessionId: 'sess_1', costUsd: 0 } satisfies ChatEvent;
     }) as unknown as TurnDeps['runChat'];
     return { seen, runChat };
@@ -389,10 +388,10 @@ describe('a tainted turn', () => {
   test('runChat is told it is tainted, and an ordinary turn is not', async () => {
     const tainted = recording();
     await runTurnAsync(input({ tainted: true }), recordingDeps({ runChat: tainted.runChat }).deps);
-    expect(tainted.seen[0]?.[TAINTED_ARG]).toBe(true);
+    expect((tainted.seen[0]?.[PERMISSIONS_ARG] as { tainted: boolean }).tainted).toBe(true);
     const plain = recording();
     await runTurnAsync(input(), recordingDeps({ runChat: plain.runChat }).deps);
-    expect(plain.seen[0]?.[TAINTED_ARG]).toBe(false);
+    expect((plain.seen[0]?.[PERMISSIONS_ARG] as { tainted: boolean }).tainted).toBe(false);
   });
 
   test('a confirm asked by the agent goes to this chat, for the member who started the turn', async () => {

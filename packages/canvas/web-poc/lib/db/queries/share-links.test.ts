@@ -140,13 +140,14 @@ describe("canvasIsExposed: has a guest ever been able to put text in front of an
     expect(await canvasIsExposed(db, "cv_x_default")).toBe(true);
   });
 
-  it("each capability alone exposes it: interact, edit, edit-source, chat", async () => {
-    const off = { guestInteract: false, guestEdit: false, guestEditSource: false, guestChat: false };
+  it("each capability alone exposes it: interact, edit, edit-source, chat, huddle", async () => {
+    const off = { guestInteract: false, guestEdit: false, guestEditSource: false, guestChat: false, guestHuddle: false };
     for (const [canvas, on] of [
       ["cv_x_interact", { guestInteract: true }],
       ["cv_x_edit", { guestEdit: true }],
       ["cv_x_source", { guestEditSource: true }],
       ["cv_x_chat", { guestChat: true }],
+      ["cv_x_huddle_alone", { guestHuddle: true }],
     ] as const) {
       await mint(canvas, { ...off, ...on });
       expect(await canvasIsExposed(db, canvas), canvas).toBe(true);
@@ -160,10 +161,13 @@ describe("canvasIsExposed: has a guest ever been able to put text in front of an
     expect(await canvasIsExposed(db, "cv_x_revoked")).toBe(true);
   });
 
-  it("a huddle-only link does not (voice, not canvas text), nor a link that grants nothing", async () => {
+  it("a huddle-only link does too: the voice agent writes notes from what a guest says", async () => {
     await mint("cv_x_huddle", { guestHuddle: true, guestInteract: false });
+    expect(await canvasIsExposed(db, "cv_x_huddle")).toBe(true);
+  });
+
+  it("a link that grants nothing does not", async () => {
     await mint("cv_x_nothing", { guestInteract: false });
-    expect(await canvasIsExposed(db, "cv_x_huddle")).toBe(false);
     expect(await canvasIsExposed(db, "cv_x_nothing")).toBe(false);
   });
 

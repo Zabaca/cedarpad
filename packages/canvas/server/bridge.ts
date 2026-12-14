@@ -584,7 +584,9 @@ export function sendToChat(targetChatId: string, message: string, canvasId?: str
  * Is the turn about to run in `chatId` tainted (`server/turn-permissions.ts`)? It is if the caller
  * says so (`now`: the canvas is exposed, or the message came from a tainted turn) or the chat
  * already is: a guest has spoken in it, or an earlier turn of it was tainted. A tainted turn
- * marks its chat, and the mark is kept with the conversation like the guest's is.
+ * marks its chat, and the mark is kept with the conversation like the guest's is. This is the ONE
+ * place that decides: a guest's turn is tainted here by the guest mark its send set first, and
+ * nothing downstream (`runTurn`, `runChat`) works it out again.
  */
 function taintChat(chatId: string, now: boolean): boolean {
   const meta = chatMeta.get(chatId);
@@ -1190,7 +1192,7 @@ export async function handleRequest(req: Request): Promise<Response> {
       // Tainted: the edge says the canvas is exposed to guests (CANVAS_EXPOSED_HEADER), or this
       // chat already is one a guest spoke in or a tainted turn ran in. A tainted turn asks its
       // member before an outward tool runs (server/turn-permissions.ts), and the chat stays so.
-      const tainted = taintChat(chatId, req.headers.get(CANVAS_EXPOSED_HEADER) === '1' || !!guestCanvas);
+      const tainted = taintChat(chatId, req.headers.get(CANVAS_EXPOSED_HEADER) === '1');
       // WHOSE SCREEN this turn may move (presentation only — see CANVAS_VIEWER_HEADER).
       const viewer = req.headers.get(CANVAS_VIEWER_HEADER) ?? undefined;
       // Belt on top of the edge gate: a guest turn is a PLAIN chat turn on the link's canvas —
@@ -1279,8 +1281,8 @@ export async function handleRequest(req: Request): Promise<Response> {
       const events = meta.sessionId ? await loadSessionTranscript(SESSIONS_DIR, meta.sessionId) : [];
       // `busy`: is a turn in flight for this chat RIGHT NOW (ADR-0011)? A mid-run opener
       // missed the init frame, so rehydrate is how it learns to queue sends instead of 409ing.
-      // `confirms`: the cards still waiting on a member, so a tab that opens mid-turn shows them.
-      return json({ config: { model: meta.model, effort: meta.effort, forkNext: meta.forkNext, ...(meta.mcp ? { mcp: meta.mcp } : {}) }, events, busy: chatHub.busy(chatId), confirms: confirmBroker.pending(chatId) });
+      // `confirms`: the cards still waiting on a member, so a tab that opens mid-turn shows them (none for a guest).
+      return json({ config: { model: meta.model, effort: meta.effort, forkNext: meta.forkNext, ...(meta.mcp ? { mcp: meta.mcp } : {}) }, events, busy: chatHub.busy(chatId), confirms: guestCanvas ? [] : confirmBroker.pending(chatId) });
     }
     // POST /api/chat/:id/interrupt — abort the in-flight turn (Esc / Stop).
     const interruptRoute = /^\/api\/chat\/([^/]+)\/interrupt$/.exec(path);

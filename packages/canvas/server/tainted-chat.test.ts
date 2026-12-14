@@ -216,4 +216,15 @@ describe('the answer to a confirm card', () => {
     confirmBroker.settle(chat);
     await decision;
   });
+
+  test('a guest who reads the same chat is shown no card: it names what the agent was about to send', async () => {
+    const chat = unique('c_guest_read');
+    chatHub.bindCanvas(chat, 'cv_g');
+    const { decision } = ask(chat);
+    const res = await handleRequest(new Request(`http://localhost/api/chat/${chat}/transcript`, { headers: { 'x-guest-canvas': 'cv_g' } }));
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { confirms: unknown[] }).confirms).toEqual([]);
+    confirmBroker.settle(chat);
+    await decision;
+  });
 });

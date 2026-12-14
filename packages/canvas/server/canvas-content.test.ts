@@ -56,6 +56,18 @@ describe('read tools wrap the canvas text in a marker', () => {
     expect(text.match(/<\/canvas-content>/g)).toHaveLength(1);
   });
 
+  // A guest who can edit source, or whose own conversation wrote a module, puts text in front of
+  // the agent through `read_component` as much as through a shape.
+  test('read_component answers inside the marker too', async () => {
+    const defs = createCanvasToolDefs(createStore([]), undefined, 'chat_1', 'cv_1') as unknown as Def[];
+    const out = await (defs.find((d) => d.name === 'read_component') as Def).handler({ module: 'MarkdownCard' } as never, undefined as never);
+    const text = out.content.map((c) => c.text ?? '').join('');
+    expect(out.isError).toBeFalsy();
+    expect(text.startsWith('<canvas-content>\n')).toBe(true);
+    expect(text.endsWith('\n</canvas-content>')).toBe(true);
+    expect(text.match(/<\/canvas-content>/g)).toHaveLength(1);
+  });
+
   test('a tool error is the tool’s own words and is not wrapped', async () => {
     const defs = createCanvasToolDefs(createStore([]), undefined, undefined, 'cv_1') as unknown as Def[];
     const out = await (defs.find((d) => d.name === 'read_connected') as Def).handler({} as never, undefined as never);
