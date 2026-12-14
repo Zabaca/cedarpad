@@ -50,7 +50,7 @@ mock.module('./sandbox-runtime.ts', () => ({
     servedExposedHeaders.push(req.headers.get('x-canvas-exposed'));
     servedAllowedHeaders.push(req.headers.get('x-canvas-allowed'));
     servedHiddenHeaders.push(req.headers.get('x-canvas-hidden'));
-    return new Response('pad-html', containerAnswer);
+    return new Response(containerAnswer.status === 304 ? null : 'pad-html', containerAnswer);
   },
   serveCanvasContainer: (_req: Request, _env: unknown, coords: SandboxCoords) => {
     servedContainer.push(coords);
@@ -297,6 +297,32 @@ describe("a Component a guest wrote and a member's browser", () => {
     queryRows = [record(GUEST)]; // every lookup would answer "by a guest"
     for (const path of ['/src/canvas-cv_1/components/Card.json', '/shared/components/Card.tsx', '/src/canvas-components/Card.tsx']) {
       expect(await (await asMember(path)).text()).toBe('pad-html');
+    }
+  });
+
+  // The dev server answers a conditional request (a member's reload asks for the same URL again,
+  // and so does a module imported again after the page's reuse window) with a 304 BEFORE it sets
+  // its response headers, so the 304 has no `x-components-sandboxed`. Swapping it for the
+  // stand-in would break the card on every reload.
+  test("a 304 to the frame pad's fetch, with no container header, passes untouched", async () => {
+    session = { user: { id: 'u_1' } };
+    workspaceRecord = { id: 'ws_1' };
+    containerAnswer = { status: 304 };
+    queryRows = [record(GUEST)];
+    const res = await asMember(moduleUrl, { headers: { ...FETCH, 'if-none-match': 'W/"abc"' } });
+    expect(res.status).toBe(304);
+    expect(await res.text()).toBe('');
+  });
+
+  test('a 304 to a script load (the old pad) is still the stand-in, and so is one to a request that says nothing', async () => {
+    session = { user: { id: 'u_1' } };
+    workspaceRecord = { id: 'ws_1' };
+    containerAnswer = { status: 304 };
+    queryRows = [record(GUEST)];
+    for (const headers of [{ ...SCRIPT, 'if-none-match': 'W/"abc"' }, { 'if-none-match': 'W/"abc"' }]) {
+      const res = await asMember(moduleUrl, { headers });
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain('heldStub(');
     }
   });
 

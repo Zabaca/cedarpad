@@ -128,8 +128,8 @@ describe("a request for a Component a guest wrote, behind a container from befor
   });
 
   test("runsGuestModuleInFrame is true only for a container that says it runs the frame AND the frame pad's own fetch", () => {
-    const sandboxed = new Headers({ [COMPONENTS_SANDBOXED_HEADER]: '1' });
-    const older = new Headers();
+    const sandboxed = { status: 200, headers: new Headers({ [COMPONENTS_SANDBOXED_HEADER]: '1' }) };
+    const older = { status: 200, headers: new Headers() };
     const dest = (value?: string) => new Headers(value === undefined ? {} : { 'sec-fetch-dest': value });
     expect(runsGuestModuleInFrame(dest('empty'), sandboxed)).toBe(true);
     expect(runsGuestModuleInFrame(dest('script'), sandboxed)).toBe(false);
@@ -137,6 +137,17 @@ describe("a request for a Component a guest wrote, behind a container from befor
     expect(runsGuestModuleInFrame(dest('empty'), older)).toBe(false);
     expect(runsGuestModuleInFrame(dest('script'), older)).toBe(false);
     expect(runsGuestModuleInFrame(dest(), older)).toBe(false);
+  });
+
+  // The dev server answers a conditional request with a 304 before it sets its headers, so a
+  // current container's 304 has no mark. The frame pad's fetch passes on it; nothing else does.
+  test('a 304 passes for the frame pads fetch without the container header, and for nothing else', () => {
+    const notModified = { status: 304, headers: new Headers() };
+    const dest = (value?: string) => new Headers(value === undefined ? {} : { 'sec-fetch-dest': value });
+    expect(runsGuestModuleInFrame(dest('empty'), notModified)).toBe(true);
+    expect(runsGuestModuleInFrame(dest('script'), notModified)).toBe(false);
+    expect(runsGuestModuleInFrame(dest(), notModified)).toBe(false);
+    expect(runsGuestModuleInFrame(dest('document'), notModified)).toBe(false);
   });
 
   test('parseOwnComponentPath reads a module and refuses what is not one', () => {

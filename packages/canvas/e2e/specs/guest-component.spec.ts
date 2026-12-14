@@ -95,6 +95,24 @@ test('a guest-written component runs for a member in the frame, and a guest cann
     const asScript = await memberContext.request.get(moduleUrl, { headers: { 'x-canvas-id': canvasId, ...headers } });
     expect(await asScript.text()).toContain('heldStub');
   }
+  // The dev server answers a conditional request with a 304 that carries none of its headers, the
+  // container's mark included. The frame pad's fetch gets it as it is; a script load of the same
+  // URL (the old pad) is still the stand-in.
+  const etag = served.headers().etag;
+  expect(etag).toBeTruthy();
+  const conditional = (dest: string) =>
+    memberContext.request.get(moduleUrl, { headers: { 'x-canvas-id': canvasId, 'sec-fetch-dest': dest, 'if-none-match': etag as string } });
+  const notModified = await conditional('empty');
+  expect(notModified.status()).toBe(304);
+  expect(notModified.headers()['x-components-sandboxed']).toBeUndefined();
+  const scriptNotModified = await conditional('script');
+  expect(scriptNotModified.status()).toBe(200);
+  expect(await scriptNotModified.text()).toContain('heldStub');
+
+  // A member's reload asks for the module again. (Chromium answered it with a fresh 200 here, so
+  // the 304 itself is pinned above with a conditional request; this is the render after a reload.)
+  await member.reload();
+  await expect(probe(member)).toHaveText('probe:no-session', { timeout: 60_000 });
 
   // The guest sees the same thing.
   const guest = await guestContext.newPage();

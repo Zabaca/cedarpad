@@ -37,9 +37,17 @@ import type { RecordStore } from './record-store.ts';
  * the member's own page with `Sec-Fetch-Dest: script`. A page's code cannot set that header, so
  * it is the one thing the edge can believe about who is asking. A request with no such header (an
  * old browser, curl) fails closed: it is not the frame pad's fetch until it says so.
+ *
+ * One exception to the container's header: a 304 to an `empty`-destination request passes without
+ * it. The dev server answers a conditional request (a reload, or a module asked for again after the
+ * page's reuse window) with a 304 before it sets its response headers, so a current container's
+ * 304 carries no mark. A 304 has no body, and the browser reuses what it already holds under the
+ * validator it sent, which only a 200 the edge let through (or a member's own module) could have
+ * given it: the stand-in is `no-store` and has none. A `script` 304 is still swapped.
  */
-export function runsGuestModuleInFrame(requestHeaders: Headers, containerHeaders: Headers): boolean {
-  return containerHeaders.has(COMPONENTS_SANDBOXED_HEADER) && requestHeaders.get('sec-fetch-dest') === 'empty';
+export function runsGuestModuleInFrame(requestHeaders: Headers, container: Pick<Response, 'headers' | 'status'>): boolean {
+  if (requestHeaders.get('sec-fetch-dest') !== 'empty') return false;
+  return container.status === 304 || container.headers.has(COMPONENTS_SANDBOXED_HEADER);
 }
 
 /** Any path that ends in a canvas's own component directory and one file name, whatever

@@ -115,7 +115,12 @@ the container and the request say the frame pad is asking.
   the stand-in (`worker/old-container-hold.ts`) unless the container's answer carries that header
   **and** the request's `Sec-Fetch-Dest` is `empty`, when the Component's current version is by
   an outside author. A request with no `Sec-Fetch-Dest` (an old browser, curl) fails closed: it
-  gets the stand-in. A module that is a member's, a data file, a shared or platform module, and
+  gets the stand-in. **One exception: a 304 to an `empty` request passes without the header.** The
+  dev server answers a conditional request (a reload, or a module asked for again after the page's
+  reuse window) with a 304 before it sets its response headers, so a current container's 304 has
+  no mark; a 304 has no body, and the browser reuses what it already holds under the validator it
+  sent (the stand-in is `no-store`, so it never holds one). A `script` 304 is still the stand-in.
+  A module that is a member's, a data file, a shared or platform module, and
   any method but GET are passed through untouched. The stand-in is the old one (it imports the old
   pad's own `src/held-component.tsx` and carries none of the source). In a tab left open behind an
   updated container that file is gone, so the old pad's card shows a load error until the tab is

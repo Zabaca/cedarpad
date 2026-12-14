@@ -764,7 +764,7 @@ export default {
     // when the container says it runs the frame AND the request is the frame pad's `fetch()`
     // (`Sec-Fetch-Dest: empty`, which page code cannot set). Anything else, a script load of the
     // old pad or a request that says nothing (an old browser, curl), is answered the stand-in.
-    if (request.method === 'GET' && !runsGuestModuleInFrame(request.headers, res.headers)) {
+    if (request.method === 'GET' && !runsGuestModuleInFrame(request.headers, res)) {
       const standIn = await serveStandIn(() => d1RecordStore(createDbForWorker(env as unknown as Bindings)), workspaceId, url.pathname);
       if (standIn) {
         await res.body?.cancel().catch(() => {});
