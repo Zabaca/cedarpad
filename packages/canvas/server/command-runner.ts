@@ -17,6 +17,7 @@ import { type CommandCheckResult, CommandReply, type CommandList, type CommandRe
 import { cachedBundle, rememberBundle } from './command-bundle.ts';
 import { RUNNER_LIMITS, SANDBOX_LIMITS } from './command-limits.ts';
 import { CommandQueueTimeout, CommandSlots } from './command-slots.ts';
+import { CommandUids, CommandUidsExhausted } from './command-uids.ts';
 import { PACKAGE_DIR } from './package-paths.ts';
 
 const CHILD = fileURLToPath(new URL('./command-child.ts', import.meta.url));
@@ -47,19 +48,59 @@ export function privilegePrefix(platform: string, bridgeUid: number | undefined,
   return [SETPRIV, `--reuid=${uid}`, `--regid=${uid}`, '--clear-groups', '--no-new-privs'];
 }
 
-/** The users the command processes now alive run as (for the tests to look at). */
-export const liveCommandUids = (): number[] => [...uidsInUse].sort();
+/** How many users, counting down from `COMMAND_UID`, command processes may run as. A user that
+ *  could not be cleaned is not used again, so the count is also how many of those a bridge can
+ *  take before commands are refused; it is far above the processes alive at once. */
+export const COMMAND_UID_COUNT = 64;
 
-/** The users command processes now alive run as. Each gets its own, so that one guest's process
- *  is never the same user as another's: two processes of one user may read each other's memory and
- *  `/proc` entries (`setpriv` cannot mark a process non-dumpable, and Bun cannot call `prctl`). */
-const uidsInUse = new Set<number>();
-function takeUid(): number {
-  let uid = COMMAND_UID;
-  while (uidsInUse.has(uid)) uid--;
-  uidsInUse.add(uid);
-  return uid;
+/** Where the shell that kills a user's processes is, fixed for the same reason as `SETPRIV`. */
+export const SHELL = '/bin/sh';
+
+/**
+ * What kills every process running as `uid`, or `undefined` where there is nothing to clean (the
+ * process is not started as another user: see `privilegePrefix`). It is `setpriv` as that user,
+ * with no group and `no_new_privs`, running `kill -9 -1`: a signal to every process the user may
+ * signal, which is its own and no one else's, and which the kernel delivers with no process of the
+ * user able to fork past it. THROWS when `privilegePrefix` does.
+ */
+export function cleanupCommand(platform: string, bridgeUid: number | undefined, uid: number, exists: (path: string) => boolean): string[] | undefined {
+  const prefix = privilegePrefix(platform, bridgeUid, uid, exists);
+  return prefix.length === 0 ? undefined : [...prefix, SHELL, '-c', 'kill -9 -1'];
 }
+
+/** How long cleaning a user may take before it counts as failed. */
+const CLEANUP_MS = 5_000;
+
+/**
+ * Kill what is left running as `uid` and say whether that worked. True when there is nothing to
+ * clean (the bridge is not root on Linux), when the kill went out, and when the shell says there
+ * was no process to signal (the kernel's answer when the only process besides the shell is the
+ * first one of the container). False when it failed or took too long: the user is then not used
+ * again. REJECTS when `cleanupCommand` throws or the cleaner cannot be spawned.
+ */
+export async function cleanUid(
+  uid: number,
+  argv: string[] | undefined = cleanupCommand(process.platform, process.getuid?.(), uid, existsSync),
+  timeoutMs = CLEANUP_MS,
+): Promise<boolean> {
+  if (!argv) return true;
+  const cleaner = Bun.spawn(argv, { cwd: PACKAGE_DIR, env: {}, stdin: 'ignore', stdout: 'ignore', stderr: 'pipe' });
+  const stop = setTimeout(() => cleaner.kill('SIGKILL'), timeoutMs);
+  const [err, code] = await Promise.all([drain(cleaner.stderr, 500), cleaner.exited]);
+  clearTimeout(stop);
+  if (code === 0 || /No such process/.test(err)) return true;
+  console.error(`[commands] cleaning user ${uid} failed: exit ${code}: ${err || '(no output)'}`);
+  return false;
+}
+
+/** The users the command processes run as. Each live process gets its own, so that one guest's
+ *  process is never the same user as another's: two processes of one user may read each other's
+ *  memory and `/proc` entries (`setpriv` cannot mark a process non-dumpable, and Bun cannot call
+ *  `prctl`). A user is cleaned (`cleanUid`) when its process is gone, before another gets it. */
+export const commandUids = new CommandUids(COMMAND_UID, COMMAND_UID_COUNT, (uid) => cleanUid(uid));
+
+/** The users the command processes now alive run as (for the tests to look at). */
+export const liveCommandUids = (): number[] => commandUids.live();
 
 /** A request waiting for its answer, and how to move the time it has left. */
 interface Waiting {
@@ -70,11 +111,13 @@ interface Waiting {
 }
 
 /** The first `cap` characters of what a stream carries, read to its end so the process never
- *  blocks writing it. */
-async function drain(stream: unknown, cap: number): Promise<string> {
+ *  blocks writing it. One decoder reads every chunk, so a character that arrives in two is whole. */
+export async function drain(stream: unknown, cap: number): Promise<string> {
   let text = '';
+  const decoder = new TextDecoder();
   try {
-    for await (const chunk of stream as AsyncIterable<Uint8Array>) if (text.length < cap) text += new TextDecoder().decode(chunk);
+    for await (const chunk of stream as AsyncIterable<Uint8Array>) if (text.length < cap) text += decoder.decode(chunk, { stream: true });
+    text += decoder.decode();
   } catch {
     // The stream ended badly; what was read is what there is.
   }
@@ -104,8 +147,9 @@ let checked: Promise<void> | undefined;
  */
 export function checkCommandProcess(): Promise<void> {
   checked ??= (async () => {
-    const uid = takeUid();
+    let uid: number | undefined;
     try {
+      uid = commandUids.take();
       const child = Bun.spawn(
         [...privilegePrefix(process.platform, process.getuid?.(), uid, existsSync), process.execPath, ...COMMAND_ARGV, '-e', 'process.stdout.write(String(process.getuid?.()))'],
         { cwd: PACKAGE_DIR, env: {}, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
@@ -118,7 +162,7 @@ export function checkCommandProcess(): Promise<void> {
     } catch (e) {
       console.error(`[commands] command process check FAILED, commands will fail: ${(e as Error).message}`);
     } finally {
-      uidsInUse.delete(uid);
+      if (uid !== undefined) await commandUids.giveBack(uid);
     }
   })();
   return checked;
@@ -150,13 +194,15 @@ export async function openRemoteCommands(
   file: string,
   canvasId: string,
   roots: CommandRoots,
-  options: { slots?: CommandSlots; queueMs?: number } = {},
+  options: { slots?: CommandSlots; uids?: CommandUids; queueMs?: number } = {},
 ): Promise<RemoteCommands> {
   const asked = Date.now();
-  // At most `slots.max` command processes at once; the wait for one is part of the call's time.
+  const uids = options.uids ?? commandUids;
+  // At most `slots.max` command processes at once, no canvas holding all of them; the wait for one
+  // is part of the call's time.
   let release: () => void;
   try {
-    release = await (options.slots ?? commandSlots).acquire(options.queueMs ?? RUNNER_LIMITS.queueMs);
+    release = await (options.slots ?? commandSlots).acquire(options.queueMs ?? RUNNER_LIMITS.queueMs, canvasId);
   } catch (e) {
     throw e instanceof CommandQueueTimeout ? new CommandProcessError(e.message) : e;
   }
@@ -170,15 +216,17 @@ export async function openRemoteCommands(
   // Until the process exists, anything that throws gives the slot back.
   let cached: ReturnType<typeof cachedBundle>;
   let child: ReturnType<typeof Bun.spawn>;
-  const uid = takeUid();
+  let uid: number | undefined;
   try {
+    uid = uids.take();
     cached = cachedBundle(file, canvasId);
     child = startProcess((m) => onMessage(m), uid);
   } catch (e) {
-    uidsInUse.delete(uid);
+    if (uid !== undefined) uids.discard(uid);
     release();
-    throw e;
+    throw e instanceof CommandUidsExhausted ? new CommandProcessError(e.message) : e;
   }
+  const ranAs = uid;
   const stderr = drain(child.stderr, 2000);
   /** The process is over for this call: everything waiting on it fails with `why`. */
   function end(why: CommandProcessError): void {
@@ -188,10 +236,11 @@ export async function openRemoteCommands(
     for (const waiting of pending.values()) waiting.reject(why);
     pending.clear();
   }
-  // The slot is given back when the process is really gone, not when it was asked to go.
+  // The slot is given back when the process is really gone, not when it was asked to go, and the
+  // user after what an escaped child left running as it has been killed.
   void child.exited.then(async (code) => {
     release();
-    uidsInUse.delete(uid);
+    void uids.giveBack(ranAs);
     // A process that was not stopped by the bridge and did not exit cleanly says why in the log.
     const stoppedByUs = disposed || ended !== undefined;
     const how = `exit ${code}${child.signalCode ? `, ${child.signalCode}` : ''}`;

@@ -1,11 +1,12 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { clearBundleCache } from './command-bundle.ts';
-import { checkCommandProcess, COMMAND_UID, CommandProcessError, liveCommandUids, openRemoteCommands, privilegePrefix, SETPRIV } from './command-runner.ts';
+import { checkCommandProcess, cleanupCommand, cleanUid, COMMAND_UID, CommandProcessError, drain, liveCommandUids, openRemoteCommands, privilegePrefix, SETPRIV, SHELL } from './command-runner.ts';
 import { CommandSlots } from './command-slots.ts';
+import { CommandUids } from './command-uids.ts';
 import { componentTierDirs } from './components.ts';
 
 const dir = mkdtempSync(join(tmpdir(), 'cedarpad-runner-'));
@@ -18,6 +19,9 @@ const roots = componentTierDirs('cv');
 beforeAll(() => writeFileSync(file, 'export const commands = {};'));
 afterEach(clearBundleCache);
 
+/** Whether a spawn is a command process (and not the cleaner that, as root, follows each one). */
+const isCommandProcess = (command: string[]): boolean => command.some((part) => part.endsWith('command-child.ts'));
+
 describe('the command process', () => {
   const realSpawn = Bun.spawn;
   afterEach(() => {
@@ -28,7 +32,7 @@ describe('the command process', () => {
     process.env.RUNNER_TEST_SECRET = 'must-not-reach-the-process';
     const seen: Array<{ command: string[]; options: Record<string, unknown> }> = [];
     Bun.spawn = ((command: string[], options: Record<string, unknown>) => {
-      seen.push({ command, options });
+      if (isCommandProcess(command)) seen.push({ command, options });
       return realSpawn(command, options as never);
     }) as typeof Bun.spawn;
     try {
@@ -46,8 +50,9 @@ describe('the command process', () => {
   test('that ends on its own (a crash, a kill from outside) fails the call that waits on it, and the next call is unaffected', async () => {
     let child: ReturnType<typeof Bun.spawn> | undefined;
     Bun.spawn = ((command: string[], options: Record<string, unknown>) => {
-      child = realSpawn(command, options as never);
-      return child;
+      const started = realSpawn(command, options as never);
+      if (isCommandProcess(command)) child = started;
+      return started;
     }) as typeof Bun.spawn;
     const remote = await openRemoteCommands(file, 'cv', roots);
     Bun.spawn = realSpawn;
@@ -88,15 +93,42 @@ describe('what the command process runs as', () => {
   });
 
   test('each command process alive at once has a user of its own, and gives it back when it is gone', async () => {
-    const a = await openRemoteCommands(file, 'cv', roots);
-    const b = await openRemoteCommands(file, 'cv', roots);
-    const c = await openRemoteCommands(file, 'cv', roots);
+    // Three canvases: one canvas holds at most two of the three slots.
+    const a = await openRemoteCommands(file, 'cv1', roots);
+    const b = await openRemoteCommands(file, 'cv2', roots);
+    const c = await openRemoteCommands(file, 'cv3', roots);
     expect(liveCommandUids()).toEqual([COMMAND_UID - 2, COMMAND_UID - 1, COMMAND_UID]);
     a.dispose();
     b.dispose();
     c.dispose();
     await Bun.sleep(300);
     expect(liveCommandUids()).toEqual([]);
+  });
+
+  test('as root on Linux a user is cleaned by that user running `kill -9 -1`, through /bin/sh; elsewhere there is nothing to clean', () => {
+    expect(cleanupCommand('linux', 0, 65533, there)).toEqual([...privilegePrefix('linux', 0, 65533, there), SHELL, '-c', 'kill -9 -1']);
+    expect(cleanupCommand('linux', 0, 65533, there)?.slice(0, 2)).toEqual([SETPRIV, '--reuid=65533']);
+    expect(SHELL).toBe('/bin/sh');
+    expect(cleanupCommand('linux', 1000, 65533, there)).toBeUndefined();
+    expect(cleanupCommand('darwin', 0, 65533, there)).toBeUndefined();
+    // Where it should drop privileges and cannot, it refuses: a user is never cleaned as root.
+    expect(() => cleanupCommand('linux', 0, 65533, () => false)).toThrow(CommandProcessError);
+  });
+
+  test('a user is clean when the kill went out or there was no process to signal, and not when the cleaner failed, hung or could not start', async () => {
+    const log = console.error;
+    console.error = () => {};
+    try {
+      expect(await cleanUid(65533, undefined)).toBe(true);
+      expect(await cleanUid(65533, ['sh', '-c', 'exit 0'])).toBe(true);
+      expect(await cleanUid(65533, ['sh', '-c', 'echo "sh: 1: kill: No such process" 1>&2; exit 1'])).toBe(true);
+      expect(await cleanUid(65533, ['sh', '-c', 'echo "sh: 1: kill: Operation not permitted" 1>&2; exit 1'])).toBe(false);
+      expect(await cleanUid(65533, ['sh', '-c', 'exit 127'])).toBe(false);
+      expect(await cleanUid(65533, ['sleep', '30'], 100)).toBe(false);
+      await expect(cleanUid(65533, [join(dir, 'no-such-program')])).rejects.toThrow();
+    } finally {
+      console.error = log;
+    }
   });
 
   test('the start-up check logs, once, which user the process runs as', async () => {
@@ -113,6 +145,123 @@ describe('what the command process runs as', () => {
   });
 });
 
+// The user a process ran as is cleaned of what it left running before another process may have it
+// (ADR-0020); the cleaning itself is `cleanUid`, which only does anything as root on Linux, so here
+// the pool is given a cleaner of the test's own.
+describe('the user of a command process that is gone', () => {
+  const realSpawn = Bun.spawn;
+  afterEach(() => {
+    Bun.spawn = realSpawn;
+  });
+
+  test('is cleaned after the process has exited, and is free only when that is done', async () => {
+    const seen: Array<{ uid: number; running: number }> = [];
+    let running = 0;
+    Bun.spawn = ((command: string[], options: Record<string, unknown>) => {
+      const child = realSpawn(command, options as never) as ReturnType<typeof Bun.spawn>;
+      if (!isCommandProcess(command)) return child;
+      running++;
+      void child.exited.then(() => running--);
+      return child;
+    }) as typeof Bun.spawn;
+    let finish!: () => void;
+    const uids = new CommandUids(COMMAND_UID, 4, (uid) => {
+      seen.push({ uid, running });
+      return new Promise<boolean>((resolve) => (finish = () => resolve(true)));
+    });
+    const first = await openRemoteCommands(file, 'cv', roots, { uids });
+    expect(seen).toEqual([]);
+    first.dispose();
+    await Bun.sleep(300);
+    // Cleaned once, as the user it ran as, and with no process of the call left.
+    expect(seen).toEqual([{ uid: COMMAND_UID, running: 0 }]);
+    // While it is being cleaned it is not free: the next call runs as another.
+    const second = await openRemoteCommands(file, 'cv', roots, { uids });
+    expect(uids.live()).toEqual([COMMAND_UID - 1, COMMAND_UID]);
+    finish();
+    await Bun.sleep(50);
+    second.dispose();
+    await Bun.sleep(300);
+    expect(uids.live()).toEqual([COMMAND_UID - 1]);
+    finish();
+    await Bun.sleep(50);
+    expect(uids.live()).toEqual([]);
+    // Both are free again: the next takes the first.
+    const third = await openRemoteCommands(file, 'cv', roots, { uids });
+    expect(uids.live()).toEqual([COMMAND_UID]);
+    third.dispose();
+  });
+
+  test('that cannot be cleaned is not used again, and when none is left a call is refused and gives its slot back', async () => {
+    const log = console.error;
+    console.error = () => {};
+    try {
+      const uids = new CommandUids(COMMAND_UID, 2, async () => false);
+      const slots = new CommandSlots(1);
+      const first = await openRemoteCommands(file, 'cv', roots, { uids, slots });
+      first.dispose();
+      await Bun.sleep(300);
+      expect(uids.live()).toEqual([]);
+      const second = await openRemoteCommands(file, 'cv', roots, { uids, slots });
+      // Not the user the first one ran as.
+      expect(uids.live()).toEqual([COMMAND_UID - 1]);
+      second.dispose();
+      await Bun.sleep(300);
+      const error = await openRemoteCommands(file, 'cv', roots, { uids, slots }).catch((e: Error) => e);
+      expect(error).toBeInstanceOf(CommandProcessError);
+      expect((error as Error).message).toMatch(/every user a command process may run as/);
+      expect([slots.held, slots.waiting]).toEqual([0, 0]);
+    } finally {
+      console.error = log;
+    }
+  });
+});
+
+// The real cleaning, which needs the bridge to be root on Linux (the workspace image's): a process
+// an escaped child left running as the user dies, and no other user's does.
+describe.skipIf(!(process.platform === 'linux' && process.getuid?.() === 0))('cleaning a user, as root on Linux', () => {
+  const FIRST = 65500;
+  const OTHER = 65501;
+  /** Start `command` as `uid` the way a command process is started. */
+  const startAs = (uid: number, ...command: string[]) =>
+    Bun.spawn([...privilegePrefix('linux', 0, uid, existsSync), ...command], { stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
+  /** Whether a process that is not a zombie runs as `uid` (any of its ids). */
+  const runningAs = (uid: number): boolean =>
+    readdirSync('/proc')
+      .filter((name) => /^\d+$/.test(name))
+      .some((pid) => {
+        try {
+          const status = readFileSync(`/proc/${pid}/status`, 'utf8');
+          return new RegExp(`^Uid:\\s+${uid}\\s`, 'm').test(status) && !/^State:\s+Z/m.test(status);
+        } catch {
+          return false;
+        }
+      });
+
+  test('kills what a child left running as the user, forks included, and nothing of another user', async () => {
+    // Forks that outlive their parent, as an escaped child's would.
+    const left = startAs(FIRST, '/bin/sh', '-c', '(sleep 60 &) ; (sleep 60 &) ; sleep 60');
+    const other = startAs(OTHER, 'sleep', '60');
+    await Bun.sleep(300);
+    expect(runningAs(FIRST)).toBe(true);
+    expect(runningAs(OTHER)).toBe(true);
+    expect(await cleanUid(FIRST)).toBe(true);
+    await left.exited;
+    // SIGKILL is asynchronous: give the kernel a moment to take the forks down.
+    for (let i = 0; i < 20 && runningAs(FIRST); i++) await Bun.sleep(50);
+    expect(runningAs(FIRST)).toBe(false);
+    expect(runningAs(OTHER)).toBe(true);
+    expect(other.exitCode).toBeNull();
+    other.kill('SIGKILL');
+    await other.exited;
+  });
+
+  test('a user with nothing left running is clean, and the bridge itself is not touched', async () => {
+    expect(await cleanUid(FIRST)).toBe(true);
+    expect(await cleanUid(FIRST)).toBe(true);
+  });
+});
+
 // A process that cannot start, or that ends badly, says why in the log; and the one message a
 // process may send besides an answer is accepted once, while it opens.
 describe('a command process that misbehaves', () => {
@@ -122,7 +271,7 @@ describe('a command process that misbehaves', () => {
   });
   /** Run this script (`sh -c` text, or a bun file) in place of the command process. */
   const instead = (...replacement: string[]) => {
-    Bun.spawn = ((command: string[], options: Record<string, unknown>) => realSpawn([...replacement], options as never)) as typeof Bun.spawn;
+    Bun.spawn = ((command: string[], options: Record<string, unknown>) => realSpawn(isCommandProcess(command) ? [...replacement] : command, options as never)) as typeof Bun.spawn;
   };
 
   test('that exits with an error has its stderr logged and the call fails', async () => {
@@ -139,6 +288,23 @@ describe('a command process that misbehaves', () => {
     }
     expect((error as Error).message).toMatch(/ended unexpectedly \(exit 3\)/);
     expect(errors.some((l) => l.includes('ended unexpectedly (exit 3)') && l.includes('setpriv: cannot set uid: Operation not permitted'))).toBe(true);
+  });
+
+  test('whose stderr splits a multibyte character across two writes is logged with the character whole', async () => {
+    // The euro sign is three bytes; the second write comes after the first has been read.
+    instead('sh', '-c', "printf 'cost: \\342\\202' 1>&2; sleep 0.3; printf '\\254 5' 1>&2; exit 3");
+    const errors: string[] = [];
+    const log = console.error;
+    console.error = (...a: unknown[]) => void errors.push(a.join(' '));
+    try {
+      await openRemoteCommands(file, 'cv', roots).catch(() => {});
+      await Bun.sleep(100);
+    } finally {
+      console.error = log;
+    }
+    const line = errors.find((l) => l.includes('ended unexpectedly (exit 3)'));
+    expect(line).toContain('cost: € 5');
+    expect(line).not.toContain('�');
   });
 
   test('that says "sandboxing" twice is stopped', async () => {
@@ -158,6 +324,28 @@ describe('a command process that misbehaves', () => {
     const remote = await openRemoteCommands(file, 'cv', roots);
     await expect(remote.check('x', {})).rejects.toThrow(/out of turn/);
     remote.dispose();
+  });
+});
+
+describe('reading a stream to its end', () => {
+  const stream = (...chunks: number[][]) =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(new Uint8Array(chunk));
+        controller.close();
+      },
+    });
+
+  test('a character split between two chunks is read whole, and one cut off at the end is not lost silently', async () => {
+    const euro = [0xe2, 0x82, 0xac];
+    expect(await drain(stream([0x61, ...euro.slice(0, 1)], [...euro.slice(1), 0x62]), 100)).toBe('a€b');
+    expect(await drain(stream(euro.slice(0, 2), euro.slice(2)), 100)).toBe('€');
+    expect(await drain(stream([0x61, 0xe2, 0x82]), 100)).toBe('a�');
+  });
+
+  test('is cut at the cap, with whitespace squeezed', async () => {
+    expect(await drain(stream([...Buffer.from('abcdef   gh\n')]), 8)).toBe('abcdef');
+    expect(await drain(stream([...Buffer.from('a  b\n\nc ')]), 100)).toBe('a b c');
   });
 });
 
@@ -200,6 +388,7 @@ describe('how many command processes run at once', () => {
     spawned = 0;
     Bun.spawn = ((command: string[], options: Record<string, unknown>) => {
       const child = realSpawn(command, options as never) as ReturnType<typeof Bun.spawn>;
+      if (!isCommandProcess(command)) return child;
       spawned++;
       live++;
       peak = Math.max(peak, live);
@@ -214,12 +403,12 @@ describe('how many command processes run at once', () => {
   const hang = join(dir, 'Hang.tsx');
   beforeAll(() => writeFileSync(hang, "export const stuck = 'a'.repeat(1e6).indexOf('a'.repeat(1e4) + 'b');\nexport const commands = {};"));
 
-  test('a burst of 30 hanging calls holds at most 3 processes, and the ones that cannot get one are refused cleanly', async () => {
+  test('a burst of 30 hanging calls (from three canvases) holds at most 3 processes, and the ones that cannot get one are refused cleanly', async () => {
     const slots = new CommandSlots(3);
     const started = performance.now();
     const outcomes = await Promise.all(
-      Array.from({ length: 30 }, () =>
-        openRemoteCommands(hang, 'cv', roots, { slots, queueMs: 1200 }).then(
+      Array.from({ length: 30 }, (_, i) =>
+        openRemoteCommands(hang, `cv${i % 3}`, roots, { slots, queueMs: 1200 }).then(
           (remote) => (remote.dispose(), 'opened'),
           (e: Error) => e.message,
         ),
@@ -244,10 +433,10 @@ describe('how many command processes run at once', () => {
     writeFileSync(quick, 'export const commands = {};');
     // Two hang (and are stopped at about 1.75 s), two behind them are quick and wait for that.
     const results = await Promise.all([
-      openRemoteCommands(hang, 'cv', roots, { slots, queueMs: 5000 }).then((r) => (r.dispose(), 'opened'), (e: Error) => e.message),
-      openRemoteCommands(hang, 'cv', roots, { slots, queueMs: 5000 }).then((r) => (r.dispose(), 'opened'), (e: Error) => e.message),
-      openRemoteCommands(quick, 'cv', roots, { slots, queueMs: 5000 }).then((r) => (r.dispose(), r.list.names)),
-      openRemoteCommands(quick, 'cv', roots, { slots, queueMs: 5000 }).then((r) => (r.dispose(), r.list.names)),
+      openRemoteCommands(hang, 'cv1', roots, { slots, queueMs: 5000 }).then((r) => (r.dispose(), 'opened'), (e: Error) => e.message),
+      openRemoteCommands(hang, 'cv2', roots, { slots, queueMs: 5000 }).then((r) => (r.dispose(), 'opened'), (e: Error) => e.message),
+      openRemoteCommands(quick, 'cv1', roots, { slots, queueMs: 5000 }).then((r) => (r.dispose(), r.list.names)),
+      openRemoteCommands(quick, 'cv2', roots, { slots, queueMs: 5000 }).then((r) => (r.dispose(), r.list.names)),
     ]);
     expect(results[0]).toMatch(/past its deadline/);
     expect(results[1]).toMatch(/past its deadline/);
@@ -259,10 +448,34 @@ describe('how many command processes run at once', () => {
 
   test('a wait that times out starts no process and leaves the slot to its holder', async () => {
     const slots = new CommandSlots(1);
-    const held = await slots.acquire(10);
+    const held = await slots.acquire(10, 'cv');
     const error = await openRemoteCommands(hang, 'cv', roots, { slots, queueMs: 100 }).catch((e: Error) => e);
     held();
     expect(error).toBeInstanceOf(CommandProcessError);
     expect(spawned).toBe(0);
   });
+
+  test('a canvas that floods the bridge with hanging calls does not keep another canvas out', async () => {
+    const slots = new CommandSlots(3);
+    const quick = join(dir, 'QuickB.tsx');
+    writeFileSync(quick, 'export const commands = {};');
+    const started = performance.now();
+    const flood = Array.from({ length: 6 }, () =>
+      openRemoteCommands(hang, 'flooder', roots, { slots, queueMs: 6000 }).then((r) => (r.dispose(), 'opened'), (e: Error) => e.message),
+    );
+    // The flooder's first two are running (a canvas holds all but one slot) and the rest queue.
+    await Bun.sleep(300);
+    expect(slots.held).toBe(2);
+    expect(slots.waiting).toBe(4);
+    const other = await openRemoteCommands(quick, 'bystander', roots, { slots, queueMs: 6000 });
+    other.dispose();
+    // It did not wait for any of the flooder's calls, running or queued.
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(other.list.names).toEqual([]);
+    const outcomes = await Promise.all(flood);
+    expect(outcomes.every((m) => /past its deadline/.test(m))).toBe(true);
+    expect(peak).toBeLessThanOrEqual(3);
+    await Bun.sleep(200);
+    expect([slots.held, slots.waiting]).toEqual([0, 0]);
+  }, 30_000);
 });
