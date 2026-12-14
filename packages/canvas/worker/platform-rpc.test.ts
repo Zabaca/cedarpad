@@ -486,8 +486,8 @@ describe('platform RPC: component.list', () => {
     const res = await rpc({ op: 'component.list', input: { workspaceId: 'ws_a', canvasId } }, { db });
     expect(res.status).toBe(200);
     const { components } = ComponentListOutput.parse(await res.json());
-    expect(components).toContainEqual({ name: 'OwnCard', description: 'Mine.', tier: 'own' });
-    expect(components).toContainEqual({ name: 'SharedCard', description: 'The workspace copy.', tier: 'shared' });
+    expect(components).toContainEqual({ name: 'OwnCard', description: 'Mine.', tier: 'own', writtenBy: 'member' });
+    expect(components).toContainEqual({ name: 'SharedCard', description: 'The workspace copy.', tier: 'shared', writtenBy: 'member' });
     // The platform tier comes from the manifest bundled with the worker — no filesystem.
     expect(components.find((c) => c.name === 'MarkdownCard')?.tier).toBe('base');
   });
@@ -890,17 +890,17 @@ describe('platform RPC: component.restore', () => {
   });
 });
 
-// Held Components at the container's door (shared/guest-author.ts). Two rules live here,
-// because this is the one place every write from every container passes:
-//  1. a held Component is not taken by a write that only says who (any agent's); the refusal
+// What a guest may write, at the container's door (shared/guest-author.ts, canvas ADR-0021). Two
+// rules live here, because this is the one place every write from every container passes:
+//  1. a guest's write over what a member wrote is not taken, whatever else it claims; the refusal
 //     is an answer with its reason, not a store failure;
 //  2. during a release the edge is new before each container is, and a container from before
-//     0.5.5 neither marks a guest's writes nor keeps a held Component out of its own imports,
-//     so until a container says it does, the writes a guest could be behind are refused.
-describe('platform RPC: held Components', () => {
+//     0.5.5 does not mark a guest's writes, so until a container says it does, the writes a
+//     guest could be behind are refused.
+describe('platform RPC: what a guest may write', () => {
   const GUEST = 'guest:0123456789ab';
   const SOURCE = 'export default () => null;';
-  /** One call. `aware`: the container says it holds what a guest writes (0.5.5 on). */
+  /** One call. `aware`: the container says it marks what a guest writes (0.5.5 on). */
   const call = async (db: Awaited<ReturnType<typeof freshDb>>, body: unknown, aware = true) =>
     handlePlatformRpc(
       new Request(`https://app.cedarpad.com${PLATFORM_RPC_PATH}`, {
@@ -915,46 +915,88 @@ describe('platform RPC: held Components', () => {
     op: 'component.write' as const,
     input: { workspaceId: 'ws_a', canvasId, tier: 'own', userId, name: 'Card', source: SOURCE, ...extra },
   });
-  const heldBy = async (db: Awaited<ReturnType<typeof freshDb>>, canvasId: string) =>
-    (await componentStore(d1RecordStore(db)).held({ workspaceId: 'ws_a', canvasId, name: 'Card' }))?.by ?? null;
+  const authorOf = async (db: Awaited<ReturnType<typeof freshDb>>, canvasId: string) =>
+    (await d1RecordStore(db).head({ workspaceId: 'ws_a', canvasId, name: 'Card' }))?.updatedBy ?? null;
+  const restore = (canvasId: string, userId: string | null, version: number) => ({
+    op: 'component.restore' as const,
+    input: { workspaceId: 'ws_a', canvasId, tier: 'own', userId, name: 'Card', version },
+  });
 
-  test("a write over a held Component is a 409 with what a person can do, whatever it claims", async () => {
+  test("a guest's write over a member's Component is a 409 with a way forward, and writes nothing", async () => {
+    const db = await freshDb();
+    const canvasId = await registerCanvas(db, 'ws_a');
+    expect((await call(db, write(canvasId, 'u_1'))).status).toBe(200);
+
+    const refused = await call(db, write(canvasId, GUEST, { source: 'export default () => "taken";' }));
+    expect(refused.status).toBe(409);
+    const reason = ((await refused.json()) as { error: string }).error;
+    expect(reason).toContain('another name');
+    expect(await authorOf(db, canvasId)).toBe('u_1');
+    expect(await componentStore(d1RecordStore(db)).read({ workspaceId: 'ws_a', canvasId, name: 'Card' })).toBe(SOURCE);
+  });
+
+  test('a promote or an adopt the guest rules refuse is a 409 with the reason, like a write and a restore', async () => {
+    const db = await freshDb();
+    const canvasId = await registerCanvas(db, 'ws_a');
+    const promote = (userId: string) => ({ op: 'component.promote' as const, input: { workspaceId: 'ws_a', canvasId, userId, name: 'Card' } });
+    const adopt = (userId: string) => ({ op: 'component.adopt' as const, input: { workspaceId: 'ws_a', canvasId, userId, name: 'Card' } });
+    // A guest's own Component, promoted by a member before any member has changed it.
+    expect((await call(db, write(canvasId, GUEST))).status).toBe(200);
+    const byMember = await call(db, promote('u_1'));
+    expect(byMember.status).toBe(409);
+    expect(((await byMember.json()) as { error: string }).error).toContain('no member has changed it since');
+    // A guest promoting at all.
+    expect((await call(db, promote(GUEST))).status).toBe(409);
+    // An adopt over a member's own copy, by a guest.
+    const shared = componentStore(d1RecordStore(db));
+    await shared.write({ workspaceId: 'ws_a', canvasId: null, name: 'Card', source: 'shared', userId: 'u_1' });
+    expect((await call(db, write(canvasId, 'u_1'))).status).toBe(200);
+    const adopted = await call(db, adopt(GUEST));
+    expect(adopted.status).toBe(409);
+    expect(await shared.read({ workspaceId: 'ws_a', canvasId, name: 'Card' })).toBe(SOURCE);
+    // A refusal that is not the guest rules stays a 400.
+    expect((await call(db, adopt('u_1'))).status).toBe(200);
+    expect((await call(db, promote('u_1'))).status).toBe(400); // a shared Card already exists
+  });
+
+  test('the shared tier is never a guest\'s, whatever canvas the call names', async () => {
+    const db = await freshDb();
+    const canvasId = await registerCanvas(db, 'ws_a');
+    const res = await call(db, write(canvasId, GUEST, { tier: 'shared' }));
+    expect(res.status).toBe(409);
+    expect(await componentStore(d1RecordStore(db)).read({ workspaceId: 'ws_a', canvasId: null, name: 'Card' })).toBeNull();
+  });
+
+  test('a guest writes what it wrote, and a member over a guest makes it the member\'s', async () => {
     const db = await freshDb();
     const canvasId = await registerCanvas(db, 'ws_a');
     expect((await call(db, write(canvasId, GUEST))).status).toBe(200);
-
-    for (const userId of ['u_1', null]) {
-      const refused = await call(db, write(canvasId, userId));
-      expect(refused.status).toBe(409);
-      const reason = ((await refused.json()) as { error: string }).error;
-      expect(reason).toContain('Approve button');
-      expect(reason).not.toContain('write_component');
-    }
-    expect(await heldBy(db, canvasId)).toBe(GUEST);
-
-    // A container cannot say "this one is a person's": there is no such field, and one sent
-    // anyway changes nothing.
-    expect((await call(db, write(canvasId, 'u_1', { person: true }))).status).toBe(409);
-    expect(await heldBy(db, canvasId)).toBe(GUEST);
+    expect((await call(db, write(canvasId, GUEST, { source: 'export default () => 2;' }))).status).toBe(200);
+    expect((await call(db, write(canvasId, 'u_1', { source: 'export default () => 3;' }))).status).toBe(200);
+    expect(await authorOf(db, canvasId)).toBe('u_1');
+    // Now it is a member's, so the guest is out again.
+    expect((await call(db, write(canvasId, GUEST))).status).toBe(409);
   });
 
-  test('over a held Component, a restore of a version a member wrote is what a container can ask for', async () => {
+  test("a guest's restore is a write: refused over a member's Component, taken over its own", async () => {
     const db = await freshDb();
     const canvasId = await registerCanvas(db, 'ws_a');
-    expect((await call(db, write(canvasId, 'u_1'))).status).toBe(200); // v1, a member's
-    expect((await call(db, write(canvasId, GUEST))).status).toBe(200); // v2, held
-    const restore = (version: number) => ({ op: 'component.restore' as const, input: { workspaceId: 'ws_a', canvasId, tier: 'own', userId: 'u_1', name: 'Card', version } });
-    expect((await call(db, restore(2))).status).toBe(200); // the guest's version: comes back held
-    expect(await heldBy(db, canvasId)).toBe(GUEST);
-    expect((await call(db, restore(1))).status).toBe(200);
-    expect(await heldBy(db, canvasId)).toBeNull();
+    expect((await call(db, write(canvasId, GUEST))).status).toBe(200); // v1, the guest's
+    expect((await call(db, restore(canvasId, GUEST, 1))).status).toBe(200);
+    expect((await call(db, write(canvasId, 'u_1'))).status).toBe(200); // v3, a member's
+    const refused = await call(db, restore(canvasId, GUEST, 1));
+    expect(refused.status).toBe(409);
+    expect(await authorOf(db, canvasId)).toBe('u_1');
+    // A member bringing back the guest's version is not taking it over: it stays the guest's.
+    expect((await call(db, restore(canvasId, 'u_1', 1))).status).toBe(200);
+    expect(await authorOf(db, canvasId)).toBe(GUEST);
   });
 
-  describe('a container from before 0.5.5 (it does not say it holds what a guest writes)', () => {
+  describe('a container from before 0.5.5 (it does not say it marks what a guest writes)', () => {
     const link = (db: Awaited<ReturnType<typeof freshDb>>, canvasId: string, options: { guestChat?: boolean; guestEditSource?: boolean; guestHuddle?: boolean }) =>
       createShareLink(db, { canvasId, workspaceId: 'ws_a', createdBy: 'u_1', guestChat: false, ...options });
 
-    test("a write that carries a guest's mark is refused: it would land held, in a container that would still import it", async () => {
+    test("a write that carries a guest's mark is refused: that container would not mark the next one, and the store could not tell them from a member's", async () => {
       const db = await freshDb();
       const canvasId = await registerCanvas(db, 'ws_a');
       const warned: string[] = [];

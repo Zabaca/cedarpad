@@ -9,13 +9,12 @@
 // starts it, talks to it and stops it. The process is opened per call and stopped after it, so
 // `loadCommands` hands back the commands together with the one thing that closes them.
 
-import { existsSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 
-import { describeOutsideAuthor } from '../shared/guest-author.ts';
 import { type ComponentCommands, type OpResult, callComponentOp } from '../src/canvas-ops.ts';
 import type { CanvasStore } from '../src/store.ts';
 import { openRemoteCommands, type RemoteCommands } from './command-runner.ts';
-import { type ComponentInfo, componentTierDirs, listComponentDetails, ownComponentDir, resolveComponentFile } from './components.ts';
+import { componentTierDirs, resolveComponentFile } from './components.ts';
 
 /** A component's commands, ready to run, and the closing of the process they run in. */
 export interface LoadedCommands {
@@ -52,23 +51,10 @@ export async function loadCommands(
   module: string,
   canvasId: string,
   resolve: (module: string, canvasId: string) => Promise<string> = resolveComponentFile,
-  library: (canvasId: string) => Promise<ComponentInfo[]> = listComponentDetails,
 ): Promise<LoadedCommands> {
+  // Whoever wrote the file, it runs here and only here: in the sandbox (ADR-0020), which is what
+  // makes a guest's code safe to run. Nothing is held back (canvas ADR-0021).
   const path = realpathSync(await resolve(module, canvasId));
-  // The sandbox keeps a Component's code from the bridge, but a held Component is still not run
-  // for anyone until a member approves it (ADR-0015, until the hold is removed): the canvas is
-  // one directory, and a module a member wrote can import one a guest has since rewritten. Asked
-  // last, right before the bundle is built, and of the store, which a held write reaches before
-  // the file does.
-  const own = ownComponentDir(canvasId);
-  if (existsSync(own) && path.startsWith(`${realpathSync(own)}/`)) {
-    const held = (await library(canvasId)).find((c) => c.tier === 'own' && c.heldBy);
-    if (held?.heldBy) {
-      throw new Error(
-        `<${module}> cannot run its commands yet: this canvas has a component (${held.name}) written by ${describeOutsideAuthor(held.heldBy)} that no member has approved. A member approves it with the Approve button on its card on the canvas, or restore_component brings back a version a member wrote; use set_component_data meanwhile.`,
-      );
-    }
-  }
   const cannot = (why: string): Error =>
     new Error(
       `could not load <${module}> to run its commands: ${why}. Commands run in a sandbox with no window, document, process, Bun, require or network, so a file with commands must not touch any of them at the top level, and may import only components of its own canvas, the shared library, the platform library and zod.`,

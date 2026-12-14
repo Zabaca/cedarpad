@@ -5,7 +5,7 @@ import { createClient } from '@libsql/client';
 import { drizzle } from 'drizzle-orm/libsql';
 
 import * as schema from '../web-poc/lib/db/schema.ts';
-import { d1RecordStore, memRecordStore, type RecordStore } from './record-store.ts';
+import { RecordConflict, d1RecordStore, memRecordStore, type RecordStore } from './record-store.ts';
 
 // The Record port's rules, stated as behaviour a caller depends on — never as a query
 // shape (ADR-0022). The SAME suite runs against BOTH implementations: an in-memory one so
@@ -140,8 +140,8 @@ describe.each(implementations)('RecordStore (%s)', (_name, make) => {
     });
   });
 
-  // Who wrote the live Record and at which rev, without its source: the question asked on
-  // every module a member's page loads and before every write over a Component.
+  // Who wrote the live Record and at which rev, without its source: the question asked before
+  // every write a guest makes over a Component.
   describe('the head of a Record', () => {
     const key = (w: string) => ({ workspaceId: w, canvasId: 'cv_1', name: 'Card' });
 
@@ -162,45 +162,6 @@ describe.each(implementations)('RecordStore (%s)', (_name, make) => {
       expect(await store.head({ ...key(w), canvasId: null })).toBeNull();
       await store.softDelete(key(w));
       expect(await store.head(key(w))).toBeNull();
-    });
-  });
-
-  // What approving a held Component is made of: the author changes only while the Record is
-  // still the version named, in one step, and the source that changes hands is that version's.
-  describe('putting the current source again under another author, at a named rev', () => {
-    const key = (w: string) => ({ workspaceId: w, canvasId: 'cv_1', name: 'Card' });
-
-    test('at the current rev: same source, next rev, the new author, and a version for it', async () => {
-      const store = make();
-      const w = ws();
-      await store.put({ ...key(w), kind: 'component', source: 'v1', updatedBy: 'guest:0123456789ab' });
-      const row = await store.reattribute(key(w), 1, 'u_1');
-      expect(row).toMatchObject({ rev: 2, source: 'v1', updatedBy: 'u_1' });
-      expect(await store.get(key(w))).toMatchObject({ rev: 2, source: 'v1', updatedBy: 'u_1', kind: 'component' });
-      expect((await store.listVersions(key(w))).map((v) => [v.version, v.source, v.createdBy])).toEqual([
-        [2, 'v1', 'u_1'],
-        [1, 'v1', 'guest:0123456789ab'],
-      ]);
-    });
-
-    test('at an earlier rev: nothing changes, so a write that landed first is not carried along', async () => {
-      const store = make();
-      const w = ws();
-      await store.put({ ...key(w), kind: 'component', source: 'v1', updatedBy: 'guest:0123456789ab' });
-      await store.put({ ...key(w), kind: 'component', source: 'v2', updatedBy: 'guest:0123456789ab' });
-      expect(await store.reattribute(key(w), 1, 'u_1')).toBeNull();
-      expect(await store.get(key(w))).toMatchObject({ rev: 2, source: 'v2', updatedBy: 'guest:0123456789ab' });
-      expect(await store.listVersions(key(w))).toHaveLength(2);
-    });
-
-    test('an absent or deleted Record: nothing', async () => {
-      const store = make();
-      const w = ws();
-      expect(await store.reattribute(key(w), 1, 'u_1')).toBeNull();
-      await store.put({ ...key(w), kind: 'component', source: 'v1', updatedBy: 'guest:0123456789ab' });
-      await store.softDelete(key(w));
-      expect(await store.reattribute(key(w), 1, 'u_1')).toBeNull();
-      expect(await store.get(key(w))).toBeNull();
     });
   });
 
@@ -325,6 +286,55 @@ describe.each(implementations)('RecordStore (%s)', (_name, make) => {
         store.move({ workspaceId: w, canvasId: 'cv_1', name: 'Ghost' }, { workspaceId: w, canvasId: null, name: 'Ghost' }, null),
       ).rejects.toThrow();
       expect(await store.get({ workspaceId: w, canvasId: null, name: 'Ghost' })).toBeNull();
+    });
+
+    test('a move that names the rev it judged moves that version, and refuses a Record that has changed since', async () => {
+      const store = make();
+      const w = ws();
+      const from = { workspaceId: w, canvasId: 'cv_1', name: 'Card' };
+      const to = { workspaceId: w, canvasId: null, name: 'Card' };
+      await store.put({ ...from, kind: 'component', source: 'v1', updatedBy: 'u_1' });
+      await store.put({ ...from, kind: 'component', source: 'v2', updatedBy: 'guest:x' });
+      await expect(store.move(from, to, 'u_1', { expectRev: 1 })).rejects.toBeInstanceOf(RecordConflict);
+      expect(await store.get(to)).toBeNull();
+      expect((await store.get(from))?.source).toBe('v2');
+      expect((await store.move(from, to, 'u_1', { expectRev: 2 })).source).toBe('v2');
+    });
+  });
+
+  describe('a conditional put', () => {
+    const key = (w: string) => ({ workspaceId: w, canvasId: 'cv_1', name: 'Card' });
+
+    test('writes when the Record is still at the rev that was seen', async () => {
+      const store = make();
+      const w = ws();
+      await store.put({ ...key(w), kind: 'component', source: 'v1', updatedBy: 'u_1' });
+      const row = await store.put({ ...key(w), kind: 'component', source: 'v2', updatedBy: 'u_2', expectHead: { rev: 1 } });
+      expect(row.rev).toBe(2);
+      expect((await store.get(key(w)))?.source).toBe('v2');
+    });
+
+    test('refuses, and writes nothing, when the Record changed since it was seen', async () => {
+      const store = make();
+      const w = ws();
+      await store.put({ ...key(w), kind: 'component', source: 'v1', updatedBy: 'guest:x' });
+      await store.put({ ...key(w), kind: 'component', source: 'member', updatedBy: 'u_1' });
+      await expect(store.put({ ...key(w), kind: 'component', source: 'late', updatedBy: 'guest:x', expectHead: { rev: 1 } })).rejects.toBeInstanceOf(RecordConflict);
+      expect((await store.get(key(w)))?.source).toBe('member');
+      expect(await store.listVersions(key(w))).toHaveLength(2);
+    });
+
+    test('null means no live Record: writes a new name, and refuses one that has appeared or been bought back', async () => {
+      const store = make();
+      const w = ws();
+      await store.put({ ...key(w), kind: 'component', source: 'first', updatedBy: 'guest:x', expectHead: null });
+      expect((await store.get(key(w)))?.source).toBe('first');
+      await expect(store.put({ ...key(w), kind: 'component', source: 'second', updatedBy: 'guest:x', expectHead: null })).rejects.toBeInstanceOf(RecordConflict);
+      // A deleted Record is not live: a write that saw none may bring it back, and one that saw it live may not.
+      await store.softDelete(key(w));
+      await expect(store.put({ ...key(w), kind: 'component', source: 'stale', updatedBy: 'guest:x', expectHead: { rev: 1 } })).rejects.toBeInstanceOf(RecordConflict);
+      const back = await store.put({ ...key(w), kind: 'component', source: 'back', updatedBy: 'guest:x', expectHead: null });
+      expect(back.rev).toBe(2);
     });
   });
 

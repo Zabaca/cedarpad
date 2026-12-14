@@ -18,12 +18,11 @@
 import * as React from 'react';
 
 import { ComponentFrame, type ComponentFrameHandlers } from './component-frame/ComponentFrame';
-import { HeldCard, type HeldInfo } from './held-component';
 import { useCurrentUser, viewerOf } from './identity';
 
 const nothing = (what: string) => () => Promise.reject(new Error(`a preview has no ${what}`));
 
-const HANDLERS: Omit<ComponentFrameHandlers, 'held' | 'status'> = {
+const HANDLERS: Omit<ComponentFrameHandlers, 'status'> = {
   setData: () => {},
   sendToAgent: nothing('chat to send to'),
   setDisplayName: () => {},
@@ -35,11 +34,9 @@ const HANDLERS: Omit<ComponentFrameHandlers, 'held' | 'status'> = {
 
 export function ComponentPreview({ module, canvasId }: { module: string; canvasId: string }) {
   const user = useCurrentUser();
-  const [held, setHeld] = React.useState<HeldInfo | null>(null);
   // `rev` 0: a preview has no instance whose revision could have been bumped.
-  const handlers = React.useMemo<ComponentFrameHandlers>(() => ({ ...HANDLERS, status: () => {}, held: setHeld }), []);
+  const handlers = React.useMemo<ComponentFrameHandlers>(() => ({ ...HANDLERS, status: () => {} }), []);
   const empty = React.useMemo(() => ({}), []);
-  if (held) return <HeldCard info={held} onApproved={() => window.location.reload()} />;
   return (
     <div style={{ position: 'fixed', inset: 0 }}>
       <ComponentFrame module={module} rev={0} canvasId={canvasId} data={empty} viewer={viewerOf(user)} unguarded handlers={handlers} />

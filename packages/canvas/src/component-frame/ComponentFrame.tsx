@@ -16,7 +16,6 @@
 import * as React from 'react';
 
 import { type HostMessage, RENDER, type Viewer } from '../../shared/component-frame-messages';
-import type { HeldInfo } from '../held-component';
 import { createFrameHost, type FrameHandlers, type FrameHost } from './frame-host';
 import { createModuleFetcher, type ModuleAnswer } from './module-fetch';
 import { frameSrcdoc, FRAME_SANDBOX, themeCss } from './srcdoc';
@@ -55,11 +54,10 @@ const personActiveIn = (frame: HTMLIFrameElement | null): boolean =>
   document.activeElement === frame &&
   document.hasFocus();
 
-export interface ComponentFrameHandlers extends Omit<FrameHandlers, 'gesture' | 'held' | 'ready' | 'openLink'> {
+export interface ComponentFrameHandlers extends Omit<FrameHandlers, 'gesture' | 'ready' | 'openLink'> {
   gesture(gesture: Parameters<FrameHandlers['gesture']>[0], frame: HTMLIFrameElement): void;
   /** Whether the topmost shape of the board at this point of the frame is this card. */
   hitsCard(point: { x: number; y: number }, frame: HTMLIFrameElement): boolean;
-  held(info: HeldInfo): void;
 }
 
 export interface ComponentFrameProps {
@@ -123,7 +121,6 @@ export function ComponentFrame(props: ComponentFrameProps) {
     const host = createFrameHost({
       frameWindow: () => frameRef.current?.contentWindow ?? null,
       module,
-      canvasId,
       fetchModule: fetcherFor(canvasId),
       userActive: () => personActiveIn(frameRef.current),
       pageOrigin: window.location.origin,
@@ -141,7 +138,6 @@ export function ComponentFrame(props: ComponentFrameProps) {
         place: (body) => latest.current.handlers.place(body),
         listComponents: () => latest.current.handlers.listComponents(),
         gesture: (g) => frameRef.current && latest.current.handlers.gesture(g, frameRef.current),
-        held: (info) => latest.current.handlers.held(info),
         openLink: (url) => void window.open(url, '_blank', 'noopener,noreferrer'),
       },
     });

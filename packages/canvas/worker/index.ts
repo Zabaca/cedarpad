@@ -24,7 +24,7 @@ import { handleShareAccept, readGuestSession } from './guest-session.ts';
 import { decideGuestGate } from './guest-gate.ts';
 import { guestCapabilities } from '../shared/guest-capabilities.ts';
 import { guestAuthor } from '../shared/guest-author.ts';
-import { handleComponentApprove, handleHeldSource, parseApprovePath, parseHeldSourcePath, serveHeldComponent } from './held-components.ts';
+import { runsGuestModuleInFrame, serveStandIn } from './old-container-hold.ts';
 import { d1RecordStore } from './record-store.ts';
 import { handleCanvasMutate, parseCanvasMutatePath } from './canvas-mutate-api.ts';
 import { handleCanvasSnapshot, parseCanvasSnapshotPath } from './canvas-snapshot-api.ts';
@@ -376,8 +376,8 @@ export default {
             guestProxied.headers.delete(CANVAS_HIDDEN_HEADER);
             guestProxied.headers.delete(CANVAS_EXPOSED_HEADER);
             // Nor a member as author: a guest's writes carry the LINK's mark, written here over
-            // anything the client sent, never a forged member's. The mark is what holds a
-            // Component a guest wrote back from a member's browser (worker/held-components.ts).
+            // anything the client sent, never a forged member's. The mark is what keeps a guest
+            // from writing over a Component a member wrote (worker/component-store.ts).
             guestProxied.headers.set(CANVAS_AUTHOR_HEADER, await guestAuthor(guest.linkId));
             return serveWorkspace(guestProxied, env, coordsForWorkspace(guest.workspaceId));
           }
@@ -688,41 +688,6 @@ export default {
       );
     }
 
-    // A member approves a held Component (worker/held-components.ts). Edge-answered: it is a
-    // decision about what may run in members' browsers, so it belongs to the side that knows
-    // who is a member. The container is asked one thing first, to write the module's file
-    // again from the store, so the file it serves is the version being approved.
-    // A member reads the held version they are asked to approve (worker/held-components.ts):
-    // plain text, answered from the store, the container not involved.
-    const heldSourceModule = parseHeldSourcePath(url.pathname);
-    if (heldSourceModule !== null) {
-      return handleHeldSource(
-        request,
-        createDbForWorker(env as unknown as Bindings),
-        user,
-        workspaceId,
-        request.headers.get(CANVAS_ID_HEADER) ?? DEFAULT_CANVAS_ID,
-        heldSourceModule,
-      );
-    }
-    const approveModule = parseApprovePath(url.pathname);
-    if (approveModule !== null) {
-      const approveCanvas = request.headers.get(CANVAS_ID_HEADER) ?? DEFAULT_CANVAS_ID;
-      const render = async () =>
-        (
-          await serveWorkspace(
-            new Request(`${url.origin}/api/components/${encodeURIComponent(approveModule)}/render`, {
-              method: 'POST',
-              headers: { 'content-type': 'application/json', [CANVAS_ID_HEADER]: approveCanvas, [CANVAS_AUTHOR_HEADER]: user.id },
-              body: '{}',
-            }),
-            env,
-            coords,
-          )
-        ).ok;
-      return handleComponentApprove(request, createDbForWorker(env as unknown as Bindings), user, workspaceId, approveCanvas, approveModule, render);
-    }
-
     // Container debug routes, gated like everything else here: `/__recycle` destroys the
     // workspace's container (the next request boots fresh) and `/__bootlog` reports its last
     // boot. The CanvasContainer DO answers both itself, without booting anything.
@@ -744,8 +709,8 @@ export default {
     }
 
     // A member's answer to a confirm card (server/confirm-broker.ts) is a decision about what their
-    // agent may do as them, so it must come from this site's own page with a JSON body, like the
-    // approval of a held Component. The bridge still decides who may answer.
+    // agent may do as them, so it must come from this site's own page with a JSON body. The bridge
+    // still decides who may answer.
     if (request.method === 'POST' && IS_CHAT_CONFIRM.test(url.pathname) && !fromThisSiteAsJson(request)) {
       return Response.json({ error: 'forbidden' }, { status: 403 });
     }
@@ -792,14 +757,18 @@ export default {
     }
 
     const res = await serveWorkspace(proxied, env, coords);
-    // A held Component: the member is answered a placeholder in place of what the container
-    // just served, which their browser never sees (worker/held-components.ts says why this is
-    // asked after the container answered and not before).
-    if (request.method === 'GET') {
-      const held = await serveHeldComponent(() => d1RecordStore(createDbForWorker(env as unknown as Bindings)), workspaceId, url.pathname);
-      if (held) {
+    // The one-release bridge (worker/old-container-hold.ts). The code that runs a Component is
+    // the page the member has open, and a tab left open from before an update keeps the old pad
+    // (it `import()`s a module into the member's own page) behind a container that already runs
+    // the frame. So the container's header is not enough: the member gets a guest's module only
+    // when the container says it runs the frame AND the request is the frame pad's `fetch()`
+    // (`Sec-Fetch-Dest: empty`, which page code cannot set). Anything else, a script load of the
+    // old pad or a request that says nothing (an old browser, curl), is answered the stand-in.
+    if (request.method === 'GET' && !runsGuestModuleInFrame(request.headers, res)) {
+      const standIn = await serveStandIn(() => d1RecordStore(createDbForWorker(env as unknown as Bindings)), workspaceId, url.pathname);
+      if (standIn) {
         await res.body?.cancel().catch(() => {});
-        return held;
+        return standIn;
       }
     }
     const usage = res.ok ? proxiedRequestEvent(request.method, url.pathname, request.headers.get(CANVAS_ID_HEADER)) : null;

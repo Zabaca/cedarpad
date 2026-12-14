@@ -1,6 +1,7 @@
 # Guest share links flow through the sole gate as scoped sessions
 
-Status: accepted (design). Amends PRD #42's sole-gate model; does not replace it.
+Status: accepted (design). Amends PRD #42's sole-gate model; does not replace it. The amendment
+"what a guest writes is held for members" is superseded by ADR-0021.
 
 A canvas share link is a member-minted, revocable capability row (`share_links` in Turso).
 Visiting `/share/<linkId>` validates the row and mints a real **guest session** carrying
@@ -71,6 +72,13 @@ gains an optional `shapeId`), same revocation model. What changes per scope:
   component links are pitched as safe for untrusted audiences.
 
 ## Amendment: what a guest writes is held for members (2026-12-13)
+
+**Superseded by canvas ADR-0021 (2026-12-14): the hold, the placeholder, the approval and the
+held-source read are removed.** A guest's component renders for members in the sandboxed frame
+(ADR-0019) and its commands run in the sandbox (ADR-0020), like any other's. What remains of the
+protection is narrower and is in ADR-0021: a guest writes nothing over a Component a member wrote
+and nothing into the shared library. (For one release the edge still answers a placeholder for a
+guest's module behind a container from before the frame, which ADR-0021 names.) The text below is kept as the record of what the hold was.
 
 A guest may still build on the one canvas: write component source where the link grants it,
 and have the agent of their own conversation write it. What changes is who it runs for. A

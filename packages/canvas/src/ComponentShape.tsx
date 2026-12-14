@@ -13,7 +13,6 @@ import { getActiveChat, postMessageToChat } from './agent-link';
 import { requestExpand } from './component-expand';
 import { ComponentFrame, type ComponentFrameHandlers, type Snapshotter } from './component-frame/ComponentFrame';
 import { cardIsAt, dispatchGesture } from './component-frame/gestures';
-import { HeldCard, type HeldInfo } from './held-component';
 import { setDisplayName, useCurrentUser, viewerOf } from './identity';
 import { type EventGuards, InteractiveBoxShapeUtil } from './InteractiveBoxShapeUtil';
 import { isInteractiveControl } from './predicates';
@@ -56,19 +55,6 @@ export function sameStatus(current: ComponentStatus | undefined, next: Component
 declare module '@tldraw/tlschema' {
   interface TLGlobalShapePropsMap {
     component: { w: number; h: number; module: string; data: Record<string, unknown>; rev: number; dataSource: unknown };
-  }
-}
-
-/** Bump `rev` on every placed component, so each open pad makes its cards' frames again. The
- * client twin of `bumpAllComponents` (canvas-ops.ts), for the one reload a member starts
- * from the pad. Best-effort: the hosts with no document around them have nothing to bump. */
-function bumpComponentRevs(editor: Editor): void {
-  try {
-    const placed = editor.getCurrentPageShapes().filter((s) => s.type === 'component') as unknown as ComponentShapeTl[];
-    const rev = Math.max(0, ...placed.map((s) => s.props.rev)) + 1;
-    editor.updateShapes(placed.map((s) => ({ id: s.id, type: 'component' as const, props: { rev } })));
-  } catch {
-    /* fullscreen-only hosts: the page reload that follows is the whole reload */
   }
 }
 
@@ -154,11 +140,6 @@ export function ComponentHost({
 }) {
   const currentUser = useCurrentUser();
   const canvasId = activeCanvasId();
-  // The version of THIS card the edge answered a stand-in for (a held Component), if it did, and
-  // the load it was for: a new revision is a new load, and what was held then says nothing now.
-  const loadKey = `${module}@${rev}`;
-  const [heldFor, setHeldFor] = React.useState<{ key: string; info: HeldInfo } | null>(null);
-  const held = heldFor?.key === loadKey ? heldFor.info : null;
 
   // Merge a patch into this shape's `data`. Reads the shape fresh each call so
   // rapid successive updates compose instead of clobbering a stale snapshot.
@@ -249,29 +230,10 @@ export function ComponentHost({
       },
       gesture: (g, frame) => dispatchGesture(editor, frame, g),
       hitsCard: (point, frame) => cardIsAt(editor, shapeId, frame, point),
-      held: (info) => {
-        setHeldFor({ key: loadKey, info });
-        writeStatus({ phase: 'ready' });
-      },
     }),
-    [setData, sendToAgent, writeStatus, editor, shapeId, loadKey],
+    [setData, sendToAgent, writeStatus, editor, shapeId],
   );
 
-  // A held Component (src/held-component.tsx): the edge sent a stand-in, not the code, and the
-  // frame was never given it. A member's approval reloads every placed instance for everyone
-  // (the same blunt bump a write makes), then this page, because a module another one imports
-  // is cached by URL.
-  if (held) {
-    return (
-      <HeldCard
-        info={held}
-        onApproved={() => {
-          bumpComponentRevs(editor);
-          setTimeout(() => window.location.reload(), 400);
-        }}
-      />
-    );
-  }
   return (
     <Frame
       module={module}

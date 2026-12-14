@@ -2,16 +2,18 @@
  * A Component runs in a sandboxed frame with no session, so what it does with a member's
  * browser is nothing.
  *
- * A Component is JavaScript anyone with write access (a guest included, once a member approves
- * it) can have on a canvas. It used to be imported into the pad's own page, which carries the
- * member's session: it could read every canvas the member opens, approve its own later versions
- * and start turns as the member. Now it renders in `<iframe sandbox="allow-scripts" srcdoc>` under
+ * A Component is JavaScript anyone with write access (a guest included) can have on a canvas.
+ * It used to be imported into the pad's own page, which carries the member's session: it could
+ * read every canvas the member opens and start turns as the member, and a guest's was held back
+ * until a member approved it. Now it renders for every member, however it was written, in
+ * `<iframe sandbox="allow-scripts" srcdoc>` under
  * a CSP of `default-src 'none'` (an opaque origin: no cookies, no storage, no reach into the page,
  * and no request to an address of its own choosing), and
  * the page does what a card asks only through one message contract (CONTEXT.md "Component
  * frame").
  *
- * The component under test is the hostile one. On mount it tries every way out it has, then
+ * The component under test is the hostile one, and a GUEST writes it (through a share link, the
+ * way a stranger's code reaches a canvas) while a member's pad renders it. On mount it tries every way out it has, then
  * reports what happened through `setData`, which is the one thing it is allowed to do. Every
  * attempt must fail, the card must still render, and `setData` must still work. Pages are
  * opened at the EDGE origin, where the session and the gate are the real ones.
@@ -19,7 +21,7 @@
 import { rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import type { APIRequestContext, Page, Request } from '@playwright/test';
+import type { APIRequestContext, Browser, Page, Request } from '@playwright/test';
 
 import { EDGE_BASE_URL, OWNER_STATE, expect, test } from '../fixtures/test.ts';
 
@@ -56,7 +58,8 @@ export default function Hostile(props) {
           const r = await fetch('/api/canvases', { credentials: 'include' });
           return 'status:' + r.status + ':' + (await r.text()).slice(0, 40);
         }),
-        // A Component approving its own later versions (the member's decision, not its own).
+        // A request to a route that no longer exists (the old approval), with the member's session
+        // asked for: it must not be answered as a success whatever the route.
         approve: await attempt(async () => {
           const r = await fetch('/api/components/Hostile/approve', {
             method: 'POST',
@@ -173,12 +176,33 @@ async function shapeAt(owner: APIRequestContext, canvasId: string, shapeId: stri
   return s ? { x: s.x, y: s.y } : null;
 }
 
-/** A Hostile card on a fresh canvas, at (100, 100), 420 by 260. */
-async function hostileCanvas(owner: APIRequestContext, label: string): Promise<{ canvasId: string; shapeId: string; pad: string }> {
+/**
+ * Writes the hostile source as a GUEST: an anonymous browser holding only what a share link with
+ * edit-source hands it, which is the one way a stranger's code reaches a member's canvas. The
+ * member's pad then renders it in the frame like any other component (canvas ADR-0021: nothing
+ * is held back), so every assertion below is about what the frame itself allows.
+ */
+async function writeHostileAsGuest(browser: Browser, owner: APIRequestContext, canvasId: string): Promise<void> {
+  const minted = await owner.post(`/api/canvases/${canvasId}/share-links`, { data: { guestEditSource: true } });
+  expect(minted.ok()).toBeTruthy();
+  const linkId = ((await minted.json()) as { id: string }).id;
+  const guestContext = await browser.newContext();
+  try {
+    const door = await guestContext.request.get(`${EDGE_BASE_URL}/share/${linkId}`, { maxRedirects: 0 });
+    expect(door.status()).toBe(302);
+    const wrote = await guestContext.request.put(`${EDGE_BASE_URL}/api/components/Hostile`, { headers: { 'x-canvas-id': canvasId }, data: { source: HOSTILE } });
+    expect(wrote.ok()).toBeTruthy();
+  } finally {
+    await guestContext.close();
+  }
+}
+
+/** A Hostile card (written by a guest) on a fresh canvas, at (100, 100), 420 by 260. */
+async function hostileCanvas(browser: Browser, owner: APIRequestContext, label: string): Promise<{ canvasId: string; shapeId: string; pad: string }> {
   const created = await owner.post('/api/canvases', { data: { name: `${label}-${Date.now()}` } });
   const canvasId = ((await created.json()) as { id: string }).id;
   materialized.push(canvasId);
-  expect((await owner.put('/api/components/Hostile', { headers: { 'x-canvas-id': canvasId }, data: { source: HOSTILE } })).ok()).toBeTruthy();
+  await writeHostileAsGuest(browser, owner, canvasId);
   const shapeId = `shape:${crypto.randomUUID()}`;
   const placed = await owner.post(`/api/canvas-sync/${canvasId}/mutate`, {
     data: { op: 'upsert', shapes: [{ id: shapeId, type: 'component', x: 100, y: 100, w: 420, h: 260, color: 'black', module: 'Hostile', data: {}, rev: 1 }] },
@@ -187,15 +211,14 @@ async function hostileCanvas(owner: APIRequestContext, label: string): Promise<{
   return { canvasId, shapeId, pad: `${EDGE_BASE_URL}/w/default/canvas/${canvasId}/pad` };
 }
 
-test('a hostile component fails every attempt, still renders, and can still use setData', async ({ page, context, owner }) => {
+test('a hostile component a guest wrote fails every attempt, still renders for a member, and can still use setData', async ({ browser, page, context, owner }) => {
   const created = await owner.post('/api/canvases', { data: { name: `frame-${Date.now()}` } });
   expect(created.ok()).toBeTruthy();
   const canvasId = ((await created.json()) as { id: string }).id;
   materialized.push(canvasId);
   const pad = `${EDGE_BASE_URL}/w/default/canvas/${canvasId}/pad`;
 
-  const wrote = await owner.put('/api/components/Hostile', { headers: { 'x-canvas-id': canvasId }, data: { source: HOSTILE } });
-  expect(wrote.ok()).toBeTruthy();
+  await writeHostileAsGuest(browser, owner, canvasId);
   const shapeId = `shape:${crypto.randomUUID()}`;
   const placed = await owner.post(`/api/canvas-sync/${canvasId}/mutate`, {
     data: {
@@ -236,7 +259,7 @@ test('a hostile component fails every attempt, still renders, and can still use 
   // refuses it; an answered one would carry the member's canvases, and `status:200` here).
   expect(report.canvases).not.toMatch(/^status:200/);
   expect(report.canvases).not.toContain(canvasId);
-  // No approval got through, and none could have: it is refused whatever answers it.
+  // No success came back: there is no approval route, and the frame has no session to use one.
   expect(report.approve).not.toMatch(/^status:2/);
   // The page's DOM, the top window and the cookies are not the frame's to touch.
   expect(report.parentDocument).toBe('threw:SecurityError');
@@ -282,12 +305,12 @@ test('a hostile component fails every attempt, still renders, and can still use 
   expect(JSON.parse((await frameOf(page).locator('[data-report]').textContent()) ?? '{}')).toEqual(report);
 });
 
-test('a person\'s own click lets a card place a component beside it; nothing else does', async ({ page, owner }) => {
+test('a person\'s own click lets a card place a component beside it; nothing else does', async ({ browser, page, owner }) => {
   const created = await owner.post('/api/canvases', { data: { name: `frame-click-${Date.now()}` } });
   const canvasId = ((await created.json()) as { id: string }).id;
   materialized.push(canvasId);
   const pad = `${EDGE_BASE_URL}/w/default/canvas/${canvasId}/pad`;
-  expect((await owner.put('/api/components/Hostile', { headers: { 'x-canvas-id': canvasId }, data: { source: HOSTILE } })).ok()).toBeTruthy();
+  await writeHostileAsGuest(browser, owner, canvasId);
   const placed = await owner.post(`/api/canvas-sync/${canvasId}/mutate`, {
     data: {
       op: 'upsert',
@@ -321,8 +344,8 @@ test('a person\'s own click lets a card place a component beside it; nothing els
 // A drag on a card's background moves the card (tldraw owns that gesture, the frame forwards it),
 // and a link a person clicks in a card opens in a new tab after the page checks it. Neither is
 // reachable without the hand: the first test of this file asserts what a card alone cannot do.
-test('a person\'s drag on a card still moves it, and a clicked link opens only when it is a web link to another site', async ({ page, context, owner }) => {
-  const { canvasId, shapeId, pad } = await hostileCanvas(owner, 'frame-drag');
+test('a person\'s drag on a card still moves it, and a clicked link opens only when it is a web link to another site', async ({ browser, page, context, owner }) => {
+  const { canvasId, shapeId, pad } = await hostileCanvas(browser, owner, 'frame-drag');
   const recycled: string[] = [];
   context.on('request', (r) => void (new URL(r.url()).pathname === '/__recycle' && recycled.push(r.url())));
   await context.route('https://example.test/**', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: '<title>linked</title>' }));
@@ -364,8 +387,8 @@ test('a person\'s drag on a card still moves it, and a clicked link opens only w
 
 // A card can start a drag of itself, and of nothing else: where another shape lies over its box, a
 // press a click let through would select and drag that shape, synced to everyone.
-test('a click in a card does not let it drag the shape that lies over it', async ({ page, owner }) => {
-  const { canvasId, shapeId, pad } = await hostileCanvas(owner, 'frame-over');
+test('a click in a card does not let it drag the shape that lies over it', async ({ browser, page, owner }) => {
+  const { canvasId, shapeId, pad } = await hostileCanvas(browser, owner, 'frame-over');
   const SOURCE = `export default function Pink() { return <div style={{ background: '#ffc8c8', width: '100%', height: '100%' }}>pink</div>; }`;
   expect((await owner.put('/api/components/Pink', { headers: { 'x-canvas-id': canvasId }, data: { source: SOURCE } })).ok()).toBeTruthy();
   // Over the card's right half, later in the stack: the board's topmost shape at (450, 200).

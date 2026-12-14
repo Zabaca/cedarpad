@@ -38,7 +38,6 @@ import {
   STATUS,
   type FrameStatus,
 } from '../../shared/component-frame-messages';
-import type { HeldInfo } from '../held-component';
 import type { ModuleAnswer } from './module-fetch';
 
 
@@ -52,8 +51,6 @@ export interface FrameHandlers {
   place(body: { module: string; w?: number; h?: number; data?: Record<string, Json> }): Promise<void>;
   listComponents(): Promise<string[]>;
   gesture(gesture: Gesture): void;
-  /** This card's own module came back as the stand-in for a held Component. */
-  held(info: HeldInfo): void;
   /** A link the person clicked in the card, already checked (`linkToOpen`): open it in a new tab. */
   openLink(url: string): void;
   /** The frame has said it has started: the page sends what to render. */
@@ -63,9 +60,8 @@ export interface FrameHandlers {
 export interface FrameHostDeps {
   /** This card's frame window now, or null while it has none. */
   frameWindow: () => Window | null;
-  /** The module this card renders and the canvas it is on, as the PAGE knows them. */
+  /** The module this card renders, as the PAGE knows it. */
   module: string;
-  canvasId: string;
   fetchModule: (url: string) => Promise<ModuleAnswer>;
   handlers: FrameHandlers;
   /** A person's own click or key press has just reached this frame: the page's transient user
@@ -259,16 +255,6 @@ export function createFrameHost(deps: FrameHostDeps): FrameHost {
   async function answerFetch(id: string, url: string): Promise<void> {
     const answer = await deps.fetchModule(url);
     if (dead) return;
-    if (answer.held) {
-      // The card's own module is held: this page shows the placeholder, and the stand-in is
-      // never handed to the frame to run. A held module another one imports is handed on (it
-      // renders as a notice there).
-      if (answer.held.module === deps.module && answer.held.canvasId === deps.canvasId) {
-        h.held(answer.held);
-        post({ type: MODULE_RESULT, id, status: 403, body: '' });
-        return;
-      }
-    }
     post({ type: MODULE_RESULT, id, status: answer.status, body: answer.body });
   }
 

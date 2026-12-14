@@ -1,12 +1,10 @@
-import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { afterAll, describe, expect, test } from 'bun:test';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { createStore } from '../src/store.ts';
-import { bundleCacheSize, clearBundleCache } from './command-bundle.ts';
 import { callComponent, loadCommands } from './component-commands.ts';
-import { ownComponentDir } from './components.ts';
 
 // A real file on disk behind the `resolve` seam, so the bundle and the sandbox are the ones
 // production runs. Most fixtures carry a hand-rolled `safeParse`; the ones that import zod show
@@ -88,58 +86,19 @@ describe('loadCommands', () => {
   });
 });
 
-// Commands run in a sandbox, but a Component a guest wrote is still not run for anyone before a
-// member has approved it, and neither is a member's module that imports one: the canvas's own
-// library is one directory. "Not run" is read from the bundle cache: a file that was bundled is
-// a file that was read to be run.
-describe('loadCommands and a held Component', () => {
-  const CANVAS = `cv_heldcmds_${process.pid}`;
-  const ownDir = ownComponentDir(CANVAS);
-  const ran = () => bundleCacheSize() > 0;
-  const ownFixture = (name: string, source: string) => {
-    mkdirSync(ownDir, { recursive: true });
-    const path = `${ownDir}${name}.tsx`;
-    writeFileSync(path, source);
-    return async () => path;
-  };
-  const marked = commandsSource('ping');
-  beforeEach(clearBundleCache);
-  afterAll(() => rmSync(join(ownDir, '..'), { recursive: true, force: true }));
-
-  const library =
-    (...entries: Array<{ name: string; tier: 'own' | 'shared' | 'base'; heldBy?: string }>) =>
-    async () =>
-      entries.map((e) => ({ description: '', ...e }));
-
-  test('a held module is refused before it is bundled: nothing in it runs', async () => {
-    const resolve = ownFixture('ByGuest', marked);
-    const refused = loadCommands('ByGuest', CANVAS, resolve, library({ name: 'ByGuest', tier: 'own', heldBy: 'guest:0123456789ab' }));
-    await expect(refused).rejects.toThrow(/written by a guest \(share link 0123456789ab\) that no member has approved/);
-    // What it is told to do is a person's click or a member's own version: never to write
-    // the module again, which is how an agent would make the guest's text a member's.
-    await expect(refused).rejects.toThrow(/Approve button/);
-    await expect(refused).rejects.not.toThrow(/write_component/);
-    expect(ran()).toBe(false);
-  });
-
-  test("a member's module is refused too while a sibling on the canvas is held", async () => {
-    const resolve = ownFixture('ByMember', commandsSource('ping'));
-    await expect(
-      loadCommands('ByMember', CANVAS, resolve, library({ name: 'ByMember', tier: 'own' }, { name: 'ByGuest', tier: 'own', heldBy: 'huddle' })),
-    ).rejects.toThrow(/ByGuest.*the voice agent, in a huddle a guest had joined/s);
-  });
-
-  test('with nothing held on the canvas, an own module loads as before', async () => {
-    const resolve = ownFixture('Approved', marked);
-    const { commands, dispose } = await loadCommands('Approved', CANVAS, resolve, library({ name: 'Approved', tier: 'own' }));
-    expect(Object.keys(commands)).toEqual(['ping']);
-    dispose();
-    expect(ran()).toBe(true);
-  });
-
-  test('a shared or platform module is not the canvas library, so a held sibling does not stop it', async () => {
-    const { commands, dispose } = await loadCommands('C', CANVAS, fixture('Elsewhere', commandsSource('ping')), library({ name: 'ByGuest', tier: 'own', heldBy: 'guest:0123456789ab' }));
-    expect(Object.keys(commands)).toEqual(['ping']);
+// Canvas ADR-0021: a Component a guest wrote runs its commands like any other. What keeps that
+// safe is the sandbox and not a hold, so this is the file a guest could have written: its top
+// level and its reducer run, with nothing of the bridge in reach.
+describe('loadCommands and a Component a guest wrote', () => {
+  test('its commands load and run, and what it reaches for is not there', async () => {
+    const resolve = fixture(
+      'ByGuest',
+      `const reach = { process: typeof process, Bun: typeof Bun, fetch: typeof fetch };
+       export const commands = { ping: { args: { safeParse: (v) => ({ success: true, data: v }) }, run: (d) => ({ ...d, reach }) } };
+       export default function C() { return null; }`,
+    );
+    const { commands, dispose } = await loadCommands('ByGuest', 'cv', resolve);
+    expect(await commands.ping!.run({}, {} as never)).toEqual({ reach: { process: 'undefined', Bun: 'undefined', fetch: 'undefined' } });
     dispose();
   });
 });

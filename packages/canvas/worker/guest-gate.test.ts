@@ -121,14 +121,11 @@ describe('decideGuestGate — canvas API, scoped by the x-canvas-id the client s
     expect(allowWith(src, '/api/components/adopt', 'PUT', 'cv_g')).toBe(false);
     expect(allowWith(src, '/api/components/place', 'PUT', 'cv_g')).toBe(false);
     expect(allowWith(src, '/api/components/call', 'PUT', 'cv_g')).toBe(false);
-    // Approving a held Component is a member's decision (worker/held-components.ts): the
-    // grant to write source is never a grant to let it run for members.
+    // Nothing under a module's name is a guest's: the grant to write source is the one-segment
+    // route above and no other (a path no route answers any more, the approval of a guest's component and its held-source read,
+    // removed by canvas ADR-0021, were two such routes).
     expect(allowWith(src, '/api/components/MyCard/approve', 'POST', 'cv_g')).toBe(false);
-    // Nor the container's own "write this file again from the store", which the edge asks
-    // on a member's approval.
     expect(allowWith(src, '/api/components/MyCard/render', 'POST', 'cv_g')).toBe(false);
-    // Nor the text of a held version, which the approval card shows a member: a guest reads
-    // their own component through the one-segment route their link grants, never this one.
     expect(allowWith(src, '/api/components/MyCard/held-source', 'GET', 'cv_g')).toBe(false);
   });
 

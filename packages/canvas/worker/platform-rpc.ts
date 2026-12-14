@@ -17,7 +17,7 @@ import {
 import { workspaceKey } from '../shared/workspace-key.ts';
 import { workspaceOfCanvas } from './canvas-workspace.ts';
 import { componentCatalog } from './component-catalog.ts';
-import { HeldComponentError, componentStore } from './component-store.ts';
+import { GuestWriteRefused, componentStore } from './component-store.ts';
 import { isOutsideAuthor } from '../shared/guest-author.ts';
 import { listShareLinks } from '../web-poc/lib/db/queries/share-links.ts';
 import { dataStore } from './data-store.ts';
@@ -115,13 +115,14 @@ const tierCanvas = (tier: 'own' | 'shared', canvasId: string): string | null => 
 
 /**
  * The release window. The edge is replaced first and each workspace's container after it (on
- * its next request, or by its own deploy step), and a container from before 0.5.5 neither
- * marks what a guest's turn writes nor keeps a held Component out of its own imports. So until
- * a container says it does (HOLDS_GUEST_WRITES_HEADER), the edge refuses it every Component
- * write a guest could be behind: one that carries a guest's mark, and one with no author on a
- * canvas that has a live link a guest can author through. Nothing lands, in the store or (the
- * store being written first) on that container's disk. A member's write is always attributed
- * and is not touched.
+ * its next request, or by its own deploy step), and a container from before 0.5.5 does not
+ * mark what a guest's turn writes, so the store could not tell a guest's write from a member's
+ * (what a guest may not overwrite, canvas ADR-0021). So until a container says it does
+ * (HOLDS_GUEST_WRITES_HEADER, named for the first thing the mark was for), the edge refuses it
+ * every Component write a guest could be behind: one that carries a guest's mark, and one with
+ * no author on a canvas that has a live link a guest can author through. Nothing lands, in the
+ * store or (the store being written first) on that container's disk. A member's write is
+ * always attributed and is not touched.
  *
  * A container that never says so stays refused for as long as it runs the older image: the
  * default workspace's own sandbox until its deploy step has run, for one. So the answer does
@@ -176,7 +177,8 @@ export async function handlePlatformRpc(request: Request, env: PlatformRpcEnv, d
     if (updating) return updating;
     // A store FAILURE is deliberately not caught: it must reach the container as a non-2xx so
     // the tool call fails and the agent retries. Swallowing it here is the 2026-07-29 shape.
-    // A held Component is not a failure but a refusal with a reason, so that one is answered.
+    // A guest's write the store refuses is not a failure but a refusal with a reason, so that
+    // one is answered.
     try {
       const { rev } = await componentStore(d1RecordStore(deps.db)).write({
         workspaceId,
@@ -187,7 +189,7 @@ export async function handlePlatformRpc(request: Request, env: PlatformRpcEnv, d
       });
       return Response.json({ rev } satisfies ComponentWriteOutput);
     } catch (err) {
-      if (err instanceof HeldComponentError) return Response.json({ error: err.message }, { status: 409 });
+      if (err instanceof GuestWriteRefused) return Response.json({ error: err.message }, { status: 409 });
       throw err;
     }
   }
@@ -236,15 +238,20 @@ export async function handlePlatformRpc(request: Request, env: PlatformRpcEnv, d
     // Store failures are, as above, deliberately NOT caught. A version that does not exist is
     // a different thing entirely — the caller asked for something that was never written — so
     // it is an answer with a status, not an exception, and above all not a silent success.
-    const restored = await componentStore(d1RecordStore(deps.db)).restore({
-      workspaceId,
-      canvasId: tierCanvas(tier, canvasId),
-      name,
-      version,
-      userId,
-    });
-    if (!restored) return Response.json({ error: 'no such version' }, { status: 404 });
-    return Response.json({ rev: restored.rev } satisfies ComponentRestoreOutput);
+    try {
+      const restored = await componentStore(d1RecordStore(deps.db)).restore({
+        workspaceId,
+        canvasId: tierCanvas(tier, canvasId),
+        name,
+        version,
+        userId,
+      });
+      if (!restored) return Response.json({ error: 'no such version' }, { status: 404 });
+      return Response.json({ rev: restored.rev } satisfies ComponentRestoreOutput);
+    } catch (err) {
+      if (err instanceof GuestWriteRefused) return Response.json({ error: err.message }, { status: 409 });
+      throw err;
+    }
   }
 
   // "What can this canvas place?" — all three tiers in one answer (#363). The container asks
@@ -297,8 +304,9 @@ export async function handlePlatformRpc(request: Request, env: PlatformRpcEnv, d
       // Caught, unlike a write — but only to carry the REASON back. These refusals are things
       // the agent must be able to read and act on ("a shared component of that name already
       // exists", "this canvas does not own that Component"), and the answer is still a
-      // non-2xx, so the tool call fails exactly as loudly either way.
-      return Response.json({ error: (err as Error).message }, { status: 400 });
+      // non-2xx, so the tool call fails exactly as loudly either way. A refusal by the store's
+      // rules for a guest is a 409, as it is for a write and a restore.
+      return Response.json({ error: (err as Error).message }, { status: err instanceof GuestWriteRefused ? 409 : 400 });
     }
   }
 

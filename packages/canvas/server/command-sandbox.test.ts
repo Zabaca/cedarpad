@@ -68,7 +68,7 @@ async function attack(source: string, args: Record<string, unknown> = {}) {
   const store = createStore();
   store.upsert([{ id: 'cmp_h', type: 'component', color: 'black', x: 0, y: 0, w: 1, h: 1, module: 'H', data: { keep: 1 }, rev: 1 }]);
   const started = performance.now();
-  const result = await callComponent(store, 'cv', 'cmp_h', 'go', args, (m, c) => loadCommands(m, c, async () => path, async () => [])).catch((e: Error) => ({
+  const result = await callComponent(store, 'cv', 'cmp_h', 'go', args, (m, c) => loadCommands(m, c, async () => path)).catch((e: Error) => ({
     text: `Error: ${e.message}`,
     isError: true as const,
   }));
@@ -291,7 +291,7 @@ describe('what a command can do to the bridge by being slow or large', () => {
     writeFileSync(path, component('(data) => data'));
     const store = createStore();
     store.upsert([{ id: 'cmp_h', type: 'component', color: 'black', x: 0, y: 0, w: 1, h: 1, module: 'H', data: { s: 'x'.repeat(SANDBOX_LIMITS.maxJsonChars + 1) }, rev: 1 }]);
-    const r = await callComponent(store, 'cv', 'cmp_h', 'go', {}, (m, c) => loadCommands(m, c, async () => path, async () => [])).catch((e: Error) => ({ text: e.message, isError: true }));
+    const r = await callComponent(store, 'cv', 'cmp_h', 'go', {}, (m, c) => loadCommands(m, c, async () => path)).catch((e: Error) => ({ text: e.message, isError: true }));
     expect(r.isError).toBe(true);
   });
 });
@@ -338,7 +338,7 @@ describe('what a command can do to its own sandbox, and to the next call', () =>
       writeFileSync(path, component('() => ({})'));
       const store = createStore();
       store.upsert([{ id: 'cmp_h', type: 'component', color: 'black', x: 0, y: 0, w: 1, h: 1, module: 'H', data: { keep: 1 }, rev: 1 }]);
-      const r = await callComponent(store, 'cv', 'cmp_h', name, {}, (m, c) => loadCommands(m, c, async () => path, async () => []));
+      const r = await callComponent(store, 'cv', 'cmp_h', name, {}, (m, c) => loadCommands(m, c, async () => path));
       expect(r.isError).toBe(true);
       expect(r.text).toContain('has no command');
     }
@@ -370,7 +370,7 @@ describe('what a command can read through its imports', () => {
     rmSync(join(thisOwn, '..'), { recursive: true, force: true });
   });
 
-  const load = (file: string, canvasId = 'cv') => loadCommands('H', canvasId, async () => file, async () => []);
+  const load = (file: string, canvasId = 'cv') => loadCommands('H', canvasId, async () => file);
 
   test('a file outside the component folders cannot be bundled in, by absolute path or by climbing out', async () => {
     for (const spec of [join(outside, 'secret.json'), join(outside, 'secret.ts'), '../../../../../../etc/hosts', '../secret.json', '/etc/passwd']) {

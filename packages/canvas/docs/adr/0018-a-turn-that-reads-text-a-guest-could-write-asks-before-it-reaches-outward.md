@@ -48,7 +48,8 @@ The boundary is a person's yes, asked for at the point where the effect leaves t
 4. **The question is a card in the chat**, a `confirm` ChatEvent answered by
    `POST /api/chat/:id/confirm`. Only the member who started the turn can answer; another member,
    a guest or an unauthenticated request gets 403. The edge takes the answer only from this site's
-   own page with a JSON body, as it does the approval of a held Component. No answer in five
+   own page with a JSON body (as it did the approval of a held Component, until ADR-0021 removed
+   the hold). No answer in five
    minutes is a no, and so is a stopped turn. The model is told which, so it does not retry. A turn
    with nobody to ask (a headless send, the voice agent) is told no at once and shows no card.
 5. **A guest never sees a card.** The card names what the member's agent was about to send, so it
@@ -63,7 +64,8 @@ The boundary is a person's yes, asked for at the point where the effect leaves t
    the first line, not the boundary.
 7. **A guest's own turn is not asked, and has no web tools.** A member who writes into a guest's
    conversation runs it as the guest's, so no member started the turn and nobody can be asked. What
-   its agent writes is held from members, so the canvas tools its list still offers run without a
+   its agent writes is bounded by the store (it writes no shared Component and nothing over a
+   member's, ADR-0021) and runs in a sandbox, so the canvas tools its list still offers run without a
    question: it can write, edit and restore its own components, write data, and delete or clear
    shapes on the link's canvas, as before. The tools `GUEST_DENIED_TOOLS` removes stay removed.
    `WebFetch` and `WebSearch` are not offered to it at all, and anything else that would need a
@@ -92,14 +94,16 @@ The boundary is a person's yes, asked for at the point where the effect leaves t
 - The MCP door for outside agents (`worker/mcp-tools`) reads the canvas raw, for a caller that
   is its own agent under its own approval.
 - A component a steered turn writes. `write_component`, `edit_component` and `restore_component`
-  are asked about (above), because the held-component mechanism does NOT cover a member's
-  tainted turn: it holds a component only when an outsider wrote its current version
-  (`worker/component-store.ts`), and a member's turn writes as the member. A guest who steers a
-  member's agent into writing a component is stopped by the card, not by the hold. Since
-  ADR-0019 a component renders in a sandboxed frame with no session, so what it writes can no
-  longer read the member's canvases, approve itself or answer a confirm card (the card's answer
-  is also taken only from this site's own page); the card stays as defence in depth and for what
-  a component can still show and do on a click.
+  are asked about (above), because a member's tainted turn writes as the member: the store's
+  rules for a guest (`worker/component-store.ts`, ADR-0021) bound an outsider's write and do not
+  see this one. A guest who steers a member's agent into writing a component is stopped by the
+  card. That matters more since ADR-0021: a component a member's agent writes is the member's, so
+  it can go on into the shared library, which a guest's own cannot. Since ADR-0019 a component
+  renders in a sandboxed frame with no session, so what it writes can no longer read the
+  member's canvases, approve itself or answer a confirm card (the card's answer is also taken
+  only from this site's own page); the card stays as defence in depth, against laundering a
+  guest's text into a member-attributed component, and for what a component can still show and
+  do on a click.
 - **A frame has no network limit.** The sandboxed frame has no session, but the srcdoc it is
   created with sets no `connect-src`, so a component can still send what it is given (its
   `data`, the viewer's name) to any address from the member's browser. A `connect-src 'none'`

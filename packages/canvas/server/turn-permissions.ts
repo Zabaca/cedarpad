@@ -30,8 +30,10 @@ export type ConfirmTool = (req: ConfirmRequest) => Promise<ConfirmDecision>;
  * member who started the turn is asked (absent with `tainted` set: nobody can be asked, and
  * everything that needs asking is refused); `resolve` names addresses without a network (tests).
  * `guestDenied` is present exactly for a guest's own turn: the canvas tools it names are refused,
- * and every other in-process canvas tool is allowed, because what a guest's agent writes is held
- * from members rather than asked about (nobody could be asked: no member started that turn).
+ * and every other in-process canvas tool is allowed, because what a guest's agent writes is
+ * bounded by the store (it writes no shared Component and nothing over a member's, canvas
+ * ADR-0021) and runs in a sandbox rather than being asked about (nobody could be asked: no member
+ * started that turn).
  * `sharedData` says whether a data file is one of the shared library's (`write_data` asks for those).
  */
 export type TurnPermissionInput = {
@@ -273,8 +275,9 @@ const DECLINED: Record<ConfirmDecision, string> = {
  */
 export function taintedCanUseTool({ confirm, resolve, guestDenied, sharedData }: Omit<TurnPermissionInput, 'tainted'>): CanUseTool {
   return async (toolName, input, options) => {
-    // A guest's own turn: nobody can be asked, and what its agent writes is held from members, so
-    // the in-process canvas tools its list still offers run (and one `guestDenied` removes does not).
+    // A guest's own turn: nobody can be asked, and what its agent writes is bounded by the store
+    // and run in a sandbox, so the in-process canvas tools its list still offers run (and one
+    // `guestDenied` removes does not).
     const canvasTool = guestDenied ? canvasToolOf(toolName, options.mcpServer) : null;
     if (canvasTool !== null) {
       return guestDenied?.has(canvasTool) ? deny('Not available in a guest conversation.') : { behavior: 'allow', updatedInput: input };

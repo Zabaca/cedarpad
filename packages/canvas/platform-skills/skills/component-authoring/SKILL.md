@@ -141,3 +141,11 @@ loading state for the module itself.
 - Available imports are listed on `write_component`. Nothing else can be installed.
 - Components don't talk to each other directly — share state through a common container,
   or through you.
+
+## In a guest's conversation
+
+A component you write for a guest renders for every member who opens the canvas, in the same
+frame as any other, with nothing to approve. You cannot write over, edit or restore a component
+a member wrote, and you cannot write the shared library: the write is refused with a reason.
+Copy it under a new name (`read_component`, then `write_component` with another name) and place
+that.

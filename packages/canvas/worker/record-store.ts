@@ -39,7 +39,30 @@ export type RecordVersionRow = RecordKey & {
 
 /** What a `put` names: the key, the content, and who is doing it. `rev` is the store's
  *  to assign — a caller that could choose it could overwrite a version. */
-export type RecordPut = RecordKey & { kind: RecordKind; source: string; updatedBy: string | null };
+export type RecordPut = RecordKey & {
+  kind: RecordKind;
+  source: string;
+  updatedBy: string | null;
+  /**
+   * Make the write conditional on what the caller saw: `{ rev }` means "only if the live Record
+   * is still at this rev", `null` means "only if there is still no live Record". Anything else
+   * throws `RecordConflict` and writes nothing. Absent, the put is unconditional. What a
+   * check-then-write caller (`component-store.ts`) uses so its check cannot be outrun.
+   */
+  expectHead?: { rev: number } | null;
+};
+
+/** A conditional write found the Record changed since the caller looked. Nothing was written. */
+export class RecordConflict extends Error {
+  constructor(name: string) {
+    super(`record "${name}" changed while it was being written`);
+    this.name = 'RecordConflict';
+  }
+}
+
+/** The state a conditional write expected, against the live Record as it now is. */
+const headMismatch = (expected: { rev: number } | null, live: { rev: number } | null): boolean =>
+  expected === null ? live !== null : live?.rev !== expected.rev;
 
 export type RecordScope = { workspaceId: string; canvasId: string | null };
 
@@ -56,19 +79,11 @@ export type RecordScope = { workspaceId: string; canvasId: string | null };
 export interface RecordStore {
   /** Create or overwrite a Record, bumping `rev` and appending a version. Undeletes. */
   put(input: RecordPut): Promise<RecordRow>;
-  /**
-   * Put a live Record's CURRENT source again under another author, only while it is still at
-   * `rev`. The check and the change are one step, so the text that changes hands is the text
-   * of that version: a write that landed first makes this a no-op (null), and one that lands
-   * after is a later version with its own author. Null too when the Record is absent or
-   * soft-deleted. What approving a held Component is made of (`component-store.ts`).
-   */
-  reattribute(key: RecordKey, rev: number, updatedBy: string): Promise<RecordRow | null>;
   /** The live Record, or null when it never existed or is soft-deleted. */
   get(key: RecordKey): Promise<RecordRow | null>;
   /** The live Record WITHOUT its source: what kind it is, its rev and who wrote that rev. For
-   *  a question about who wrote it, asked on every request for a Component's module, the
-   *  source (up to megabytes) is the one column that must not come along. */
+   *  a question about who wrote it, asked before a guest's write, the source (up to
+   *  megabytes) is the one column that must not come along. */
   head(key: RecordKey): Promise<RecordHead | null>;
   /** Every live Record in one tier of one workspace, by name. */
   list(scope: RecordScope): Promise<RecordRow[]>;
@@ -90,9 +105,11 @@ export interface RecordStore {
    * which is strictly worse than a 404.
    *
    * Throws when the source is absent (or soft-deleted) and when the destination name is
-   * already taken, so a caller can never widen it into a silent overwrite.
+   * already taken, so a caller can never widen it into a silent overwrite. With `expectRev` it
+   * moves only the version the caller judged, and throws `RecordConflict` when the Record has
+   * moved on since.
    */
-  move(from: RecordKey, to: RecordKey, updatedBy: string | null): Promise<RecordRow>;
+  move(from: RecordKey, to: RecordKey, updatedBy: string | null, opts?: { expectRev?: number }): Promise<RecordRow>;
   /** Hide one Record. Absent key: a no-op, not an error. */
   softDelete(key: RecordKey): Promise<void>;
   /** Hide every Record in one tier — what deleting a canvas does to its own tier. */
@@ -118,10 +135,13 @@ export const memRecordStore = (): RecordStore => {
   const rows = new Map<string, RecordRow>();
   const versions = new Map<string, RecordVersionRow[]>();
   return {
-    put: async (input) => {
+    put: async ({ expectHead, ...input }) => {
       const id = keyOf(input);
       const now = new Date();
-      const rev = (rows.get(id)?.rev ?? 0) + 1;
+      const buried = rows.get(id);
+      const live = buried && buried.deletedAt === null ? buried : null;
+      if (expectHead !== undefined && headMismatch(expectHead, live)) throw new RecordConflict(input.name);
+      const rev = (buried?.rev ?? 0) + 1;
       const row: RecordRow = { ...input, rev, updatedAt: now, deletedAt: null };
       rows.set(id, row);
       versions.set(id, [
@@ -129,19 +149,6 @@ export const memRecordStore = (): RecordStore => {
         { workspaceId: input.workspaceId, canvasId: input.canvasId, name: input.name, version: rev, source: input.source, createdAt: now, createdBy: input.updatedBy },
       ]);
       return row;
-    },
-    reattribute: async (key, rev, updatedBy) => {
-      const id = keyOf(key);
-      const row = rows.get(id);
-      if (!row || row.deletedAt !== null || row.rev !== rev) return null;
-      const now = new Date();
-      const next: RecordRow = { ...row, rev: rev + 1, updatedAt: now, updatedBy };
-      rows.set(id, next);
-      versions.set(id, [
-        ...(versions.get(id) ?? []),
-        { workspaceId: key.workspaceId, canvasId: key.canvasId, name: key.name, version: next.rev, source: next.source, createdAt: now, createdBy: updatedBy },
-      ]);
-      return next;
     },
     get: async (key) => {
       const row = rows.get(keyOf(key));
@@ -157,10 +164,11 @@ export const memRecordStore = (): RecordStore => {
         .sort((a, b) => a.name.localeCompare(b.name)),
     listVersions: async (key) => [...(versions.get(keyOf(key)) ?? [])].sort((a, b) => b.version - a.version),
     getVersion: async (key, version) => (versions.get(keyOf(key)) ?? []).find((v) => v.version === version) ?? null,
-    move: async (from, to, updatedBy) => {
+    move: async (from, to, updatedBy, opts) => {
       const [fromId, toId] = [keyOf(from), keyOf(to)];
       const row = rows.get(fromId);
       if (!row || row.deletedAt !== null) throw new Error(`no Record "${from.name}" to move`);
+      if (opts?.expectRev !== undefined && row.rev !== opts.expectRev) throw new RecordConflict(from.name);
       if (rows.get(toId)) throw new Error(`a Record "${to.name}" already exists there`);
       const now = new Date();
       const moved: RecordRow = { ...row, ...to, rev: row.rev + 1, updatedAt: now, updatedBy, deletedAt: null };
@@ -222,8 +230,10 @@ export const d1RecordStore = (db: Database): RecordStore => {
 
   return {
     put: async (input) => {
-      const { source, kind, updatedBy, ...key } = input;
+      const { source, kind, updatedBy, expectHead, ...key } = input;
       const existing = await rowOf(key);
+      const live = existing && existing.deletedAt === null ? existing : null;
+      if (expectHead !== undefined && headMismatch(expectHead, live)) throw new RecordConflict(key.name);
       const rev = (existing?.rev ?? 0) + 1;
       const updatedAt = new Date();
       const row: RecordRow = { ...key, kind, source, rev, updatedAt, updatedBy, deletedAt: null };
@@ -231,32 +241,31 @@ export const d1RecordStore = (db: Database): RecordStore => {
       // the source — the opposite order would leave `listVersions` claiming a source the
       // Record does not have, which is the more confusing direction to debug.
       if (existing) {
-        await db
+        // A conditional put changes the row only if it is still the one that was read (its rev,
+        // and its being live or buried), in ONE statement, so a write that lands after the
+        // read above is not replaced.
+        const changed = await db
           .update(componentRecords)
           .set({ kind, source, rev, updatedAt, updatedBy, deletedAt: null })
-          .where(keyWhere(key));
+          .where(
+            expectHead === undefined
+              ? keyWhere(key)
+              : and(keyWhere(key), eq(componentRecords.rev, existing.rev), live ? isNull(componentRecords.deletedAt) : isNotNull(componentRecords.deletedAt)),
+          )
+          .returning({ rev: componentRecords.rev });
+        if (expectHead !== undefined && changed.length === 0) throw new RecordConflict(key.name);
       } else {
-        await db.insert(componentRecords).values(row);
+        try {
+          await db.insert(componentRecords).values(row);
+        } catch (e) {
+          // A Record made since the read above, and the key's uniqueness refused this one.
+          if (expectHead !== undefined && (await rowOf(key))) throw new RecordConflict(key.name);
+          throw e;
+        }
       }
       await db
         .insert(componentRecordVersions)
         .values({ ...key, version: rev, source, createdAt: updatedAt, createdBy: updatedBy });
-      return row;
-    },
-
-    reattribute: async (key, rev, updatedBy) => {
-      const updatedAt = new Date();
-      // ONE conditional statement: the row changes author only if it is still the version
-      // named, and the source that comes back is the source that statement left in place.
-      const [row] = await db
-        .update(componentRecords)
-        .set({ rev: rev + 1, updatedAt, updatedBy })
-        .where(and(keyWhere(key), eq(componentRecords.rev, rev), isNull(componentRecords.deletedAt)))
-        .returning();
-      if (!row) return null;
-      await db
-        .insert(componentRecordVersions)
-        .values({ ...key, version: row.rev, source: row.source, createdAt: updatedAt, createdBy: updatedBy });
       return row;
     },
 
@@ -299,14 +308,21 @@ export const d1RecordStore = (db: Database): RecordStore => {
           .limit(1)
       )[0] ?? null,
 
-    move: async (from, to, updatedBy) => {
+    move: async (from, to, updatedBy, opts) => {
       const row = await rowOf(from);
       if (!row || row.deletedAt !== null) throw new Error(`no Record "${from.name}" to move`);
+      if (opts?.expectRev !== undefined && row.rev !== opts.expectRev) throw new RecordConflict(from.name);
       if (await rowOf(to)) throw new Error(`a Record "${to.name}" already exists there`);
       const moved: RecordRow = { ...row, ...to, rev: row.rev + 1, updatedAt: new Date(), updatedBy, deletedAt: null };
       // ONE statement relocates the row, so the Record is in exactly one tier at every
-      // instant — the property the filesystem move could never give us.
-      await db.update(componentRecords).set(moved).where(keyWhere(from));
+      // instant, the property the filesystem move could never give us. With `expectRev` it
+      // relocates only if the row is still at the rev that was read.
+      const relocated = await db
+        .update(componentRecords)
+        .set(moved)
+        .where(opts?.expectRev === undefined ? keyWhere(from) : and(keyWhere(from), eq(componentRecords.rev, row.rev), isNull(componentRecords.deletedAt)))
+        .returning({ rev: componentRecords.rev });
+      if (opts?.expectRev !== undefined && relocated.length === 0) throw new RecordConflict(from.name);
       // Then the history follows it: a Component's past belongs to the Component, not to the
       // tier it happened to sit in, so a restore after a promote still has something to restore.
       await db.update(componentRecordVersions).set(to).where(versionKeyWhere(from));

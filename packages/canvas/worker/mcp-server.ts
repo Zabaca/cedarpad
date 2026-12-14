@@ -79,7 +79,8 @@ export function handleMcp(request: Request, env: Env, ctx: ExecutionContext): Pr
             ...(init?.headers ?? {}),
             // Edge-built, so the edge's own word, and last so nothing a tool passes replaces
             // it: the OAuth token's user is the author of any Record this call lands
-            // (attribution only), and the caller is that member's agent, not the member.
+            // (attribution only), and the caller is that member's agent (read by a container
+            // from before the frame, shared/bridge-wire.ts).
             ...agentCallHeaders(session.userId),
           },
           ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),

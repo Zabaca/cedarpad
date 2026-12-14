@@ -35,7 +35,6 @@ import {
   ConfirmBody,
   CreateShapesBody,
   DeleteShapesBody,
-  AGENT_CALL_HEADER,
   EditComponentBody,
   GUEST_CANVAS_HEADER,
   GUEST_CAPS_HEADER,
@@ -63,7 +62,7 @@ import { TranscriptStore } from './transcript-store.ts';
 import { type CanvasImage, type ChatEvent, createCanvasTools, parseCanvasImages, runChat } from './agent.ts';
 import { MCP_TOKENS_HEADER, McpSelectionSchema, applyMcpSelection, decodeMcpTokens, mcpDisallowedTools } from './mcp-registry.ts';
 import { adoptFromShared, promoteToShared } from './component-share-ops.ts';
-import { componentRecordsFor, editComponent, heldAuthorOf, heldReadRefusal, isShared, renderComponent, listComponentDetails, readComponent, writeComponent, writeDataFile } from './components.ts';
+import { componentRecordsFor, editComponent, isShared, listComponentDetails, readComponent, writeComponent, writeDataFile } from './components.ts';
 import { readGuestCapabilities, type GuestCapabilities } from '../shared/guest-capabilities.ts';
 import { HUDDLE_AUTHOR, UNKNOWN_GUEST_AUTHOR, isGuestAuthor } from '../shared/guest-author.ts';
 import { type TurnDeps, runTurn } from './turn.ts';
@@ -145,9 +144,9 @@ function canvasIdFrom(req: Request, url: URL): string {
 // Who a write is by (CANVAS_AUTHOR_HEADER, edge-stamped): each writer route binds its Record
 // store to that user, so the version row names who made the change. A guest's request carries
 // the link's mark, and a call the voice agent made with a guest in its room (the one marking
-// there is, HUDDLE_GUEST_HEADER) is the huddle's: either is what holds a Component they wrote
-// back from members (shared/guest-author.ts). Absent ⇒ null, never a fixed id. Indirected so
-// a test can watch the author arrive.
+// there is, HUDDLE_GUEST_HEADER) is the huddle's: either is what keeps a Component they write
+// from replacing one a member wrote (shared/guest-author.ts). Absent ⇒ null, never a fixed id.
+// Indirected so a test can watch the author arrive.
 let authoredStores = { components: componentRecordsFor, skills: skillRecordsFor };
 export function setAuthoredStores(next: typeof authoredStores): () => void {
   const prev = authoredStores;
@@ -604,8 +603,8 @@ function taintChat(chatId: string, now: boolean): boolean {
  * everything said in it before steers what the agent does next. In a conversation a guest has
  * spoken in, that includes the guest: a member's message there (their own send, or their
  * agent's send_message) starts a turn the guest's words still shape. So it runs as the
- * guest's: the guest's mark on what it writes (held from members), a guest turn's tools, and
- * none of the workspace's connected tools.
+ * guest's: the guest's mark on what it writes (it does not write over what a member wrote), a
+ * guest turn's tools, and none of the workspace's connected tools.
  */
 function asConversationOwner(chatId: string, author: string | undefined, guest: boolean): { author: string | undefined; guest: boolean } {
   const mark = chatMeta.get(chatId).guest;
@@ -1019,27 +1018,10 @@ export async function handleRequest(req: Request): Promise<Response> {
       }
       return inRoom(canvasId, (store) => ({ ok: true, name, reloaded: bumpAllComponents(store, nextComponentRev(store)) }));
     }
-    // POST /api/components/:module/render: write the module's file again from its Record. The
-    // edge asks for it before a member's approval takes effect (worker/held-components.ts), so
-    // what a member is then served is the text they approved and not a file left a version
-    // behind. It only ever copies the store's text to disk, so who asks does not matter; a
-    // guest's link and the voice worker's guest mark do not reach it (both default-deny).
-    const renderRoute = /^\/api\/components\/([^/]+)\/render$/.exec(path);
-    if (renderRoute && req.method === 'POST') {
-      try {
-        return json({ ok: true, rendered: await renderComponent(decodeURIComponent(renderRoute[1] as string), canvasIdFrom(req, url)) });
-      } catch (e) {
-        return json({ error: (e as Error).message }, 502);
-      }
-    }
     const componentRoute = /^\/api\/components\/([^/]+)$/.exec(path);
     if (componentRoute && req.method === 'GET') {
       const module = decodeURIComponent(componentRoute[1] as string);
       try {
-        // A member's agent connected from outside is not shown the source of a held Component
-        // (the in-canvas agent's read_component refuses the same way, server/agent.ts).
-        const heldBy = req.headers.has(AGENT_CALL_HEADER) ? await heldAuthorOf(module, canvasIdFrom(req, url)) : null;
-        if (heldBy) return json({ error: heldReadRefusal(module, heldBy) }, 409);
         return json({ module, source: await readComponent(module, canvasIdFrom(req, url)) });
       } catch (e) {
         return json({ error: (e as Error).message }, 404);
@@ -1215,7 +1197,7 @@ export async function handleRequest(req: Request): Promise<Response> {
         // even if the edge later learns to stamp something for guests.
         as.guest ? undefined : viewer,
         // Who this turn is by, for the Records it lands. A guest send is by the link's mark
-        // (`authorOf`), never a member: a Component its agent writes is held from members.
+        // (`authorOf`), never a member: a Component its agent writes is a guest's to the store.
         // So is a member's send into a conversation a guest has spoken in.
         as.author,
         // A guest's turn gets the canvas-scoped tools only (GUEST_DENIED_TOOLS, server/agent.ts).
