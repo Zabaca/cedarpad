@@ -3,7 +3,7 @@ import { get as getCanvas } from '../web-poc/lib/db/queries/canvases.ts';
 import type { Bindings } from '../web-poc/worker/context.ts';
 import { createDbForWorker } from '../web-poc/worker/runtime.ts';
 import { authenticate, decideGate, handleAuth, sendSignInLink } from './auth-gate.ts';
-import { listVisibleCanvases, resolveCanvas } from './access.ts';
+import { canvasAccessOf, resolveCanvas } from './access.ts';
 import { handleInvitationsApi, handleInviteAccept } from './invitations.ts';
 import { handleAdminApi } from './admin.ts';
 import { handleComponentsApi } from './components-api.ts';
@@ -51,6 +51,7 @@ import {
   BRIDGE_ROUTES,
   CANVAS_AUTHOR_HEADER,
   CANVAS_ALLOWED_HEADER,
+  CANVAS_HIDDEN_HEADER,
   CANVAS_ID_HEADER,
   CANVAS_VIEWER_HEADER,
   GUEST_CANVAS_HEADER,
@@ -370,6 +371,7 @@ export default {
             // and a guest must not be able to name a member as the target of a page switch.
             guestProxied.headers.delete(CANVAS_VIEWER_HEADER);
             guestProxied.headers.delete(CANVAS_ALLOWED_HEADER);
+            guestProxied.headers.delete(CANVAS_HIDDEN_HEADER);
             // Nor a member as author: a guest's writes carry the LINK's mark, written here over
             // anything the client sent, never a forged member's. The mark is what holds a
             // Component a guest wrote back from a member's browser (worker/held-components.ts).
@@ -734,7 +736,7 @@ export default {
     // The edge-owned headers below are answers the edge alone writes, so a client-sent copy of
     // any of them must never survive into the container — on ANY request, not only a send.
     // Cloning is skipped entirely when the client sent none (the overwhelmingly common case).
-    const forged = [CANVAS_VIEWER_HEADER, CANVAS_AUTHOR_HEADER, CANVAS_ALLOWED_HEADER];
+    const forged = [CANVAS_VIEWER_HEADER, CANVAS_AUTHOR_HEADER, CANVAS_ALLOWED_HEADER, CANVAS_HIDDEN_HEADER];
     // Chats follow canvas access: the container is told which canvases this session may open, and
     // holds a chat on any other back from it (server/bridge.ts `chatRefused`, chat-hub's stream).
     const isChatRequest = url.pathname.startsWith('/api/chat/');
@@ -752,8 +754,9 @@ export default {
     if (isChatSend || isCanvasStream) proxied.headers.set(CANVAS_VIEWER_HEADER, user.id);
     if (isWrite) proxied.headers.set(CANVAS_AUTHOR_HEADER, user.id);
     if (isChatRequest) {
-      const visible = await listVisibleCanvases(createDbForWorker(env as unknown as Bindings), workspaceId, user.id);
+      const { visible, hidden } = await canvasAccessOf(createDbForWorker(env as unknown as Bindings), workspaceId, user.id);
       proxied.headers.set(CANVAS_ALLOWED_HEADER, JSON.stringify([DEFAULT_CANVAS_ID, ...visible.map((c) => c.id)]));
+      proxied.headers.set(CANVAS_HIDDEN_HEADER, JSON.stringify(hidden.map((c) => c.id)));
     }
     if (isChatSend) {
       proxied = await withMcpTokensHeader(proxied, env, workspaceId);

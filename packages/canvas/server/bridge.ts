@@ -26,6 +26,7 @@ import {
   CANVAS_AUTHOR_HEADER,
   CANVAS_ID_HEADER,
   CANVAS_ALLOWED_HEADER,
+  CANVAS_HIDDEN_HEADER,
   CANVAS_VIEWER_HEADER,
   CreateShapesBody,
   DeleteShapesBody,
@@ -307,16 +308,71 @@ function allowedCanvasesOf(req: Request): ReadonlySet<string> | null {
   return new Set();
 }
 
-/** Is this chat on a canvas the caller may not open? A chat with no recorded canvas belongs to
- *  the workspace's default store. The answer to the caller is the same 404 an unknown chat gets. */
-function chatRefused(req: Request, ...chatIds: string[]): Response | null {
+/** The canvases the edge says this member may not open (`CANVAS_HIDDEN_HEADER`); null when the
+ *  request carries none or it does not parse. */
+function hiddenCanvasesOf(req: Request): string[] | null {
+  const raw = req.headers.get(CANVAS_HIDDEN_HEADER);
+  if (raw === null) return null;
+  try {
+    const ids: unknown = JSON.parse(raw);
+    if (Array.isArray(ids) && ids.every((id) => typeof id === 'string')) return ids as string[];
+  } catch {
+    /* falls through to null */
+  }
+  return null;
+}
+
+/** Does this canvas's room hold a card for this chat (the card's shape id, or an attached card's
+ *  `chatId`)? A room that cannot be read answers `whenUnreadable`. */
+async function canvasHoldsChat(canvasId: string, chatId: string, whenUnreadable: boolean): Promise<boolean> {
+  try {
+    const { shapes } = (await openCanvasRoom(canvasId)).getState();
+    return shapes.some((s) => s.type === 'chat' && (s.id === chatId || s.chatId === chatId));
+  } catch {
+    return whenUnreadable;
+  }
+}
+
+/** May a chat that kept no canvas bind to `canvasId` for this caller? Its room holds the chat's
+ *  card, and no canvas the caller may not open does: a card is only a claim (anyone who knows a
+ *  chat's id can put one on their own canvas), so the claim stands only when nobody out of the
+ *  caller's sight has the real one. A hidden room that cannot be read counts as holding it. */
+async function mayBindTo(req: Request, canvasId: string, chatId: string): Promise<boolean> {
+  const hidden = hiddenCanvasesOf(req);
+  if (!hidden) return false;
+  if (!(await canvasHoldsChat(canvasId, chatId, false))) return false;
+  const heldHidden = await Promise.all(hidden.map((id) => canvasHoldsChat(id, chatId, true)));
+  return !heldHidden.some(Boolean);
+}
+
+/** Keep the canvas a chat is on with the chat, so the binding survives a recycle. */
+function rememberCanvas(chatId: string, canvasId: string): void {
+  chatHub.bindCanvas(chatId, canvasId);
+  if (chatMeta.get(chatId).canvas !== canvasId) {
+    chatMeta.set(chatId, { canvas: canvasId });
+    void sink.flush('chatMeta');
+  }
+}
+
+/** Is this chat on a canvas the caller may not open? A chat with a conversation but no recorded
+ *  canvas (one from before chats kept theirs) is not the default canvas's: it binds to the canvas
+ *  the request names only when that canvas allows the caller and holds the chat's card and no
+ *  canvas hidden from the caller does (see `mayBindTo`), and is refused otherwise. A chat with no conversation yet has nothing to read and binds on its send.
+ *  The answer to the caller is the same 404 an unknown chat gets. */
+async function chatRefused(req: Request, ...chatIds: string[]): Promise<Response | null> {
   const allowed = allowedCanvasesOf(req);
   if (!allowed) return null;
-  const refused = chatIds.some((id) => {
+  for (const id of chatIds) {
     const canvas = chatHub.canvasOf(id);
-    return canvas !== undefined && !allowed.has(canvas);
-  });
-  return refused ? json({ error: 'not found' }, 404) : null;
+    if (canvas !== undefined) {
+      if (!allowed.has(canvas)) return json({ error: 'not found' }, 404);
+    } else if (chatMeta.get(id).sessionId) {
+      const named = req.headers.get(CANVAS_ID_HEADER) ?? new URL(req.url).searchParams.get('canvas');
+      if (!named || !allowed.has(named) || !(await mayBindTo(req, named, id))) return json({ error: 'not found' }, 404);
+      rememberCanvas(id, named);
+    }
+  }
+  return null;
 }
 
 // --- idle liveness: why the CF container can sleep ---
@@ -1029,7 +1085,7 @@ export async function handleRequest(req: Request): Promise<Response> {
     const chatRoute = /^\/api\/chat\/([^/]+)\/send$/.exec(path);
     if (chatRoute && req.method === 'POST') {
       const chatId = decodeURIComponent(chatRoute[1] as string);
-      const sendRefused = chatRefused(req, chatId);
+      const sendRefused = await chatRefused(req, chatId);
       if (sendRefused) return sendRefused;
       // Subscribe-before-send, enforced at the wire (not just the client's readiness
       // gate): the chat stream is shared — one SSE per client carries EVERY chat — so
@@ -1082,11 +1138,7 @@ export async function handleRequest(req: Request): Promise<Response> {
       if (requestCanvasId) {
         const allowed = allowedCanvasesOf(req);
         if (allowed && !allowed.has(requestCanvasId)) return json({ error: 'not found' }, 404);
-        chatHub.bindCanvas(chatId, requestCanvasId);
-        if (chatMeta.get(chatId).canvas !== requestCanvasId) {
-          chatMeta.set(chatId, { canvas: requestCanvasId });
-          void sink.flush('chatMeta');
-        }
+        rememberCanvas(chatId, requestCanvasId);
       }
       // ADR-0013 train 2 (#176): the workspace's connected external-MCP tokens, set by the edge
       // (worker/index.ts) on this send only. The chat's own MCP selection
@@ -1130,7 +1182,7 @@ export async function handleRequest(req: Request): Promise<Response> {
     const configRoute = /^\/api\/chat\/([^/]+)\/config$/.exec(path);
     if (configRoute && req.method === 'POST') {
       const chatId = decodeURIComponent(configRoute[1] as string);
-      const configRefused = chatRefused(req, chatId);
+      const configRefused = await chatRefused(req, chatId);
       if (configRefused) return configRefused;
       const body = await readBody(req);
       const patch: { model?: string; effort?: string; forkNext?: boolean; mcp?: import('./mcp-registry.ts').McpSelection } = {};
@@ -1154,11 +1206,14 @@ export async function handleRequest(req: Request): Promise<Response> {
     if (forkRoute && req.method === 'POST') {
       const childId = decodeURIComponent(forkRoute[1] as string);
       const body = await readBody(req);
-      const forkRefused = chatRefused(req, childId, typeof body.from === 'string' ? body.from : '');
+      const forkRefused = await chatRefused(req, childId, typeof body.from === 'string' ? body.from : '');
       if (forkRefused) return forkRefused;
-      const parent = chatMeta.get(typeof body.from === 'string' ? body.from : '');
-      // A fork resumes its parent's session, so a guest's conversation forks into a guest's.
-      chatMeta.set(childId, { sessionId: parent.sessionId, model: parent.model, effort: parent.effort, forkNext: !!parent.sessionId, ...(parent.guest ? { guest: parent.guest } : {}) });
+      const parentId = typeof body.from === 'string' ? body.from : '';
+      const parent = chatMeta.get(parentId);
+      const parentCanvas = chatHub.canvasOf(parentId);
+      // A fork resumes its parent's session, so a guest's conversation forks into a guest's and a
+      // chat on one canvas forks onto the same canvas.
+      chatMeta.set(childId, { sessionId: parent.sessionId, model: parent.model, effort: parent.effort, forkNext: !!parent.sessionId, ...(parent.guest ? { guest: parent.guest } : {}), ...(parentCanvas ? { canvas: parentCanvas } : {}) });
       await sink.flush('chatMeta');
       return json({ ok: true });
     }
@@ -1172,7 +1227,7 @@ export async function handleRequest(req: Request): Promise<Response> {
       // Unknown binding fails CLOSED (404 — don't confirm the chat exists).
       const guestCanvas = req.headers.get(GUEST_CANVAS_HEADER);
       if (guestCanvas && chatHub.canvasOf(chatId) !== guestCanvas) return json({ error: 'not found' }, 404);
-      const transcriptRefused = chatRefused(req, chatId);
+      const transcriptRefused = await chatRefused(req, chatId);
       if (transcriptRefused) return transcriptRefused;
       const meta = chatMeta.get(chatId);
       const events = meta.sessionId ? await loadSessionTranscript(SESSIONS_DIR, meta.sessionId) : [];
@@ -1184,7 +1239,7 @@ export async function handleRequest(req: Request): Promise<Response> {
     const interruptRoute = /^\/api\/chat\/([^/]+)\/interrupt$/.exec(path);
     if (interruptRoute && req.method === 'POST') {
       const chatId = decodeURIComponent(interruptRoute[1] as string);
-      const interruptRefused = chatRefused(req, chatId);
+      const interruptRefused = await chatRefused(req, chatId);
       if (interruptRefused) return interruptRefused;
       // #220: a guest may stop only turns of chats THEY started — never a member's.
       if (req.headers.get(GUEST_CANVAS_HEADER) && !chatHub.isGuestChat(chatId)) return json({ error: 'not found' }, 404);
