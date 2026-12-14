@@ -1,5 +1,5 @@
 import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -12,6 +12,9 @@ import { ownComponentDir } from './components.ts';
 // production runs. Most fixtures carry a hand-rolled `safeParse`; the ones that import zod show
 // that zod is bundled in whatever the file's directory has installed.
 const dir = mkdtempSync(join(tmpdir(), 'cedarpad-cmds-'));
+// mkdtemp makes a folder only its owner can enter; the command process is another user when the
+// bridge is root (ADR-0020) and has to read these, so they are made as readable as a real canvas's.
+chmodSync(dir, 0o755);
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 const fixture = (name: string, source: string) => {

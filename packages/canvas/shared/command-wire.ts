@@ -43,6 +43,9 @@ export type CommandRequest = z.infer<typeof CommandRequest>;
 /** Process to bridge: the answer to one request, by id. */
 export const CommandReply = z.object({
   id: z.number(),
+  /** Sent once, before the answer to `open`, when the bundle is in hand and the sandbox is about
+   *  to open: the bridge starts the sandbox's deadline from it. Not an answer. */
+  sandboxing: z.literal(true).optional(),
   error: z.string().optional(),
   list: CommandList.optional(),
   built: BuiltBundle.optional(),

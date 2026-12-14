@@ -1,5 +1,5 @@
 import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -11,6 +11,9 @@ import { componentTierDirs } from './components.ts';
 import { PACKAGE_DIR } from './package-paths.ts';
 
 const dir = mkdtempSync(join(tmpdir(), 'cedarpad-bundle-'));
+// mkdtemp makes a folder only its owner can enter; the command process is another user when the
+// bridge is root (ADR-0020), and has to read the components of a real canvas, which are not private.
+chmodSync(dir, 0o755);
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 let n = 0;

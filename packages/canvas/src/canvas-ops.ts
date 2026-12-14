@@ -431,6 +431,11 @@ export interface ComponentCommand {
 }
 export type ComponentCommands = Record<string, ComponentCommand>;
 
+const changedModule = (module: string, command: string, id: string): OpResult => ({
+  text: `Error: ${module}.${command} was not run: ${id} became a different component while it ran, and the result is not written onto it.`,
+  isError: true,
+});
+
 /** How many times a command is run again on newer data when the instance changed under it. */
 const COMMAND_RERUNS = 3;
 
@@ -442,7 +447,8 @@ const COMMAND_RERUNS = 3;
  *
  * A reducer that answers later (the server runs it in a process of its own) is run against the
  * data it was given; if the instance changed while it ran, it is run again on the new data, so
- * the write is never made from a stale read. A reducer that answers at once never meets this.
+ * the write is never made from a stale read; if the instance became another component, nothing
+ * is written. A reducer that answers at once never meets this.
  */
 export async function callComponentOp(store: CanvasStore, id: string, commands: ComponentCommands, command: string, args: unknown): Promise<OpResult> {
   const first = store.getState().shapes.find((s) => s.id === id);
@@ -461,6 +467,7 @@ export async function callComponentOp(store: CanvasStore, id: string, commands: 
   for (let attempt = 0; attempt < COMMAND_RERUNS; attempt++) {
     const existing = store.getState().shapes.find((s) => s.id === id);
     if (!existing || existing.type !== 'component') return { text: `Error: no component shape with id "${id}"`, isError: true };
+    if (existing.module !== first.module) return changedModule(first.module, command, id);
     let data: unknown;
     try {
       data = await cmd.run(existing.data, parsed.data as never);
@@ -472,6 +479,9 @@ export async function callComponentOp(store: CanvasStore, id: string, commands: 
     }
     const now = store.getState().shapes.find((s) => s.id === id);
     if (!now || now.type !== 'component') return { text: `Error: no component shape with id "${id}"`, isError: true };
+    // The commands are the first module's. Its reducer's answer is never written onto an instance
+    // that has since become another component.
+    if (now.module !== first.module) return changedModule(first.module, command, id);
     if (now.data !== existing.data && JSON.stringify(now.data) !== JSON.stringify(existing.data)) continue;
     store.upsert([{ ...now, data: data as Record<string, unknown> }]);
     return { text: `Ran ${existing.module}.${command} on ${id}.` };

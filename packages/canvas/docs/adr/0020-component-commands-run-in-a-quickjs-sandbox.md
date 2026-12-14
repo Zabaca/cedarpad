@@ -32,14 +32,50 @@ no way out, inside a process the bridge starts for the call and stops.
   shapes of `shared/command-wire.ts`, parsed on both sides: the process never trusts the bridge's
   request and the bridge never trusts its reply. The bridge's event loop is never held, since every
   wait is a promise. The process is stopped from outside, with SIGKILL, when the call is over, when
-  it has not opened within 10 seconds (the bundle and the file's top level), when a check or a run is
-  more than 750 ms past the sandbox's own deadline, and when it ends on its own. Why a process and
+  it has not got to opening the sandbox within 10 seconds of the call asking (the wait for a slot
+  and the bundle), when the file's top level, a check or a run is more than 750 ms past the
+  sandbox's own deadline (which runs from the moment the process says it is opening the sandbox),
+  and when it ends on its own. Why a process and
   not a thread: the interrupt handler inside the sandbox is looked at between bytecode steps, so one
   built-in operation that never returns to the interpreter is not stopped by it (a search with a
   10,000-character needle through a million characters ran for 5 seconds before this, and a larger one
   would run for hours); and a source built to overflow the parser's stack ended the process that
   parsed it with SIGILL or SIGTRAP, under the source cap, on macOS. A thread shares the bridge's memory and
   its fate; a process that hangs or crashes is a failed call.
+- **Bounded: three at once.** Each command process is about 120 MB, and one that hangs holds it
+  until the deadline stops it; 30 hanging calls took a machine to about 3.6 GB before this. The
+  bridge keeps a semaphore (`server/command-slots.ts`) of 3 processes. A call that finds all three
+  taken waits in a queue, in the order calls came, for at most 5 seconds, and that wait is part of
+  its time (the 10 seconds to be open count from the moment it asked). A call whose wait ends is
+  refused with "too many commands are running at once (3 at a time) and none finished within ... ms;
+  try again", and has started no process. A slot is given back when the process has really exited,
+  not when it was asked to, so the count is of live processes. In the worst case a hostile
+  component that hangs holds a slot for about 1.75 seconds, so three of them keep every other
+  call waiting that long, and a burst of them can make other calls on that bridge fail with the
+  queue error until they stop; the bound is on memory, not a defence against that annoyance (a
+  limit per canvas or per author would be, and is not built).
+- **Fewer privileges than the bridge, where the bridge has them to give up.** The workspace image
+  (container and sandbox forms) runs the bridge as root: the container is the boundary, and in the
+  sandbox the walls are gVisor and the network policy. Bun's `spawn` ignores a `uid` option (it
+  was tried: the process still ran as the bridge's user, with no error), so when the bridge is root
+  on Linux the command process is started through `setpriv`, which the image has (util-linux), as
+  `nobody` (65534:65534) with no supplementary groups and `no_new_privs` set
+  (`privilegePrefix` in `server/command-runner.ts`). Checked in the last container image built (its bun 1.3.12, util-linux and
+  user table) with this code mounted, the command process alive and `/proc/<pid>/status` read: `Uid`/`Gid` 65534, `Groups` empty, `CapEff`
+  0, `NoNewPrivs` 1; the process's descriptors are `/dev/null` for 0 to 2, its own channel to the
+  bridge, `/dev/urandom` and the loader's own (the `bun` and `setpriv` binaries and the event
+  loop's), no file or socket of the bridge's; its environment holds only the channel's two
+  variables. If the bridge is root and `setpriv` is missing, commands are refused, not run as root.
+  What this changes: the process cannot read a file the bridge keeps private (a root-only file, a
+  mode 700 folder, `/proc/<bridge>/environ`), write anything the bridge owns, signal the bridge
+  or its other children, or gain anything from a setuid file. What it does not: it still reads
+  anything world-readable in the image (all the source in `/app`, `/etc/passwd`), and it still has
+  the container's network, since a network namespace needs a capability the container
+  does not give and a seccomp profile is the image's to set, which it does not do. The sandbox
+  inside the process is what has no network. When the bridge is not root (a developer's machine, a
+  CI runner) nothing is added, since the process is then already only the bridge's own user. A
+  folder the bridge makes with mode 700 is unreadable to the command process: the folders the
+  bridge makes for components are not.
 - **Bundled first** (`server/command-bundle.ts`, `Bun.build`, in that process). The component file
   and the files it imports become one script. `zod` is bundled from this package's install. React,
   react-dom, tldraw, mermaid, vega and every other package are inert stand-ins (a value that can be
@@ -92,15 +128,18 @@ no way out, inside a process the bridge starts for the call and stops.
   operation holds it past that.
 - **Source size.** A Component source over 256 KB is refused by `write_component`, `edit_component`
   and every other door (`componentStore.write` at the edge, `writeComponent` in the container), and by
-  the bundler for a file already on disk. The cap is not what keeps the bridge up (on macOS a 252 KB source
+  the bundler for a file already on disk. A Component that was saved before the cap and is already
+  over it may be edited so long as the edit keeps or reduces its size; one that grows it is refused
+  with a message that says why. The cap is not what keeps the bridge up (on macOS a 252 KB source
   of nested types still ended the parsing process with SIGILL, and the process absorbs it; on the
   Linux CI runner the same source loads, so how deep it takes depends on the stack); it keeps a source that size out
   of the store.
 - **The reducer is run against the data it was given.** The sandbox answers later than an in-process
   reducer did, so `callComponentOp` (now async) compares the instance's data after the run with what
   the reducer was given, and runs it again on the new data when it changed, up to three times, so a
-  write is never made from a read that is older than the instance. A reducer that answers at once
-  never meets this.
+  write is never made from a read that is older than the instance. If the instance became a different
+  component while it ran, the result is not written onto it and the call says so. A reducer that
+  answers at once never meets this.
 - **The hold stays.** `loadCommands` still refuses before it bundles anything while the canvas's own
   library holds a Component no member approved (canvas ADR-0015, `describeOutsideAuthor`). The sandbox
   makes an approved Component safe to run; it is not what decides a guest's code runs for a member at
@@ -148,7 +187,9 @@ message that names the missing global ("could not load <Name> to run its command
   level from a package (a styled-components template, a registry of icons) reads values that are
   stand-ins; only `commands` is read from the result.
 - A process per call is a process start for every `call_component`; a pool of warm processes would
-  remove most of it and is not built, since a process is used once.
+  remove most of it and is not built, since a process is used once. With a bound of three, a pool
+  would also be how the bound is spent, which is a reason to build one only if the wait for a slot
+  is seen.
 - QuickJS is a small, widely used engine and the boundary is the WebAssembly instance inside an
   unprivileged process with nothing in its environment, but it is not formally verified: an engine
   bug is a way out of the instance, not of the process, which is why the process has no secret and

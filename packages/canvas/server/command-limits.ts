@@ -21,8 +21,15 @@ export const SANDBOX_LIMITS = {
  *  reach: a built-in operation that never returns to the interpreter (a search through a
  *  million-character string) is not interrupted, so the process is stopped from outside. */
 export const RUNNER_LIMITS = {
-  /** From the start of the process to the sandbox being open: the bundle (a cold build of a large
-   *  component), and the load of the file's top level. */
+  /** Command processes at once, in one bridge. Each is about 120 MB, so this is the bound on what
+   *  a burst of calls (hanging ones included) can take of the machine. */
+  maxProcesses: 3,
+  /** How long a call waits for one of them. Counts against `openMs`: a call's time to be open
+   *  is `openMs` from the moment it asked, the wait included. */
+  queueMs: 5_000,
+  /** From the call asking to the process being about to open the sandbox: the wait for a slot
+   *  and the bundle (a cold build of a large component). The sandbox's own deadline runs from
+   *  there, so a file whose top level hangs is stopped at that deadline, not at this. */
   openMs: 10_000,
   /** How long past the sandbox's own deadline a call may take before the process is stopped. */
   graceMs: 750,

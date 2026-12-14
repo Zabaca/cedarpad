@@ -203,6 +203,23 @@ describe('callComponentOp', () => {
       expect(dataOf(store)).toEqual({ items: ['a', 'moved-by-human', 'from-agent'] });
     });
 
+    test('writes nothing when the instance became a different component while it ran', async () => {
+      const { store, id } = placed({ items: ['a'] });
+      const r = await callComponentOp(
+        store,
+        id,
+        slow(() => {
+          const now = store.getState().shapes[0]!;
+          if (now.type === 'component') store.upsert([{ ...now, module: 'Other', data: { unrelated: true } }]);
+        }),
+        'push',
+        { item: 'from-agent' },
+      );
+      expect(r.isError).toBe(true);
+      expect(r.text).toContain('became a different component while it ran');
+      expect(store.getState().shapes[0]).toMatchObject({ module: 'Other', data: { unrelated: true } });
+    });
+
     test('gives up, writing nothing, when the instance keeps changing', async () => {
       const { store, id } = placed({ items: [] });
       let n = 0;

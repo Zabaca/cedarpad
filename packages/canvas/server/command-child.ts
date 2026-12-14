@@ -23,6 +23,7 @@ async function handle(request: CommandRequest): Promise<CommandReply> {
   if (request.op === 'open') {
     if (box) throw new Error('already open');
     const built = request.code === undefined ? await buildBundle({ file: request.file, roots: request.roots }) : undefined;
+    send({ id, sandboxing: true });
     box = await openCommandSandbox(built?.code ?? (request.code as string));
     return { id, list: box.list(), ...(built ? { built } : {}) };
   }

@@ -154,14 +154,26 @@ export const utf8Bytes = (s: string): number => new TextEncoder().encode(s).leng
  * (ADR-0020): a source built to be pathological (types nested tens of thousands deep) can crash
  * the process that parses it, and that process is the command process, not the bridge, but a
  * source that size is no Component. Enforced at the edge's store and at the container's write,
- * so an edit that grows a source past it is refused too.
+ * so an edit that grows a source past it is refused too; one that keeps or reduces the size of a
+ * source that is already over it is let through (`replaces`).
  */
 export const COMPONENT_SOURCE_MAX_BYTES = 256 * 1024;
 
-export function assertComponentSourceSize(source: string): void {
-  if (utf8Bytes(source) > COMPONENT_SOURCE_MAX_BYTES) {
-    throw new Error(`component source too large (max ${COMPONENT_SOURCE_MAX_BYTES} bytes); split it into components that import each other`);
+export function assertComponentSourceSize(source: string, replaces?: string | null): void {
+  const size = utf8Bytes(source);
+  if (size <= COMPONENT_SOURCE_MAX_BYTES) return;
+  if (replaces != null) {
+    const before = utf8Bytes(replaces);
+    // A Component saved before the cap can already be over it. Making it smaller or keeping its
+    // size is how it is brought back under, so that is let through; growing it is not.
+    if (before > COMPONENT_SOURCE_MAX_BYTES) {
+      if (size <= before) return;
+      throw new Error(
+        `component source too large: it is ${before} bytes, over the ${COMPONENT_SOURCE_MAX_BYTES}-byte limit that applies since commands run in a sandbox, so an edit may keep or reduce its size but not grow it (this one grows it to ${size}); split it into components that import each other`,
+      );
+    }
   }
+  throw new Error(`component source too large (max ${COMPONENT_SOURCE_MAX_BYTES} bytes); split it into components that import each other`);
 }
 
 /** A data file's content on the wire. The cap is part of the CONTRACT, so an oversized upload

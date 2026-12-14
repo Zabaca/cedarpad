@@ -5,7 +5,7 @@
 // and a normal command still working afterwards.
 
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -15,6 +15,9 @@ import { RUNNER_LIMITS, SANDBOX_LIMITS } from './command-limits.ts';
 import { componentTierDirs } from './components.ts';
 
 const dir = mkdtempSync(join(tmpdir(), 'cedarpad-hostile-'));
+// mkdtemp makes a folder only its owner can enter; the command process is another user when the
+// bridge is root (ADR-0020) and has to read these, so they are made as readable as a real canvas's.
+chmodSync(dir, 0o755);
 const canaryFile = join(dir, 'canary.txt');
 const droppedFile = join(dir, 'dropped.txt');
 let canary: ReturnType<typeof Bun.serve>;
@@ -354,6 +357,7 @@ describe('what a command can do to its own sandbox, and to the next call', () =>
 
 describe('what a command can read through its imports', () => {
   const outside = mkdtempSync(join(tmpdir(), 'cedarpad-outside-'));
+  chmodSync(outside, 0o755); // readable, so that only the bundler's rule keeps it out
   writeFileSync(join(outside, 'secret.json'), '{"token":"do-not-read"}');
   writeFileSync(join(outside, 'secret.ts'), 'export const token = "do-not-read";');
   const otherCanvas = `cv_hostile_other_${process.pid}`;

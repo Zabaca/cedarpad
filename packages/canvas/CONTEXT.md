@@ -691,7 +691,7 @@ The round-trip:
   sandbox** (ADR-0020), never in the bridge's own process, and not on its thread either: the
   bridge starts a **command process** per call (`server/command-runner.ts`, an empty environment,
   no stdin or output, a channel that carries only the zod shapes of `shared/command-wire.ts`)
-  and stops it, from outside, when the call is over or past its deadline. In that process
+  and stops it, from outside, when the call is over or past its deadline; at most three run at once (a call waits for a slot, within its time, or is refused), and as `nobody` when the bridge is root. In that process
   `server/command-bundle.ts` bundles the component file with `Bun.build` (React, the DOM
   libraries and every other package a card imports are inert stand-ins; `zod` and the canvas's
   own, the shared and the platform component files, plus data files beside them, are real; a
