@@ -3,7 +3,7 @@
 // answered the same 404 as a chat that does not exist, on every chat route.
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { broadcastChatEvent, chatHub, handleRequest, onSessionStart, setChatTurnDispatcher } from './bridge.ts';
+import { broadcastChatEvent, chatHub, handleRequest, setChatTurnDispatcher } from './bridge.ts';
 
 const ALLOWED = JSON.stringify(['default', 'cv_mine']);
 const as = (path: string, init: RequestInit = {}, allowed: string | null = ALLOWED) =>
@@ -24,8 +24,9 @@ beforeEach(() => {
   restore = setChatTurnDispatcher((chatId) => {
     dispatched.push(chatId);
   });
-  onSessionStart('chat_mine', 'sess_mine', 'cv_mine');
-  onSessionStart('chat_theirs', 'sess_theirs', 'cv_theirs');
+  // Bound without a session, so a transcript read answers from an empty history, not a disk.
+  chatHub.bindCanvas('chat_mine', 'cv_mine');
+  chatHub.bindCanvas('chat_theirs', 'cv_theirs');
 });
 afterEach(() => {
   restore();
