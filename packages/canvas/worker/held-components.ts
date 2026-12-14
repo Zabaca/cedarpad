@@ -21,6 +21,7 @@
 import { z } from 'zod';
 
 import { DATA_FILE_NAME_RE } from '../shared/bridge-wire.ts';
+import { HELD_COMPONENT_HEADER } from '../shared/component-module-paths.ts';
 import type { Database } from '../web-poc/lib/db/index.ts';
 import { getWorkspace } from '../web-poc/lib/db/queries/workspaces.ts';
 import { resolveCanvas } from './access.ts';
@@ -81,8 +82,14 @@ export async function serveHeldComponent(
   if (!named) return null;
   const held = await componentStore(records()).held({ workspaceId, canvasId: named.canvasId, name: named.module });
   if (!held) return null;
-  return new Response(heldModuleSource({ ...named, ...held }), {
-    headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' },
+  const info = { ...named, ...held };
+  return new Response(heldModuleSource(info), {
+    headers: {
+      'content-type': 'text/javascript; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      [HELD_COMPONENT_HEADER]: encodeURIComponent(JSON.stringify({ module: info.module, canvasId: info.canvasId, by: info.by, rev: info.rev })),
+    },
   });
 }
 

@@ -12,6 +12,7 @@ import { makeDb } from '../web-poc/lib/db/index.ts';
 import * as canvasRegistry from '../web-poc/lib/db/queries/canvases.ts';
 import { addWorkspaceMember, createWorkspace } from '../web-poc/lib/db/queries/workspaces.ts';
 import { user } from '../web-poc/lib/db/schema.ts';
+import { HELD_COMPONENT_HEADER } from '../shared/component-module-paths.ts';
 import { HUDDLE_AUTHOR } from '../shared/guest-author.ts';
 import { PlatformRpcRequest } from '../shared/platform-rpc.ts';
 import { HeldComponentError, componentStore } from './component-store.ts';
@@ -53,6 +54,25 @@ describe("a member's request for a Component a guest wrote", () => {
     expect(body).toBe(heldModuleSource({ canvasId: CV, module: 'Card', by: GUEST, rev: 1 }));
     expect(body).toContain("from '/src/held-component.tsx'");
     expect(body).not.toContain('written by a guest');
+  });
+
+  // The page, not the card's frame, shows the placeholder, so the stand-in says what it is in a
+  // header the page's module fetcher reads (`src/component-frame/module-fetch.ts`). The value is
+  // data: URL-encoded JSON, ASCII whatever the author column holds, and it round-trips.
+  test('is marked in a header with who held it and at which version, in a form no author text can break', async () => {
+    for (const by of [GUEST, 'guest:"}\n <img src=x>é']) {
+      const { serve } = await setup(by);
+      const res = await serve(url());
+      const header = res!.headers.get(HELD_COMPONENT_HEADER);
+      expect(header).not.toBeNull();
+      expect(header).toMatch(/^[\x21-\x7e]*$/);
+      expect(JSON.parse(decodeURIComponent(header as string))).toEqual({ module: 'Card', canvasId: CV, by, rev: 1 });
+    }
+  });
+
+  test('a Component that is not held carries no mark', async () => {
+    const { serve } = await setup(null);
+    expect(await serve(url())).toBeNull();
   });
 
   // The stand-in is the one thing a member's browser runs for a held Component, and the

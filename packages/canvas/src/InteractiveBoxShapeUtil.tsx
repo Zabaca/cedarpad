@@ -10,20 +10,10 @@
 import * as React from 'react';
 import { HTMLContainer, Rectangle2d, ShapeUtil, resizeBox, type TLBaseShape, type TLResizeInfo } from 'tldraw';
 
+import { onScrollbar } from './predicates';
+
 /** Answers "did this event originate somewhere the content (not tldraw) should own?" */
 export type GuardPredicate = (target: Element | null) => boolean;
-
-/** True when a pointerdown landed on the target element's native scrollbar gutter
- *  (between its content edge and border) — that drag must scroll the content, never
- *  move the shape. offsetX/Y are relative to the target's padding box; the scrollbar
- *  sits past clientWidth/clientHeight. Generic: works for any scrollable child. */
-function onScrollbar(e: PointerEvent): boolean {
-  const el = e.target as HTMLElement | null;
-  if (!el || typeof el.clientWidth !== 'number') return false;
-  const vBar = el.scrollHeight > el.clientHeight && e.offsetX >= el.clientWidth;
-  const hBar = el.scrollWidth > el.clientWidth && e.offsetY >= el.clientHeight;
-  return vBar || hBar;
-}
 
 /**
  * Which capture-phase guards a box wants. A supplied predicate wires the matching

@@ -10,8 +10,12 @@
  * where this is decided: a guest writes source through the link's own door, the room holds the
  * placed instance, a member's pad asks for the module. The component under test asks for the
  * viewer's own workspace list and shows whether it was answered, which is how the page tells
- * a member's session from a guest's.
+ * a member's session from a guest's. It renders in the card's sandboxed frame (opaque origin, no
+ * cookies), so what an approved component can read of the member's session is nothing: it sees
+ * the guest answer after approval too, and that is what this pins.
  */
+import type { Page } from '@playwright/test';
+
 import { EDGE_BASE_URL, OWNER_STATE, expect, test } from '../fixtures/test.ts';
 
 const PROBE = `
@@ -28,6 +32,9 @@ export default function Probe() {
   return <div data-probe="">{seen}</div>;
 }
 `;
+
+/** The probe, where a Component renders: inside its own sandboxed frame. */
+const probe = (page: Page) => page.frameLocator('iframe[data-component-frame]').locator('[data-probe]');
 
 test('a guest-written component is a placeholder for a member until the member approves it', async ({ browser, owner }) => {
   const created = await owner.post('/api/canvases', { data: { name: `held-${Date.now()}` } });
@@ -61,7 +68,7 @@ test('a guest-written component is a placeholder for a member until the member a
   // The guest still sees what they built, running with a guest's session.
   const guest = await guestContext.newPage();
   await guest.goto(pad);
-  await expect(guest.locator('[data-probe]')).toHaveText('probe:guest-session', { timeout: 60_000 });
+  await expect(probe(guest)).toHaveText('probe:guest-session', { timeout: 60_000 });
 
   // The member: the placeholder, and the component's code never ran in their page.
   const memberContext = await browser.newContext({ storageState: OWNER_STATE });
@@ -74,7 +81,7 @@ test('a guest-written component is a placeholder for a member until the member a
   const held = member.locator(`[data-held-component="${module}"]`);
   await expect(held).toBeVisible({ timeout: 60_000 });
   await expect(held).toContainText('was written by a guest');
-  await expect(member.locator('[data-probe]')).toHaveCount(0);
+  await expect(probe(member)).toHaveCount(0);
   expect(asked).toEqual([]);
 
   // Approving is not done blind: the member reads the held version first, in the card, as
@@ -84,7 +91,7 @@ test('a guest-written component is a placeholder for a member until the member a
   await expect(code).toContainText("useState('probe:pending')");
   await expect(code).toContainText('<div data-probe="">{seen}</div>');
   await expect(held.locator('[data-held-source-size]')).toContainText('Version 1:');
-  await expect(member.locator('[data-probe]')).toHaveCount(0);
+  await expect(probe(member)).toHaveCount(0);
   expect(asked).toEqual([]);
   // That text is a member's to read: plain text from the edge, to this site's own page only,
   // and not to the guest's session through this door.
@@ -127,7 +134,7 @@ test('a guest-written component is a placeholder for a member until the member a
   const asForm = await memberContext.request.post(approveUrl, { headers: sameSite, form: { rev: '2' } });
   expect(asForm.status()).toBe(403);
   await expect(held).toContainText('version 2');
-  await expect(member.locator('[data-probe]')).toHaveCount(0);
+  await expect(probe(member)).toHaveCount(0);
   expect(asked).toEqual([]);
   // The card moved to version 2, so what was read of version 1 is gone; read again. The
   // comment is shown as its characters, inside the block, and made nothing on the page.
@@ -137,22 +144,22 @@ test('a guest-written component is a placeholder for a member until the member a
   await expect(held.locator('img, script, iframe')).toHaveCount(0);
   await expect(held.locator('[data-held-source]')).toHaveCount(1);
   expect(await member.evaluate(() => (window as { __heldRan?: number }).__heldRan)).toBeUndefined();
-  await expect(member.locator('[data-probe]')).toHaveCount(0);
+  await expect(probe(member)).toHaveCount(0);
 
   // Shown the current version, approving is the member's decision to let it run, for
   // members, as a member.
   await held.getByRole('button', { name: 'Approve and run' }).click();
-  await expect(member.locator('[data-probe]')).toHaveText('probe-v2:member-session', { timeout: 60_000 });
+  await expect(probe(member)).toHaveText('probe-v2:guest-session', { timeout: 60_000 });
   await expect(held).toHaveCount(0);
 
   // A guest edit after the approval is held again, on the page the member already has open.
   expect((await writeAsGuest(PROBE.replaceAll('probe:', 'probe-v3:'))).ok()).toBeTruthy();
   await expect(held).toBeVisible({ timeout: 60_000 });
   await expect(held).toContainText('version 4');
-  await expect(member.locator('[data-probe]')).toHaveCount(0);
+  await expect(probe(member)).toHaveCount(0);
   await member.reload();
   await expect(held).toBeVisible({ timeout: 60_000 });
-  await expect(member.locator('[data-probe]')).toHaveCount(0);
+  await expect(probe(member)).toHaveCount(0);
 
   // A save over it does not lift the hold, a member's own included: only an approval does, or
   // bringing back a version a member wrote. The save is refused and the card stays.
@@ -165,7 +172,7 @@ test('a guest-written component is a placeholder for a member until the member a
   await member.reload();
   await expect(held).toBeVisible({ timeout: 60_000 });
   await expect(held).toContainText('version 4');
-  await expect(member.locator('[data-probe]')).toHaveCount(0);
+  await expect(probe(member)).toHaveCount(0);
 
   await memberContext.close();
   await guestContext.close();

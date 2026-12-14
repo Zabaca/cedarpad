@@ -22,10 +22,15 @@
 import { existsSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
+import type { Page } from '@playwright/test';
+
 import { expect, test } from '../fixtures/test.ts';
 import { OWNER_STATE } from '../fixtures/test.ts';
 
 test.use({ storageState: OWNER_STATE });
+
+/** The card renders in its own sandboxed frame, so the spec looks inside it. */
+const cold = (page: Page) => page.frameLocator('iframe[data-component-frame="ColdCard"]');
 
 /** Where the container renders a canvas's own-tier Records. Deleting it is a cold boot. */
 const ownDir = (canvasId: string) => fileURLToPath(new URL(`../../src/canvas-${canvasId}/`, import.meta.url));
@@ -84,7 +89,7 @@ test('a placed Component still renders after the container loses its filesystem'
   // Warm: the files the write just left behind are still there, so this proves only that the
   // card is placed and renders at all.
   await page.goto(`/w/default/canvas/${canvasId}/pad`);
-  await expect(page.getByTestId('cold-card')).toHaveText(label, { timeout: 30_000 });
+  await expect(cold(page).getByTestId('cold-card')).toHaveText(label, { timeout: 30_000 });
 
   // Cold: the container comes back with nothing on disk. The Records are untouched — that is
   // the whole premise of ADR-0022, and the only reason this is recoverable rather than a loss.
@@ -95,6 +100,6 @@ test('a placed Component still renders after the container loses its filesystem'
 
   // Renders again — which requires BOTH Records to have been materialized on demand, the kit
   // only because the card imports it. Before the fix this was "Component error · ColdCard".
-  await expect(page.getByTestId('cold-card')).toHaveText(label, { timeout: 30_000 });
-  await expect(page.getByText('Component error')).toHaveCount(0);
+  await expect(cold(page).getByTestId('cold-card')).toHaveText(label, { timeout: 30_000 });
+  await expect(cold(page).getByText('Component error')).toHaveCount(0);
 });

@@ -1,9 +1,16 @@
-// Load an agent-authored component module from disk, in the browser, via vite.
+// Load an agent-authored component module, inside its frame, via vite.
 //
 // The agent writes real React files under src/canvas-components/; vite compiles
 // each on demand (resolving its imports — react, other components, mermaid, data
-// modules — exactly like any app module). We dynamic-import the file with a `rev`
-// cache-bust so editing the file and bumping rev re-imports the recompiled module.
+// modules, exactly like any app module). The frame imports the file with a `rev`
+// cache-bust so editing the file and bumping rev loads the recompiled module.
+//
+// This runs ONLY inside a component frame (`src/component-frame/frame-runtime.tsx`), never in
+// the pad's own page: a Component is untrusted code and renders with no session. The frame's
+// `importShim` asks the page for each module, and the page answers only for the paths
+// `shared/component-module-paths.ts` lists (so VariantBoard's nested loads below pass the same
+// list as the card that embeds them). The runtime registers the importer and the frame's canvas
+// with `setFrameContext` before any component loads.
 //
 // This replaces the old in-browser sucrase + new Function path: components are now
 // real, composable, editable source files rather than opaque code strings.
@@ -13,6 +20,19 @@ import type { ComponentType } from 'react';
 import { COMPONENT_NAME_RE } from '../shared/bridge-wire';
 
 export type AgentComponent = ComponentType<Record<string, unknown>>;
+
+/** What a frame gives the loader: how to import a module URL, and which canvas it is on. */
+export interface FrameContext {
+  importModule: (url: string) => Promise<unknown>;
+  canvasId: string;
+}
+
+let frameContext: FrameContext | null = null;
+
+/** Called once by the frame's runtime, before any component loads. */
+export function setFrameContext(ctx: FrameContext): void {
+  frameContext = ctx;
+}
 
 // Compiled module per (canvas, module, rev). A new rev = a new key = a fresh import.
 const cache = new Map<string, Promise<AgentComponent>>();
@@ -93,7 +113,8 @@ async function importWithRetry(module: string, rev: number, canvasId: string): P
   // module on every normal reload — only a hard refresh cleared it. Any non-`v`
   // param gets `no-cache` (etag revalidation), so reloads always pick up fresh source.
   const importFrom = async (url: string): Promise<AgentComponent> => {
-    const m = await import(/* @vite-ignore */ url);
+    if (!frameContext) throw new Error('components load inside their frame only');
+    const m = await frameContext.importModule(url);
     const C = (m as { default?: unknown }).default;
     if (typeof C !== 'function') throw new Error(`Component "${module}" must \`export default\` a React component.`);
     return C as AgentComponent;
@@ -123,7 +144,9 @@ async function importWithRetry(module: string, rev: number, canvasId: string): P
   throw lastErr;
 }
 
-export function loadComponent(module: string, rev: number, canvasId: string = DEFAULT_CANVAS_ID): Promise<AgentComponent> {
+/** `canvasId` defaults to the frame's own canvas, so a Component that loads another from the
+ *  library (VariantBoard) names none and resolves against the canvas it is shown on. */
+export function loadComponent(module: string, rev: number, canvasId: string = frameContext?.canvasId ?? DEFAULT_CANVAS_ID): Promise<AgentComponent> {
   // The name comes off a shape, which anyone who can edit the document can set, and it is
   // interpolated into a module URL: anything but a plain name could point the import at
   // another path. The same rule the store enforces on write, and `previewModule` on its door.

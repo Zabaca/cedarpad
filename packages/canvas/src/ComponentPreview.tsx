@@ -4,65 +4,44 @@
 // `data`. A preview answers "what does this look like", not "what is this instance showing"
 // — so it opens no WebSocket and reads nothing from D1.
 //
+// The module renders in its own sandboxed frame, like every card (`component-frame/`): a
+// preview is a page of the app that runs a Component's code, so it gets no more than a card
+// does. Nothing it asks of the app is answered here: there is no shape to write `data` to, no
+// chat to send to, and no board to place on.
+//
 // CONSEQUENCE, worth stating rather than hiding: a component receives its placement `data`
 // as props, and a preview has none. A component written to expect `data.rows` renders empty
 // or throws here. That IS the honest answer for an unconfigured instance, and the error is
-// shown rather than swallowed — a component that cannot survive empty props is a thing worth
-// seeing before you place one.
+// shown (by the frame) rather than swallowed: a component that cannot survive empty props is
+// a thing worth seeing before you place one.
 
 import * as React from 'react';
 
-import { loadComponent, type AgentComponent } from './component-loader';
+import { ComponentFrame, type ComponentFrameHandlers } from './component-frame/ComponentFrame';
+import { HeldCard, type HeldInfo } from './held-component';
+import { useCurrentUser, viewerOf } from './identity';
 
-/** Catches a render-time throw so one bad component shows a message instead of a blank
- *  frame. A load failure is handled below; this is specifically "it compiled, then threw". */
-class PreviewBoundary extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {
-  state: { error: Error | null } = { error: null };
-  static getDerivedStateFromError(error: Error) {
-    return { error };
-  }
-  render() {
-    if (this.state.error) {
-      return (
-        <div className="preview-error">
-          <strong>Render error</strong>
-          <pre>{this.state.error.message}</pre>
-        </div>
-      );
-    }
-    return this.props.children;
-  }
-}
+const nothing = (what: string) => () => Promise.reject(new Error(`a preview has no ${what}`));
+
+const HANDLERS: Omit<ComponentFrameHandlers, 'held' | 'status'> = {
+  setData: () => {},
+  sendToAgent: nothing('chat to send to'),
+  setDisplayName: () => {},
+  place: nothing('canvas to place on'),
+  listComponents: async () => [],
+  gesture: () => {},
+};
 
 export function ComponentPreview({ module, canvasId }: { module: string; canvasId: string }) {
-  const [C, setC] = React.useState<AgentComponent | null>(null);
-  const [error, setError] = React.useState<string | null>(null);
-
-  React.useEffect(() => {
-    let alive = true;
-    // `rev` 0: a preview has no instance whose revision could have been bumped, and the
-    // loader keys its cache by (canvas, module, rev) — so every preview of a module shares
-    // one compile rather than forcing a fresh import per open.
-    loadComponent(module, 0, canvasId)
-      .then((loaded) => alive && setC(() => loaded))
-      .catch((e) => alive && setError((e as Error).message));
-    return () => {
-      alive = false;
-    };
-  }, [module, canvasId]);
-
-  if (error) {
-    return (
-      <div className="preview-error">
-        <strong>Could not load {module}</strong>
-        <pre>{error}</pre>
-      </div>
-    );
-  }
-  if (!C) return <div className="preview-loading">Loading {module}…</div>;
+  const user = useCurrentUser();
+  const [held, setHeld] = React.useState<HeldInfo | null>(null);
+  // `rev` 0: a preview has no instance whose revision could have been bumped.
+  const handlers = React.useMemo<ComponentFrameHandlers>(() => ({ ...HANDLERS, status: () => {}, held: setHeld }), []);
+  const empty = React.useMemo(() => ({}), []);
+  if (held) return <HeldCard info={held} onApproved={() => window.location.reload()} />;
   return (
-    <PreviewBoundary>
-      <C />
-    </PreviewBoundary>
+    <div style={{ position: 'fixed', inset: 0 }}>
+      <ComponentFrame module={module} rev={0} canvasId={canvasId} data={empty} viewer={viewerOf(user)} unguarded handlers={handlers} />
+    </div>
   );
 }

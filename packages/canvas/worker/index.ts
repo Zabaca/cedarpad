@@ -319,7 +319,7 @@ export default {
         const live = await getActiveShareLink(createDbForWorker(env as unknown as Bindings), guest.linkId);
         if (live && live.canvasId === guest.canvasId) {
           const caps = guestCapabilities({ ...live, shapeId: live.shapeId ?? guest.shapeId });
-          const guestGate = decideGuestGate({ pathname: url.pathname, method: request.method, canvas }, guest, caps);
+          const guestGate = decideGuestGate({ pathname: url.pathname, search: url.search, method: request.method, canvas }, guest, caps);
           if (isGuestProbe || guestHuddleMatch || guestGate.decision === 'allow') {
             if (isGuestProbe) {
               return Response.json({

@@ -104,10 +104,11 @@ approves it or restores a version a member wrote.
   a guest writes, the edge refuses it the component writes a guest could be behind
   (`worker/platform-rpc.ts`), so nothing a guest writes lands in a container that would not
   hold it.
-- **Approval is full trust, not isolation.** An approved component runs for every member with
-  that member's own access, like one a member wrote, and code that runs with a member's access
-  can do what the member can, approving a later version included. So a member approves an
-  author as much as a text, and the card says so beside the button. Running every authored
-  component in a frame of its own, with no session and a narrow bridge to the pad, would
-  remove the need to approve anything. It is a rebuild of how components load and render, and
-  it is the intended end state; the hold is what closes the gap until then.
+- **Approval was full trust, not isolation; step A of the isolation has landed (2026-12-14, ADR-0018).**
+  An approved component used to run in the pad's own page with the member's own access, so it
+  could approve a later version itself. It now renders in a sandboxed frame with no session and a
+  narrow bridge to the pad (ADR-0018): it cannot reach the member's canvases, approve anything or
+  start a turn without a click, and the card says what a click can still do. The hold and the
+  approval remain, for what a card can still show and do on a click, until the later steps
+  remove them; a guest's browser is also no longer served another canvas's component source by
+  the gate's vite-path allowance.

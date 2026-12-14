@@ -14,6 +14,18 @@ export function isInteractiveControl(target: Element | null): boolean {
   return !!target?.closest?.(INTERACTIVE_CONTROL);
 }
 
+/** True when a pointerdown landed on the target element's native scrollbar gutter
+ *  (between its content edge and border): that drag must scroll the content, never
+ *  move the shape. offsetX/Y are relative to the target's padding box; the scrollbar
+ *  sits past clientWidth/clientHeight. Generic: works for any scrollable child. */
+export function onScrollbar(e: PointerEvent): boolean {
+  const el = e.target as HTMLElement | null;
+  if (!el || typeof el.clientWidth !== 'number') return false;
+  const vBar = el.scrollHeight > el.clientHeight && e.offsetX >= el.clientWidth;
+  const hBar = el.scrollWidth > el.clientWidth && e.offsetY >= el.clientHeight;
+  return vBar || hBar;
+}
+
 /** True when `target` is inside a chat card's interactive body. */
 export function inChatBody(target: Element | null): boolean {
   return !!target?.closest?.('.chat-card-body');

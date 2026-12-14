@@ -11,6 +11,7 @@ import type { Editor } from 'tldraw';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+import type { ComponentFrameProps } from './component-frame/ComponentFrame';
 import { ComponentHost } from './ComponentShape';
 import { HeldCard, type HeldInfo, type HeldSource, heldInfoOf, heldStub, readHeldSource } from './held-component';
 
@@ -50,19 +51,24 @@ describe('a placed instance of a held Component', () => {
   const editor = { getShape: () => undefined, updateShape: () => {} } as unknown as Editor;
 
   test('the host shows who wrote it and the approve button, in place of the component', async () => {
-    const view = await mount(
-      React.createElement(ComponentHost, { shapeId: 'shape:held', editor, module: 'Card', data: {}, rev: 1, load: async () => heldStub(INFO) }),
-    );
+    // The page, not the frame, is told the card's module came back as a stand-in (the edge marks
+    // it in a header, `module-fetch.ts`); the frame is never handed the stand-in to run.
+    const Frame = (props: ComponentFrameProps) => {
+      React.useEffect(() => props.handlers.held(INFO), []);
+      return React.createElement('div', { 'data-frame': props.module });
+    };
+    const view = await mount(React.createElement(ComponentHost, { shapeId: 'shape:held', editor, module: 'Card', data: {}, rev: 1, Frame }));
     await act(async () => {});
+    expect(view.container.querySelector('[data-frame]')).toBeNull();
     expect(view.container.querySelector('[data-held-component="Card"]')).not.toBeNull();
     expect(view.container.textContent).toContain('Card (version 4) was written by a guest (share link 0123456789ab)');
     expect(view.container.textContent).toContain('It has not run in your browser');
     expect(view.container.querySelector('[data-action="approve"]')?.textContent).toBe('Approve and run');
-    // What approving gives, said plainly beside the button: the member's own access, and no
-    // further approval needed for what the approved code does next.
+    // What approving gives, said plainly beside the button: a sandbox with no account access, and what a
+    // click can still do as the member.
     const means = view.container.querySelector('[data-approve-means]')?.textContent ?? '';
-    expect(means).toContain("with that member's own access to cedarpad");
-    expect(means).toContain('can approve its later versions by itself');
+    expect(means).toContain('in a sandbox that has no access to your cedarpad account');
+    expect(means).toContain('when you click in the card it can send a message into the chat');
     expect(means).toContain('Approve only code from someone you trust');
     expect(view.container.querySelector('[data-action="read"]')?.textContent).toBe('Read the code first');
     // Nothing of the code is on the page until the member asks for it.
