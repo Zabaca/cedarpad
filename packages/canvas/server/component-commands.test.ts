@@ -1,15 +1,16 @@
-import { afterAll, describe, expect, test } from 'bun:test';
+import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { createStore } from '../src/store.ts';
+import { bundleCacheSize, clearBundleCache } from './command-bundle.ts';
 import { callComponent, loadCommands } from './component-commands.ts';
 import { ownComponentDir } from './components.ts';
 
-// A real file on disk behind the `resolve` seam, so the dynamic import is the one production
-// runs. The fixtures carry a hand-rolled `safeParse` rather than importing zod: a temp dir has
-// no node_modules to resolve it from, and the loader only asks that `args` can safeParse.
+// A real file on disk behind the `resolve` seam, so the bundle and the sandbox are the ones
+// production runs. Most fixtures carry a hand-rolled `safeParse`; the ones that import zod show
+// that zod is bundled in whatever the file's directory has installed.
 const dir = mkdtempSync(join(tmpdir(), 'cedarpad-cmds-'));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -26,48 +27,80 @@ const commandsSource = (name: string) => `
 
 describe('loadCommands', () => {
   test("returns the module's commands", async () => {
-    const cmds = await loadCommands('C', 'cv', fixture('Ok', commandsSource('ping')));
-    expect(Object.keys(cmds)).toEqual(['ping']);
-    expect(cmds.ping!.run({}, {} as never)).toEqual({ last: 'ping' });
+    const { commands, dispose } = await loadCommands('C', 'cv', fixture('Ok', commandsSource('ping')));
+    expect(Object.keys(commands)).toEqual(['ping']);
+    expect(await commands.ping!.run({}, {} as never)).toEqual({ last: 'ping' });
+    dispose();
   });
 
-  test('an edited file is re-imported, not served from the module cache', async () => {
+  test('an edited file is bundled again, not served from the bundle cache', async () => {
     const resolve = fixture('Edited', commandsSource('before'));
-    expect(Object.keys(await loadCommands('C', 'cv', resolve))).toEqual(['before']);
+    const first = await loadCommands('C', 'cv', resolve);
+    expect(Object.keys(first.commands)).toEqual(['before']);
+    first.dispose();
     fixture('Edited', commandsSource('after'));
-    expect(Object.keys(await loadCommands('C', 'cv', resolve))).toEqual(['after']);
+    const second = await loadCommands('C', 'cv', resolve);
+    expect(Object.keys(second.commands)).toEqual(['after']);
+    second.dispose();
   });
 
   test('a component with no commands export has none', async () => {
-    expect(await loadCommands('C', 'cv', fixture('Plain', 'export default function C() { return null; }'))).toEqual({});
+    const { commands } = await loadCommands('C', 'cv', fixture('Plain', 'export default function C() { return null; }'));
+    expect(commands).toEqual({});
+  });
+
+  test('react and the other packages a card imports are stand-ins, and zod is the real one', async () => {
+    const resolve = fixture(
+      'Card',
+      `import { useState, type CSSProperties } from 'react';
+       import * as React from 'react';
+       import { z } from 'zod';
+       const Ctx = React.createContext(null);
+       export const commands = { add: { args: z.object({ n: z.number() }), run: (d, a) => ({ ...d, sum: (d.sum ?? 0) + a.n, uses: [typeof useState, typeof Ctx] }) } };
+       export default function Card() { const [x] = useState(1); return <div style={{} as CSSProperties}>{x}</div>; }`,
+    );
+    const { commands, dispose } = await loadCommands('Card', 'cv', resolve);
+    expect(await commands.add!.args.safeParse({ n: 2 })).toEqual({ success: true, data: { n: 2 } });
+    const bad = await commands.add!.args.safeParse({ n: 'two' });
+    expect(bad.success).toBe(false);
+    expect(!bad.success && bad.error.issues[0]).toMatchObject({ path: ['n'] });
+    expect(await commands.add!.run({ sum: 1 }, { n: 2 } as never)).toEqual({ sum: 3, uses: ['function', 'function'] });
+    dispose();
   });
 
   test('a module that touches the DOM at the top level fails with a readable error', async () => {
     const resolve = fixture('Dom', 'const w = window.innerWidth;\nexport const commands = {};\nexport default function C() { return w; }');
-    await expect(loadCommands('Dom', 'cv', resolve)).rejects.toThrow(/could not load <Dom>.*top level/s);
+    await expect(loadCommands('Dom', 'cv', resolve)).rejects.toThrow(/could not load <Dom>.*'window' is not defined.*top level/s);
+  });
+
+  test('a module that reaches for the server at the top level cannot be loaded either', async () => {
+    const resolve = fixture('Srv', 'const home = process.env.HOME;\nexport const commands = {};\nexport default function C() { return home; }');
+    await expect(loadCommands('Srv', 'cv', resolve)).rejects.toThrow(/could not load <Srv>.*'process' is not defined/s);
   });
 
   test('a commands export in the wrong shape is refused, naming the bad entry', async () => {
     const resolve = fixture('Bad', 'export const commands = { go: { args: {}, run: 1 } };\nexport default function C() { return null; }');
     await expect(loadCommands('Bad', 'cv', resolve)).rejects.toThrow(/go\.args.*zod schema/s);
+    await expect(loadCommands('Bad', 'cv', resolve)).rejects.toThrow(/go\.run.*function/s);
   });
 });
 
-// Importing a module runs it in the bridge's own process. A Component a guest wrote must not
-// get there before a member has approved it, and neither must a member's module that imports
-// one: the canvas's own library is one directory.
+// Commands run in a sandbox, but a Component a guest wrote is still not run for anyone before a
+// member has approved it, and neither is a member's module that imports one: the canvas's own
+// library is one directory. "Not run" is read from the bundle cache: a file that was bundled is
+// a file that was read to be run.
 describe('loadCommands and a held Component', () => {
   const CANVAS = `cv_heldcmds_${process.pid}`;
   const ownDir = ownComponentDir(CANVAS);
-  const flag = `__cedarpad_held_ran_${process.pid}`;
-  const ran = () => (globalThis as Record<string, unknown>)[flag] === true;
+  const ran = () => bundleCacheSize() > 0;
   const ownFixture = (name: string, source: string) => {
     mkdirSync(ownDir, { recursive: true });
     const path = `${ownDir}${name}.tsx`;
     writeFileSync(path, source);
     return async () => path;
   };
-  const marked = `globalThis[${JSON.stringify(flag)}] = true;\n${commandsSource('ping')}`;
+  const marked = commandsSource('ping');
+  beforeEach(clearBundleCache);
   afterAll(() => rmSync(join(ownDir, '..'), { recursive: true, force: true }));
 
   const library =
@@ -75,7 +108,7 @@ describe('loadCommands and a held Component', () => {
     async () =>
       entries.map((e) => ({ description: '', ...e }));
 
-  test('a held module is refused before it is imported: nothing in it runs', async () => {
+  test('a held module is refused before it is bundled: nothing in it runs', async () => {
     const resolve = ownFixture('ByGuest', marked);
     const refused = loadCommands('ByGuest', CANVAS, resolve, library({ name: 'ByGuest', tier: 'own', heldBy: 'guest:0123456789ab' }));
     await expect(refused).rejects.toThrow(/written by a guest \(share link 0123456789ab\) that no member has approved/);
@@ -95,14 +128,16 @@ describe('loadCommands and a held Component', () => {
 
   test('with nothing held on the canvas, an own module loads as before', async () => {
     const resolve = ownFixture('Approved', marked);
-    const cmds = await loadCommands('Approved', CANVAS, resolve, library({ name: 'Approved', tier: 'own' }));
-    expect(Object.keys(cmds)).toEqual(['ping']);
+    const { commands, dispose } = await loadCommands('Approved', CANVAS, resolve, library({ name: 'Approved', tier: 'own' }));
+    expect(Object.keys(commands)).toEqual(['ping']);
+    dispose();
     expect(ran()).toBe(true);
   });
 
   test('a shared or platform module is not the canvas library, so a held sibling does not stop it', async () => {
-    const cmds = await loadCommands('C', CANVAS, fixture('Elsewhere', commandsSource('ping')), library({ name: 'ByGuest', tier: 'own', heldBy: 'guest:0123456789ab' }));
-    expect(Object.keys(cmds)).toEqual(['ping']);
+    const { commands, dispose } = await loadCommands('C', CANVAS, fixture('Elsewhere', commandsSource('ping')), library({ name: 'ByGuest', tier: 'own', heldBy: 'guest:0123456789ab' }));
+    expect(Object.keys(commands)).toEqual(['ping']);
+    dispose();
   });
 });
 

@@ -1,14 +1,17 @@
-// A Component a guest wrote is not imported by the server either.
+// A Component a guest wrote is not run by the server either.
 //
-// `call_component` ends in an `import()` of the module's file, in the workspace container's own
-// process (server/component-commands.ts). That process serves every member of the workspace,
-// so what holds a guest's Component back from a member's browser has to hold it back there
-// too, on a guest's turn and on a member's, written through a chat or through the voice agent.
+// `call_component` ends in bundling the module's file and running its commands in a sandbox
+// (server/component-commands.ts), in the workspace container's own process, which serves every
+// member of the workspace. The sandbox keeps what a Component runs from the container, but a
+// guest's Component is still not run for anyone until a member approves it, so what holds it
+// back from a member's browser has to hold it back there too, on a guest's turn and on a
+// member's, written through a chat or through the voice agent.
 //
 // This drives the container's real half (server/held-component-turn.driver.ts, a process of
 // its own) against the edge's real half: the platform RPC over a database built from the
-// migrations. Each module under test appends to a marker file at its top level, so "never
-// imported" is read from the file system, not from what a handler said.
+// migrations. The driver leaves a line in a marker file whenever the container starts a command
+// process to open a module, so "never loaded" is read from the file system, not from what a
+// handler said.
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
@@ -110,7 +113,7 @@ async function container(phase: 'held' | 'approved'): Promise<Steps> {
   return JSON.parse(line.slice('HELD_DRIVER_RESULT '.length));
 }
 
-/** Which modules' top levels have run, and which commands, in order. */
+/** Which modules the container started a command process for, in order. */
 const marks = () => (existsSync(mark) ? readFileSync(mark, 'utf8').split('\n').filter(Boolean) : []);
 const store = () => componentStore(d1RecordStore(db));
 const key = (canvasId: string, name: string) => ({ workspaceId: WORKSPACE, canvasId, name });
@@ -119,11 +122,11 @@ describe('a held Component and the server', () => {
   let held: Awaited<ReturnType<typeof container>>;
 
   test(
-    'is never imported or run by call_component: a guest chat turn, a member turn, or after the voice agent wrote it',
+    'is never loaded or run by call_component: a guest chat turn, a member turn, or after the voice agent wrote it',
     async () => {
       held = await container('held');
 
-      // The control: a member's module on a canvas with nothing held is imported and run,
+      // The control: a member's module on a canvas with nothing held is loaded and run,
       // which is what shows the marker file would have caught the others.
       expect(held.memberWrite).toMatchObject({ isError: false });
       expect(held.memberCall).toMatchObject({ isError: false });
@@ -152,12 +155,12 @@ describe('a held Component and the server', () => {
       // Nor is its source shown to any agent but the guest's own, so it cannot be copied
       // under another name: the refusal carries none of the module's text.
       expect(held.chatGuestReadsOwn).toMatchObject({ isError: false });
-      expect(held.chatGuestReadsOwn?.text).toContain('appendFileSync');
+      expect(held.chatGuestReadsOwn?.text).toContain('source-marker');
       expect(held.chatMemberReadsGuests?.isError).toBe(true);
       expect(held.chatMemberReadsGuests?.text).toContain('not shown to an agent');
-      expect(held.chatMemberReadsGuests?.text).not.toContain('appendFileSync');
+      expect(held.chatMemberReadsGuests?.text).not.toContain('source-marker');
       expect(held.agentDoorRead?.status).toBe(409);
-      expect(held.agentDoorRead?.text).not.toContain('appendFileSync');
+      expect(held.agentDoorRead?.text).not.toContain('source-marker');
       // The restore lands as the guest's, and every version is still the guest's: three, so
       // none of the refused writes left one.
       expect(held.chatMemberRestoresGuests?.isError).toBe(false);
@@ -204,24 +207,27 @@ describe('a held Component and the server', () => {
       expect(JSON.parse(held.renderMissing?.text ?? '{}')).toEqual({ ok: true, rendered: false });
       expect(held.renderMissingLeftAFile).toBe(false);
 
-      // What ran in the container's process: the control and the member's restored version,
-      // and nothing a guest's side wrote.
-      expect(marks()).toEqual(['imported:ByMember', 'ran:ByMember', 'imported:RestoreMember', 'ran:RestoreMember']);
+      // What the container started a process to run: the control and the member's restored
+      // version (the module `Taken`, which is the member's text again), and nothing of a guest's.
+      expect(marks()).toEqual(['opened:ByMember', 'opened:Taken']);
     },
     120_000,
   );
 
   test(
-    "after a member's approval of that version the same call imports and runs it",
+    "after a member's approval of that version the same call loads and runs it",
     async () => {
       expect(await store().approve({ ...key(canvases.chat, 'ByGuest'), rev: 3, userId: 'u_member' })).toEqual({ rev: 4 });
       expect(await store().approve({ ...key(canvases.voice, 'ByVoice'), rev: 1, userId: 'u_member' })).toEqual({ rev: 2 });
 
       const approved = await container('approved');
 
+      // The command ran: the call answers only after its result was written to the instance.
       expect(approved.chatMemberCallsGuests).toMatchObject({ isError: false });
+      expect(approved.chatMemberCallsGuests?.text).toContain('Ran ByGuest.bump');
       expect(approved.voiceMemberCalls).toMatchObject({ isError: false });
-      expect(marks().slice(4)).toEqual(['imported:ChatByGuest', 'ran:ChatByGuest', 'imported:VoiceByVoice', 'ran:VoiceByVoice']);
+      expect(approved.voiceMemberCalls?.text).toContain('Ran ByVoice.bump');
+      expect(marks().slice(2)).toEqual(['opened:ByGuest', 'opened:ByVoice']);
     },
     120_000,
   );

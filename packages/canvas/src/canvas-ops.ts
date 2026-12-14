@@ -4,10 +4,10 @@
 
 import type { ArrowShape, CanvasShape } from './shapes';
 import { SHAPE_SIZE_DEFAULTS } from './shapes';
+import type { CommandCheckResult } from '../shared/command-wire';
 import type { CanvasStore } from './store';
 import { normalizeShape } from './normalize';
 import { shapesOnPage } from './current-page';
-import type { ZodTypeAny } from 'zod';
 
 export interface OpResult {
   text: string;
@@ -421,44 +421,62 @@ export function setComponentDataOp(store: CanvasStore, id: string, data: Record<
 }
 
 /** One named edit a component declares in its `commands` export: a zod schema for the
- * arguments and a pure reducer from the current data to the next. */
+ * arguments and a pure reducer from the current data to the next. `args` is only what the op
+ * asks of the schema (`safeParse`), so a zod schema fits and so does the server's stand-in for
+ * one that lives in the command sandbox (`server/component-commands.ts`). Either half may answer
+ * later: the sandbox is in a process of its own. */
 export interface ComponentCommand {
-  args: ZodTypeAny;
-  run: (data: Record<string, unknown>, args: never) => Record<string, unknown>;
+  args: { safeParse(value: unknown): CommandCheckResult | Promise<CommandCheckResult> };
+  run: (data: Record<string, unknown>, args: never) => Record<string, unknown> | Promise<Record<string, unknown>>;
 }
 export type ComponentCommands = Record<string, ComponentCommand>;
+
+/** How many times a command is run again on newer data when the instance changed under it. */
+const COMMAND_RERUNS = 3;
 
 /**
  * Run one of a component's declared commands against an instance. The reducer reads the
  * instance's data as it is NOW, not a snapshot the caller read earlier, so an edit someone
- * made a second ago survives — the difference from `setComponentDataOp`, which replaces
+ * made a second ago survives, unlike `setComponentDataOp`, which replaces
  * whatever is there. Unknown commands and bad args are refused without touching the store.
+ *
+ * A reducer that answers later (the server runs it in a process of its own) is run against the
+ * data it was given; if the instance changed while it ran, it is run again on the new data, so
+ * the write is never made from a stale read. A reducer that answers at once never meets this.
  */
-export function callComponentOp(store: CanvasStore, id: string, commands: ComponentCommands, command: string, args: unknown): OpResult {
-  const existing = store.getState().shapes.find((s) => s.id === id);
-  if (!existing || existing.type !== 'component') return { text: `Error: no component shape with id "${id}"`, isError: true };
+export async function callComponentOp(store: CanvasStore, id: string, commands: ComponentCommands, command: string, args: unknown): Promise<OpResult> {
+  const first = store.getState().shapes.find((s) => s.id === id);
+  if (!first || first.type !== 'component') return { text: `Error: no component shape with id "${id}"`, isError: true };
   const names = Object.keys(commands);
   const cmd = Object.hasOwn(commands, command) ? commands[command] : undefined;
   if (!cmd) {
-    const available = names.length ? names.join(', ') : '(none — this component exports no commands; use set_component_data)';
-    return { text: `Error: <${existing.module}> has no command "${command}". Available: ${available}`, isError: true };
+    const available = names.length ? names.join(', ') : '(none: this component exports no commands; use set_component_data)';
+    return { text: `Error: <${first.module}> has no command "${command}". Available: ${available}`, isError: true };
   }
-  const parsed = cmd.args.safeParse(args);
+  const parsed = await cmd.args.safeParse(args);
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => `${i.path.join('.') || '(args)'}: ${i.message}`).join('; ');
-    return { text: `Error: bad args for ${existing.module}.${command} — ${issues}`, isError: true };
+    return { text: `Error: bad args for ${first.module}.${command}: ${issues}`, isError: true };
   }
-  let data: unknown;
-  try {
-    data = cmd.run(existing.data, parsed.data as never);
-  } catch (e) {
-    return { text: `Error: ${existing.module}.${command} threw: ${(e as Error).message}`, isError: true };
+  for (let attempt = 0; attempt < COMMAND_RERUNS; attempt++) {
+    const existing = store.getState().shapes.find((s) => s.id === id);
+    if (!existing || existing.type !== 'component') return { text: `Error: no component shape with id "${id}"`, isError: true };
+    let data: unknown;
+    try {
+      data = await cmd.run(existing.data, parsed.data as never);
+    } catch (e) {
+      return { text: `Error: ${existing.module}.${command} threw: ${(e as Error).message}`, isError: true };
+    }
+    if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+      return { text: `Error: ${existing.module}.${command} must return the next data object`, isError: true };
+    }
+    const now = store.getState().shapes.find((s) => s.id === id);
+    if (!now || now.type !== 'component') return { text: `Error: no component shape with id "${id}"`, isError: true };
+    if (now.data !== existing.data && JSON.stringify(now.data) !== JSON.stringify(existing.data)) continue;
+    store.upsert([{ ...now, data: data as Record<string, unknown> }]);
+    return { text: `Ran ${existing.module}.${command} on ${id}.` };
   }
-  if (typeof data !== 'object' || data === null || Array.isArray(data)) {
-    return { text: `Error: ${existing.module}.${command} must return the next data object`, isError: true };
-  }
-  store.upsert([{ ...existing, data: data as Record<string, unknown> }]);
-  return { text: `Ran ${existing.module}.${command} on ${id}.` };
+  return { text: `Error: ${first.module}.${command} was not run: the component was changed while it ran, ${COMMAND_RERUNS} times. Try again.`, isError: true };
 }
 
 /** A rev greater than any component shape's current rev — guarantees a reload. */

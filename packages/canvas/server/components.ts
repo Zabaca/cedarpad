@@ -27,21 +27,21 @@
 // The PLATFORM tier stays image-only, and data files still live only on disk (slice #360).
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { assertDataFileName, assertDataFileSource, COMPONENT_NAME_RE } from '../shared/bridge-wire.ts';
+import { assertComponentSourceSize, assertDataFileName, assertDataFileSource, COMPONENT_NAME_RE } from '../shared/bridge-wire.ts';
 import { leadingComment } from '../shared/component-description.ts';
 import { CANVAS_ID_RE } from '../shared/component-module-paths.ts';
 import { describeOutsideAuthor } from '../shared/guest-author.ts';
 import type { ComponentCatalogEntry, ComponentTier, ComponentVersion } from '../shared/platform-rpc.ts';
+import { PLATFORM_COMPONENTS_DIR, SHARED_COMPONENTS_DIR, SRC_DIR } from './package-paths.ts';
 import type { PlatformRpc } from './platform-rpc-client.ts';
 import { loadWebPocEnv, platformRpcFromEnv } from './platform-rpc-env.ts';
 
 const DEFAULT_CANVAS_ID = 'default';
-const SRC = fileURLToPath(new URL('../src/', import.meta.url));
-const SHARED_DIR = fileURLToPath(new URL('../shared/components/', import.meta.url));
+const SRC = `${SRC_DIR}/`;
+const SHARED_DIR = `${SHARED_COMPONENTS_DIR}/`;
 // The PLATFORM tier (ADR-0014): the image-baked seed library. Read-only at runtime —
 // no tool ever writes here; editing a base module shadows it into the canvas own dir.
-const BASE_DIR = `${SRC}canvas-components/`;
+const BASE_DIR = `${PLATFORM_COMPONENTS_DIR}/`;
 const NAME = COMPONENT_NAME_RE;
 const CANVAS_ID = CANVAS_ID_RE;
 
@@ -54,6 +54,13 @@ function ownDir(canvasId: string = DEFAULT_CANVAS_ID): string {
 /** The same directory, for the one caller outside this module that must tell an own-tier file
  *  from a shared or platform one by its path (`component-commands.ts`). */
 export const ownComponentDir = ownDir;
+/** The three folders a canvas's component source lives in: what the command bundler
+ *  (`command-bundle.ts`) lets one component import from another. */
+export const componentTierDirs = (canvasId: string): { own: string; shared: string; platform: string } => ({
+  own: ownDir(canvasId),
+  shared: SHARED_DIR,
+  platform: BASE_DIR,
+});
 
 function fileIn(dir: string, module: string): string {
   if (!NAME.test(module)) throw new Error(`invalid component name "${module}" — use letters/digits/_/- and no extension`);
@@ -351,8 +358,8 @@ export async function readComponent(
 }
 
 /**
- * The file a canvas resolves `module` to — the same walk `readComponent` does, materializing
- * a Record-only tier onto disk on the way — as a PATH, for callers that import the module
+ * The file a canvas resolves `module` to (the same walk `readComponent` does, materializing
+ * a Record-only tier onto disk on the way) as a PATH, for callers that bundle the module
  * rather than read it (`call_component` loads its `commands` export).
  */
 export async function resolveComponentFile(
@@ -412,6 +419,7 @@ export function writeComponent(
 
 async function writeComponentUnlocked(module: string, source: string, canvasId: string, records: ComponentRecords | null): Promise<void> {
   if (typeof source !== 'string' || source.trim().length === 0) throw new Error('source must be non-empty');
+  assertComponentSourceSize(source);
   const shared = (await resolvedTier(module, canvasId, records)) === 'shared';
   const dir = shared ? SHARED_DIR : ownDir(canvasId);
   const file = fileIn(dir, module); // validates the name before we ask the store anything

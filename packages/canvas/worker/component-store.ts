@@ -6,7 +6,7 @@
 // This runs at the EDGE, deliberately: ADR-0022 says validation and tier rules are enforced
 // on the side that owns the rows, never trusted from the container's payload.
 
-import { COMPONENT_NAME_RE } from '../shared/bridge-wire.ts';
+import { assertComponentSourceSize, COMPONENT_NAME_RE } from '../shared/bridge-wire.ts';
 import { describeOutsideAuthor, isOutsideAuthor } from '../shared/guest-author.ts';
 import type { ComponentVersion } from '../shared/platform-rpc.ts';
 import type { RecordKey, RecordStore } from './record-store.ts';
@@ -96,6 +96,7 @@ export function componentStore(records: RecordStore): ComponentStore {
     write: async ({ source, userId, ...key }) => {
       assertComponentName(key.name);
       if (typeof source !== 'string' || source.trim().length === 0) throw new Error('source must be non-empty');
+      assertComponentSourceSize(source);
       if (!isOutsideAuthor(userId)) {
         const head = await records.head(key);
         if (head?.kind === 'component' && isOutsideAuthor(head.updatedBy)) throw new HeldComponentError(key.name, head.updatedBy);

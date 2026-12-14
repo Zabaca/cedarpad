@@ -1,10 +1,23 @@
 import { describe, expect, test } from 'bun:test';
 
+import { COMPONENT_SOURCE_MAX_BYTES } from '../shared/bridge-wire.ts';
 import { componentStore } from './component-store.ts';
 import { memRecordStore, type RecordStore } from './record-store.ts';
 
 // The Component policy layer: what a Component write MEANS, independent of where the rows
 // live. Driven against the in-memory Record port, so none of this needs a database.
+
+describe('ComponentStore: a source past the cap', () => {
+  test('is refused, whoever writes it, and leaves no version', async () => {
+    const records = memRecordStore();
+    const store = componentStore(records);
+    const key = { workspaceId: 'ws_a', canvasId: 'cv_1', name: 'Huge' };
+    const big = `export default () => null; // ${'x'.repeat(COMPONENT_SOURCE_MAX_BYTES)}`;
+    await expect(store.write({ ...key, source: big, userId: 'u_1' })).rejects.toThrow(/too large/);
+    await expect(store.write({ ...key, source: big, userId: 'guest:0123456789ab' })).rejects.toThrow(/too large/);
+    expect(await store.read(key)).toBeNull();
+  });
+});
 
 describe('ComponentStore — an own-tier Component round-trips', () => {
   test('a written Component reads back with its source', async () => {

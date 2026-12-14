@@ -1,15 +1,19 @@
 // Run by server/held-component-turn.test.ts as a process of its own, with a Record store in
 // front of it. It is the container's half of a turn, with nothing stood in for: the real tool
 // handlers a chat turn's model is given, the real bridge door the voice worker calls, the real
-// platform RPC client, and the real `import()` that `call_component` ends in.
+// platform RPC client, and the real bundler and sandbox that `call_component` ends in.
 //
 // A process of its own because the container's door to the store is resolved once, from the
 // environment, when `server/components.ts` loads: the unit suite's own process has none.
 //
-// It prints one JSON object: what each step answered. The test reads that, and a file every
-// module under test appends its name to if its top level ever runs.
+// It prints one JSON object: what each step answered. The test reads that, and a file this process
+// appends to whenever it starts a command process for a module (`open`: the file is bundled and
+// run there, ADR-0020). Commands run in a sandbox that can write no file, so "was it ever loaded"
+// is read from the start of the process that would load it: a module no process was started for
+// never ran.
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename } from 'node:path';
 
 import { z } from 'zod';
 
@@ -20,6 +24,7 @@ import { handleRequest } from './bridge.ts';
 import { huddleBridgeHeaders } from './voice-agent/guests.ts';
 
 const Env = z.object({
+  HELD_MARK: z.string().min(1),
   HELD_PHASE: z.enum(['held', 'approved']),
   HELD_CHAT_CANVAS: z.string().min(1),
   HELD_VOICE_CANVAS: z.string().min(1),
@@ -33,22 +38,30 @@ const env = Env.parse(process.env);
 type Answer = { text: string; isError: boolean };
 type Def = { name: string; handler: (args: never, extra: never) => Promise<{ content: Array<{ text?: string }>; isError?: boolean }> };
 
-/** A module whose top level leaves a line in the marker file when it is imported, and whose
- *  one command leaves another when it is run. */
-const source = (name: string) => `import { appendFileSync } from 'node:fs';
-import { z } from 'zod';
-appendFileSync(process.env.HELD_MARK, 'imported:${name}\\n');
+/** A module with one command, and a marker string the tests look for in what an agent is shown. */
+const source = (name: string) => `import { z } from 'zod';
+export const marker = 'source-marker:${name}';
 export const commands = {
   bump: {
     args: z.object({}),
-    run: (data) => {
-      appendFileSync(process.env.HELD_MARK, 'ran:${name}\\n');
-      return { ...data, n: 1 };
-    },
+    run: (data) => ({ ...data, n: 1 }),
   },
 };
 export default function ${name}() { return null; }
 `;
+
+// Every command process the container starts, by the module it was started to open.
+const realSpawn = Bun.spawn;
+Bun.spawn = ((command: string[], options: Parameters<typeof Bun.spawn>[1]) => {
+  const child = realSpawn(command, options) as ReturnType<typeof Bun.spawn>;
+  const send = child.send.bind(child);
+  child.send = (message: unknown) => {
+    const m = message as { op?: string; file?: string };
+    if (m.op === 'open' && m.file) appendFileSync(env.HELD_MARK, `opened:${basename(m.file, '.tsx')}\n`);
+    return send(message);
+  };
+  return child;
+}) as typeof Bun.spawn;
 
 /** One turn on one canvas: the tool handlers its model is given, over a document of its own. */
 function turn(canvasId: string, author: string | null, guest: boolean) {
@@ -94,8 +107,8 @@ const fileOf = (canvasId: string, module: string) => `src/canvas-${canvasId}/com
 const out: Record<string, unknown> = {};
 
 if (env.HELD_PHASE === 'held') {
-  // The control: a canvas only a member has written on. Its command is imported and run, so
-  // the marker file is shown to see an import when there is one.
+  // The control: a canvas only a member has written on. Its command is run in a command
+  // process, so the marker file is shown to see one when there is one.
   const control = memberTurn(env.HELD_MEMBER_CANVAS);
   out.memberWrite = await control.call('write_component', { module: 'ByMember', source: source('ByMember') });
   out.memberCall = await control.placeAndCall('ByMember');
@@ -145,7 +158,7 @@ if (env.HELD_PHASE === 'held') {
 
   // Voice. The worker writes a component with a guest in its room (its own door, its own
   // headers); the worker's door then refuses it a command call, and a turn that calls the
-  // module, a member's included, does not import it.
+  // module, a member's included, does not run it.
   const wrote = await voice(env.HELD_VOICE_CANVAS, 'PUT', '/api/components/ByVoice', { source: source('VoiceByVoice') });
   out.voiceWriteStatus = wrote.status;
   const called = await voice(env.HELD_VOICE_CANVAS, 'POST', '/api/components/call', { id: 'shape:any', command: 'bump', args: {} });
