@@ -39,6 +39,22 @@ describe('the command process', () => {
     expect(seen[0]!.command).toContain('--no-env-file');
   });
 
+  test('that ends on its own (a crash, a kill from outside) fails the call that waits on it, and the next call is unaffected', async () => {
+    let child: ReturnType<typeof Bun.spawn> | undefined;
+    Bun.spawn = ((command: string[], options: Record<string, unknown>) => {
+      child = realSpawn(command, options as never);
+      return child;
+    }) as typeof Bun.spawn;
+    const remote = await openRemoteCommands(file, 'cv', roots);
+    Bun.spawn = realSpawn;
+    child!.kill('SIGKILL');
+    await expect(remote.check('anything', {})).rejects.toThrow(/ended unexpectedly|stopped/);
+    remote.dispose();
+    const next = await openRemoteCommands(file, 'cv', roots);
+    next.dispose();
+    expect(next.list.names).toEqual([]);
+  });
+
   test('is stopped when the call ends, and a call on a stopped process fails at once', async () => {
     const remote = await openRemoteCommands(file, 'cv', roots);
     remote.dispose();

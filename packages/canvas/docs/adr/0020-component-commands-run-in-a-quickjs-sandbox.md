@@ -38,7 +38,7 @@ no way out, inside a process the bridge starts for the call and stops.
   built-in operation that never returns to the interpreter is not stopped by it (a search with a
   10,000-character needle through a million characters ran for 5 seconds before this, and a larger one
   would run for hours); and a source built to overflow the parser's stack ended the process that
-  parsed it with SIGILL or SIGTRAP at under the source cap. A thread shares the bridge's memory and
+  parsed it with SIGILL or SIGTRAP, under the source cap, on macOS. A thread shares the bridge's memory and
   its fate; a process that hangs or crashes is a failed call.
 - **Bundled first** (`server/command-bundle.ts`, `Bun.build`, in that process). The component file
   and the files it imports become one script. `zod` is bundled from this package's install. React,
@@ -92,8 +92,9 @@ no way out, inside a process the bridge starts for the call and stops.
   operation holds it past that.
 - **Source size.** A Component source over 256 KB is refused by `write_component`, `edit_component`
   and every other door (`componentStore.write` at the edge, `writeComponent` in the container), and by
-  the bundler for a file already on disk. The cap is not what keeps the bridge up (a 252 KB source of
-  nested types still crashes the parser, and the process absorbs it); it keeps a source that size out
+  the bundler for a file already on disk. The cap is not what keeps the bridge up (on macOS a 252 KB source
+  of nested types still ended the parsing process with SIGILL, and the process absorbs it; on the
+  Linux CI runner the same source loads, so how deep it takes depends on the stack); it keeps a source that size out
   of the store.
 - **The reducer is run against the data it was given.** The sandbox answers later than an in-process
   reducer did, so `callComponentOp` (now async) compares the instance's data after the run with what

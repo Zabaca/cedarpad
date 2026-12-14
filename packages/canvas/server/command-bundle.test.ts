@@ -210,13 +210,23 @@ describe('a source built to hurt the parser', () => {
     await expect(build(file)).rejects.toThrow(/larger than a component may be/);
   });
 
-  // Under the source cap, and still enough to end the process that parses it with SIGILL: the
-  // cap is not what keeps the bridge up, the process is.
-  test('types nested tens of thousands deep end the command process; the bridge carries on', async () => {
-    const depth = 36_000;
+  // Under the source cap, deep enough to end the process that parses it with SIGILL or SIGTRAP on
+  // the machines this was written on (reproduced with 36,000 nested types, 252 KB). How deep it
+  // takes depends on the operating system's stack, so the test asks only what must hold anywhere:
+  // the call ends (an error, or a normal load), and the bridge carries on with the next one. The
+  // process ending on its own is tested with a process killed from outside in command-runner.test.ts.
+  test('types nested as deep as the cap allows end the call or load, and the bridge carries on', async () => {
+    const depth = 37_000;
     const file = entry(`type T = ${'Array<'.repeat(depth)}number${'>'.repeat(depth)};\nexport const commands = {};`);
     expect(Buffer.byteLength(readFileSync(file, 'utf8'))).toBeLessThan(COMPONENT_SOURCE_MAX_BYTES);
-    await expect(openRemoteCommands(file, 'cv', roots())).rejects.toThrow(/ended unexpectedly/);
+    const outcome = await openRemoteCommands(file, 'cv', roots()).then(
+      (remote) => {
+        remote.dispose();
+        return 'loaded';
+      },
+      (error: Error) => error.message,
+    );
+    expect(outcome === 'loaded' || /ended unexpectedly|cannot be bundled|past its deadline/.test(outcome)).toBe(true);
     // This process is still here, and the next call works.
     const ok = await openRemoteCommands(entry('export const commands = {};'), 'cv', roots());
     ok.dispose();
