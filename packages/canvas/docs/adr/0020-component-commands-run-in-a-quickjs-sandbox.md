@@ -33,9 +33,9 @@ no way out, inside a process the bridge starts for the call and stops.
   request and the bridge never trusts its reply. The bridge's event loop is never held, since every
   wait is a promise. The process is stopped from outside, with SIGKILL, when the call is over, when
   it has not got to opening the sandbox within 10 seconds of the call asking (the wait for a slot
-  and the bundle), when the file's top level, a check or a run is more than 750 ms past the
+  and the bundle and the engine's WebAssembly module), when the file's top level, a check or a run is more than 750 ms past the
   sandbox's own deadline (which runs from the moment the process says it is opening the sandbox,
-  which it may say once, while it opens: a second time, or in answer to anything else, ends it),
+  which it says once, after the module is up and before the component's code is touched: a second time, or in answer to anything else, ends it),
   with the whole call never longer than the 10 seconds plus the deadline plus the 750 ms, and when
   it ends on its own. A process that ends with an error without being stopped has the first 2,000
   characters of its standard error written to the bridge's log, so a failed start (a `setpriv`
@@ -127,7 +127,11 @@ no way out, inside a process the bridge starts for the call and stops.
   zod, a thrown value is reduced to its message inside the sandbox, and a result over 8 MB of JSON, or
   data that large going in, is refused.
 - **A fresh WebAssembly module, runtime and context for every call**, in a fresh process. Nothing a
-  command did (a changed prototype, a global, a heap grown to its limit) is there for the next.
+  command did (a changed prototype, a global, a heap grown to its limit) is there for the next. A
+  fault of the engine itself before a line of the component is read (the module will not
+  instantiate, a runtime or a context cannot be made; seen once on CI as "access to a null
+  reference" out of a fresh module's first context) is tried once more with a new module, and its
+  second occurrence is the answer; a fault after the component was read is never retried.
 - **Three limits inside the sandbox, and one outside.** The module's WebAssembly memory has a maximum
   of 64 MB, which is the limit that binds: QuickJS's own `setMemoryLimit` is also set, but this build has
   no `malloc_usable_size`, so it counts a few bytes per allocation and only stops a single allocation

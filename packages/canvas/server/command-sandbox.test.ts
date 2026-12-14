@@ -10,8 +10,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { createStore } from '../src/store.ts';
-import { callComponent, loadCommands } from './component-commands.ts';
+import { EXPORTS_GLOBAL } from './command-bundle.ts';
 import { RUNNER_LIMITS, SANDBOX_LIMITS } from './command-limits.ts';
+import { newEngineModule, openCommandSandbox } from './command-sandbox.ts';
+import { callComponent, loadCommands } from './component-commands.ts';
 import { componentTierDirs } from './components.ts';
 
 const dir = mkdtempSync(join(tmpdir(), 'cedarpad-hostile-'));
@@ -352,6 +354,83 @@ describe('what a command can do to its own sandbox, and to the next call', () =>
     const shape = store.getState().shapes[0]!;
     const columns = (shape.type === 'component' ? shape.data.columns : []) as Array<{ id: string; cards: Array<{ title: string }> }>;
     expect(columns.find((c) => c.id === 'todo')?.cards.map((c) => c.title)).toEqual(['still fine']);
+  });
+});
+
+// The bridge starts its clock over the sandbox when the process says it is opening it, and stops the
+// process a grace after the deadline. That has to be after the engine's module is up: on a busy
+// machine compiling it took longer than the deadline plus the grace (CI, 2026-12-14), and a call
+// was stopped before a line of the component had run.
+describe("when the sandbox's clock starts", () => {
+  const bundle = `globalThis.${EXPORTS_GLOBAL} = { commands: {} };`;
+
+  test('the module is reported up once, and the deadline runs from after it', async () => {
+    let said = 0;
+    const box = await openCommandSandbox(bundle, {
+      limits: { deadlineMs: 100 },
+      moduleReady: () => {
+        said++;
+        // A module that was slow to come up: three deadlines pass here, none of them the component's.
+        const until = Date.now() + 300;
+        while (Date.now() < until);
+      },
+    });
+    expect(said).toBe(1);
+    expect(box.list()).toEqual({ names: [], problems: [] });
+    box.dispose();
+  });
+
+  test('a file that never returns is still stopped at the deadline counted from there', async () => {
+    const started = performance.now();
+    await expect(openCommandSandbox('for (;;) {}', { limits: { deadlineMs: 100 }, moduleReady: () => {} })).rejects.toThrow(/interrupted/);
+    expect(performance.now() - started).toBeLessThan(2000);
+  });
+});
+
+// CI, 2026-12-14: a fresh module's first context failed once with "access to a null reference",
+// at 64 ms, on an idle runner, and the same call passed on the rerun. Before the component's code
+// is read the engine's fault is tried once more; after it, nothing is.
+describe('a fault of the engine before the component is read', () => {
+  const bundle = `globalThis.${EXPORTS_GLOBAL} = { commands: {} };`;
+  const fault = () => new WebAssembly.RuntimeError('access to a null reference (evaluating \'this.ffi.QTS_NewContext(this.rt.value, intrinsics)\')');
+  /** A module the engine made, whose first `newRuntime` or context fails like the one on CI. */
+  const faultyModule = async (bytes: number, where: 'module' | 'runtime') => {
+    if (where === 'module') throw fault();
+    const real = await newEngineModule(bytes);
+    return Object.assign(Object.create(real), {
+      newRuntime: () => {
+        throw fault();
+      },
+    }) as typeof real;
+  };
+
+  for (const where of ['module', 'runtime'] as const) {
+    test(`a fault making the ${where} is tried once more, and the call opens`, async () => {
+      let made = 0;
+      let said = 0;
+      const box = await openCommandSandbox(bundle, {
+        moduleReady: () => said++,
+        newModule: (bytes) => (made++ === 0 ? faultyModule(bytes, where) : newEngineModule(bytes)),
+      });
+      expect(made).toBe(2);
+      expect(said).toBe(1);
+      expect(box.list()).toEqual({ names: [], problems: [] });
+      box.dispose();
+    });
+  }
+
+  test('two faults in a row are the answer, as an error with the engine\'s message', async () => {
+    let made = 0;
+    await expect(openCommandSandbox(bundle, { newModule: (bytes) => (made++, faultyModule(bytes, 'module')) })).rejects.toThrow(/null reference/);
+    expect(made).toBe(2);
+  });
+
+  test('a component that throws, or never returns, is not tried again', async () => {
+    let made = 0;
+    const counted = (bytes: number) => (made++, newEngineModule(bytes));
+    await expect(openCommandSandbox('throw new Error("top level")', { newModule: counted })).rejects.toThrow(/top level/);
+    await expect(openCommandSandbox('for (;;) {}', { limits: { deadlineMs: 100 }, newModule: counted })).rejects.toThrow(/interrupted/);
+    expect(made).toBe(2);
   });
 });
 
