@@ -41,8 +41,10 @@ A platform component whose `data` gets edited (a board, list, tracker) exports
 The agent runs them with `call_component`, which reads the instance's LIVE data, so
 concurrent edits survive; the UI calls the same `run` and passes the result to `setData`.
 `Kanban.tsx` is the pilot. Loading goes through `server/component-commands.ts`, which
-imports the file under Bun on the server, so no top-level `window`/`document` in a file
-with commands. Unit-test every reducer in a plain `.test.ts` (`Kanban.test.ts`). The
+bundles the file (`server/command-bundle.ts`) and runs it in a QuickJS sandbox with no host
+functions (`server/command-sandbox.ts`, ADR-0020), so a file with commands has no top-level
+`window`/`document`/`process`/`Bun`/`require`, imports only `zod` and other components, and
+treats every other package as an empty stand-in. Unit-test every reducer in a plain `.test.ts` (`Kanban.test.ts`). The
 authoring rules the chat agent follows are in
 `platform-skills/skills/component-authoring/SKILL.md`.
 

@@ -7,7 +7,6 @@ import { SHAPE_SIZE_DEFAULTS } from './shapes';
 import type { CanvasStore } from './store';
 import { normalizeShape } from './normalize';
 import { shapesOnPage } from './current-page';
-import type { ZodTypeAny } from 'zod';
 
 export interface OpResult {
   text: string;
@@ -421,9 +420,15 @@ export function setComponentDataOp(store: CanvasStore, id: string, data: Record<
 }
 
 /** One named edit a component declares in its `commands` export: a zod schema for the
- * arguments and a pure reducer from the current data to the next. */
+ * arguments and a pure reducer from the current data to the next. `args` is only what the op
+ * asks of the schema (`safeParse`), so a zod schema fits and so does the server's stand-in for
+ * one that lives in the command sandbox (`server/component-commands.ts`). */
 export interface ComponentCommand {
-  args: ZodTypeAny;
+  args: {
+    safeParse(
+      value: unknown,
+    ): { success: true; data: unknown } | { success: false; error: { issues: ReadonlyArray<{ path: ReadonlyArray<string | number>; message: string }> } };
+  };
   run: (data: Record<string, unknown>, args: never) => Record<string, unknown>;
 }
 export type ComponentCommands = Record<string, ComponentCommand>;

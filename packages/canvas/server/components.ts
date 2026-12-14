@@ -54,6 +54,9 @@ function ownDir(canvasId: string = DEFAULT_CANVAS_ID): string {
 /** The same directory, for the one caller outside this module that must tell an own-tier file
  *  from a shared or platform one by its path (`component-commands.ts`). */
 export const ownComponentDir = ownDir;
+/** The three folders a canvas's component source lives in (own, shared, platform): what the
+ *  command bundler (`command-bundle.ts`) lets one component import from another. */
+export const componentTierDirs = (canvasId: string): string[] => [ownDir(canvasId), SHARED_DIR, BASE_DIR];
 
 function fileIn(dir: string, module: string): string {
   if (!NAME.test(module)) throw new Error(`invalid component name "${module}" — use letters/digits/_/- and no extension`);
@@ -352,7 +355,7 @@ export async function readComponent(
 
 /**
  * The file a canvas resolves `module` to — the same walk `readComponent` does, materializing
- * a Record-only tier onto disk on the way — as a PATH, for callers that import the module
+ * a Record-only tier onto disk on the way — as a PATH, for callers that bundle the module
  * rather than read it (`call_component` loads its `commands` export).
  */
 export async function resolveComponentFile(

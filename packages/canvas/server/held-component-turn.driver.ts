@@ -1,15 +1,17 @@
 // Run by server/held-component-turn.test.ts as a process of its own, with a Record store in
 // front of it. It is the container's half of a turn, with nothing stood in for: the real tool
 // handlers a chat turn's model is given, the real bridge door the voice worker calls, the real
-// platform RPC client, and the real `import()` that `call_component` ends in.
+// platform RPC client, and the real bundler and sandbox that `call_component` ends in.
 //
 // A process of its own because the container's door to the store is resolved once, from the
 // environment, when `server/components.ts` loads: the unit suite's own process has none.
 //
-// It prints one JSON object: what each step answered. The test reads that, and a file every
-// module under test appends its name to if its top level ever runs.
+// It prints one JSON object: what each step answered. The test reads that, and a file this process
+// appends to whenever the command bundler is run on a module under test. Commands run in a
+// sandbox that can write no file (ADR-0020), so "was it ever loaded" is read from the bundler: a
+// module that was never bundled never ran.
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 
 import { z } from 'zod';
 
@@ -33,22 +35,27 @@ const env = Env.parse(process.env);
 type Answer = { text: string; isError: boolean };
 type Def = { name: string; handler: (args: never, extra: never) => Promise<{ content: Array<{ text?: string }>; isError?: boolean }> };
 
-/** A module whose top level leaves a line in the marker file when it is imported, and whose
- *  one command leaves another when it is run. */
-const source = (name: string) => `import { appendFileSync } from 'node:fs';
-import { z } from 'zod';
-appendFileSync(process.env.HELD_MARK, 'imported:${name}\\n');
+/** A module carrying its own name as a marker string, with one command. When the command
+ *  bundler is run on it, the marker is in the bundle and a line is left in the marker file. */
+const source = (name: string) => `import { z } from 'zod';
+export const marker = 'bundled-marker:${name}';
 export const commands = {
   bump: {
     args: z.object({}),
-    run: (data) => {
-      appendFileSync(process.env.HELD_MARK, 'ran:${name}\\n');
-      return { ...data, n: 1 };
-    },
+    run: (data) => ({ ...data, n: 1 }),
   },
 };
 export default function ${name}() { return null; }
 `;
+
+const realBuild = Bun.build;
+Bun.build = (async (options: Parameters<typeof Bun.build>[0]) => {
+  const result = await realBuild(options);
+  for (const output of result.outputs) {
+    for (const m of (await output.text()).matchAll(/bundled-marker:(\w+)/g)) appendFileSync(process.env.HELD_MARK as string, `bundled:${m[1]}\n`);
+  }
+  return result;
+}) as typeof Bun.build;
 
 /** One turn on one canvas: the tool handlers its model is given, over a document of its own. */
 function turn(canvasId: string, author: string | null, guest: boolean) {
@@ -94,8 +101,8 @@ const fileOf = (canvasId: string, module: string) => `src/canvas-${canvasId}/com
 const out: Record<string, unknown> = {};
 
 if (env.HELD_PHASE === 'held') {
-  // The control: a canvas only a member has written on. Its command is imported and run, so
-  // the marker file is shown to see an import when there is one.
+  // The control: a canvas only a member has written on. Its command is bundled and run, so
+  // the marker file is shown to see a bundle when there is one.
   const control = memberTurn(env.HELD_MEMBER_CANVAS);
   out.memberWrite = await control.call('write_component', { module: 'ByMember', source: source('ByMember') });
   out.memberCall = await control.placeAndCall('ByMember');

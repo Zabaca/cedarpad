@@ -684,6 +684,24 @@ The round-trip:
   _Avoid_: calling it a "sandbox" for the held-Component hold (that is a different, older
   mechanism) or expecting a card to read the page (`window.parent.document`, cookies and
   `localStorage` are the frame's own and empty).
+- **Command** (a Component's `commands` export): a named, zod-typed pure reducer
+  `{ args, run(data, args) => nextData }` that the card's buttons and the agent's `call_component`
+  both run, against the instance's data as it is now. Run on the SERVER in a **command
+  sandbox** (ADR-0020), never in the bridge's own process: `server/command-bundle.ts` bundles the
+  component file with `Bun.build` (React, the DOM libraries and every other package a card
+  imports are inert stand-ins, `zod` and the canvas's own, the shared and the platform component
+  files are real, and a path outside those tiers is refused at the bundler, so an `import` is
+  not a way to read the server's files; the bundle is cached by the content of every file it
+  read), and `server/command-sandbox.ts` runs the bundle in a fresh QuickJS context compiled to
+  WebAssembly with no host function at all (no `fetch`, file system, `process`, `Bun`,
+  `require` or timer; `console` discards and `crypto.randomUUID` is made from `Math.random`),
+  a 64 MB memory cap on the module, a stack limit and a one-second deadline. Only JSON text
+  crosses in and out, and the reply is validated. A fresh module per call, so nothing a command
+  left is there for the next. _Avoid_: expecting a command to touch `window`, `document`,
+  `process`, `Bun`, the network or any import but zod and components, at the top level of the
+  file or inside `run`; "sandbox" for the held-Component hold or the Component frame (the
+  frame is where the CARD runs, in a browser; the command sandbox is where `run` runs, on the
+  server).
 - **Module allowlist** (`shared/component-module-paths.ts`), the one list of what a frame's
   `import` is answered: the canvas's own folder, the shared library named for it, the
   platform tier, vite's pre-bundled dependencies and a few core files. The frame's imports
@@ -899,8 +917,10 @@ and reconnect/resume are the sync protocol's job now, not ours. What remains our
   module fetcher reads, so the PAGE shows the placeholder card and the frame is never given the
   stand-in) and the member sees a placeholder that says who wrote it, with one button. The edge asks the store AFTER the container has answered, because a
   write reaches the store before the container's disk. The server keeps out of it too:
-  `call_component` imports nothing from a canvas's own library while that library holds one
-  (`server/component-commands.ts`), and a held Component cannot be promoted. Guests are served
+  `call_component` bundles and runs nothing from a canvas's own library while that library
+  holds one (`server/component-commands.ts`; the command sandbox, ADR-0020, is what keeps an
+  approved Component's commands from the bridge, the hold is what keeps an unapproved one from
+  running at all), and a held Component cannot be promoted. Guests are served
   the real module, so the people a link invited still see what they built, with a session that
   reaches that canvas only. The hold lifts in two ways: a member approves it
   (`POST /api/components/:module/approve`, members only, same-site JSON only, no agent tool

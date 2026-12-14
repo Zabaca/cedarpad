@@ -1,46 +1,65 @@
 // Loads a component's `commands` export for `call_component`. A component declares its edits
 // as named zod-typed pure reducers in its own .tsx (next to the default export), and the
-// server imports that same file to run them — one set of rules for the UI and the agent.
+// server runs that same file's reducers: one set of rules for the UI and the agent.
 //
-// The import is the resolved file at `?v=<hash of its source>`: Bun caches a module per
-// specifier, so the query string is what makes an edited component's new commands visible
-// without a restart, and an unchanged one is not re-evaluated. A content hash rather than the
-// instance `rev`, because revs are per canvas and a shared module is one file — two canvases
-// can reach the same rev with different sources. Only the component itself is reloaded; a
-// sibling it imports stays whatever Bun first loaded.
+// They run in a QuickJS sandbox, never in this process (ADR-0020). The file is bundled with its
+// imports (`command-bundle.ts`, cached by content: an edited component or sibling is a new
+// bundle, an unchanged one is not rebuilt) and the bundle is loaded into a sandbox that has no
+// host functions (`command-sandbox.ts`). The sandbox is opened per call and closed after it, so
+// `loadCommands` hands back the commands together with the one thing that closes them.
 
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { z } from 'zod';
+import { existsSync, realpathSync } from 'node:fs';
 
 import { describeOutsideAuthor } from '../shared/guest-author.ts';
 import { type ComponentCommands, type OpResult, callComponentOp } from '../src/canvas-ops.ts';
 import type { CanvasStore } from '../src/store.ts';
-import { type ComponentInfo, listComponentDetails, ownComponentDir, resolveComponentFile } from './components.ts';
+import { bundleCommands } from './command-bundle.ts';
+import { type CommandSandbox, openCommandSandbox } from './command-sandbox.ts';
+import { type ComponentInfo, componentTierDirs, listComponentDetails, ownComponentDir, resolveComponentFile } from './components.ts';
 
-const CommandsExport = z.record(
-  z.object({
-    // Duck-typed rather than `instanceof z.ZodType`: a component on a different zod entry
-    // (`zod/v4`) is still a schema, and `safeParse` is all the op calls.
-    args: z.custom<z.ZodTypeAny>((v) => typeof (v as { safeParse?: unknown } | null)?.safeParse === 'function', 'must be a zod schema'),
-    run: z.custom<ComponentCommands[string]['run']>((v) => typeof v === 'function', 'must be a function'),
-  }),
-);
+/** A component's commands, ready to run, and the closing of the sandbox they run in. */
+export interface LoadedCommands {
+  commands: ComponentCommands;
+  dispose(): void;
+}
+
+/** The sandbox's commands as the op's own `ComponentCommands`: each `args.safeParse` and `run`
+ *  is a call into the sandbox, which takes and answers JSON. */
+function commandsOf(box: CommandSandbox, names: string[]): ComponentCommands {
+  return Object.fromEntries(
+    names.map((name) => [
+      name,
+      {
+        // A schema that throws, or runs out of time, refuses the arguments with its message.
+        args: {
+          safeParse: (value: unknown) => {
+            try {
+              return box.check(name, value);
+            } catch (e) {
+              return { success: false as const, error: { issues: [{ path: [], message: (e as Error).message }] } };
+            }
+          },
+        },
+        run: (data: Record<string, unknown>, args: never) => box.run(name, data, args) as Record<string, unknown>,
+      },
+    ]),
+  );
+}
 
 /** The component's commands, `{}` when it declares none. Throws a readable Error when the
- * module cannot be imported on the server or its `commands` export is the wrong shape. */
+ *  module cannot be bundled or loaded in the sandbox or its `commands` export is the wrong shape. */
 export async function loadCommands(
   module: string,
   canvasId: string,
   resolve: (module: string, canvasId: string) => Promise<string> = resolveComponentFile,
   library: (canvasId: string) => Promise<ComponentInfo[]> = listComponentDetails,
-): Promise<ComponentCommands> {
-  // The realpath, because Bun resolves a symlinked path with a query to "Cannot find module".
+): Promise<LoadedCommands> {
   const path = realpathSync(await resolve(module, canvasId));
-  // Importing a module runs it, in THIS process, and takes the siblings it imports with it.
-  // So nothing in a canvas's own library is imported while that library holds a Component a
-  // member has not approved (shared/guest-author.ts): the canvas is one directory, and a
-  // module a member wrote can import one a guest has since rewritten. Asked last, right
-  // before the import, and of the store, which a held write reaches before the file does.
+  // The sandbox keeps a Component's code from the bridge, but a held Component is still not run
+  // for anyone until a member approves it (ADR-0015, until the hold is removed): the canvas is
+  // one directory, and a module a member wrote can import one a guest has since rewritten. Asked
+  // last, right before the bundle is built, and of the store, which a held write reaches before
+  // the file does.
   const own = ownComponentDir(canvasId);
   if (existsSync(own) && path.startsWith(`${realpathSync(own)}/`)) {
     const held = (await library(canvasId)).find((c) => c.tier === 'own' && c.heldBy);
@@ -50,21 +69,30 @@ export async function loadCommands(
       );
     }
   }
-  let mod: Record<string, unknown>;
-  try {
-    mod = await import(`${path}?v=${Bun.hash(readFileSync(path)).toString(36)}`);
-  } catch (e) {
-    throw new Error(
-      `could not load <${module}> on the server to run its commands: ${(e as Error).message}. A component with commands must not touch window/document at the top level of its file.`,
+  const cannot = (why: string): Error =>
+    new Error(
+      `could not load <${module}> to run its commands: ${why}. Commands run in a sandbox with no window, document, process, Bun, require or network, so a file with commands must not touch any of them at the top level, and may import only components of its own canvas, the shared library, the platform library and zod.`,
     );
+  let box: CommandSandbox;
+  try {
+    box = await openCommandSandbox(await bundleCommands({ file: path, canvasId, roots: componentTierDirs(canvasId) }));
+  } catch (e) {
+    throw cannot((e as Error).message);
   }
-  if (mod.commands === undefined) return {};
-  const parsed = CommandsExport.safeParse(mod.commands);
-  if (!parsed.success) {
-    const issues = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
-    throw new Error(`<${module}> exports \`commands\` in the wrong shape (want { name: { args: zod schema, run: (data, args) => data } }): ${issues}`);
+  try {
+    const { names, problems } = box.list();
+    if (problems.length) {
+      throw new Error(`<${module}> exports \`commands\` in the wrong shape (want { name: { args: zod schema, run: (data, args) => data } }): ${problems.join('; ')}`);
+    }
+    if (!names.length) {
+      box.dispose();
+      return { commands: {}, dispose: () => {} };
+    }
+    return { commands: commandsOf(box, names), dispose: () => box.dispose() };
+  } catch (e) {
+    box.dispose();
+    throw e;
   }
-  return parsed.data;
 }
 
 /** `call_component`: load the instance's module's commands, then run one against the
@@ -75,9 +103,14 @@ export async function callComponent(
   id: string,
   command: string,
   args: unknown,
-  load: (module: string, canvasId: string) => Promise<ComponentCommands> = loadCommands,
+  load: (module: string, canvasId: string) => Promise<LoadedCommands> = loadCommands,
 ): Promise<OpResult> {
   const shape = store.getState().shapes.find((s) => s.id === id);
   if (!shape || shape.type !== 'component') return callComponentOp(store, id, {}, command, args);
-  return callComponentOp(store, id, await load(shape.module, canvasId), command, args);
+  const loaded = await load(shape.module, canvasId);
+  try {
+    return callComponentOp(store, id, loaded.commands, command, args);
+  } finally {
+    loaded.dispose();
+  }
 }
