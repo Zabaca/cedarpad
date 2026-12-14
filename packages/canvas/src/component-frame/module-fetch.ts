@@ -60,6 +60,12 @@ const tooMany: ModuleAnswer = { status: 429, body: '' };
  *  session of edits and no room for a loop. */
 export const MAX_VARIANTS_PER_PATH = 200;
 
+/** The rate at which a page may fetch spellings it has not fetched before, over all paths: a
+ *  burst for a board full of cards loading at once (each with its entry nonce and a retry or two),
+ *  then a steady rate that is an edit's worth of fresh revisions and not a loop's. */
+export const NEW_SPELLINGS_BURST = 300;
+export const NEW_SPELLINGS_PER_SECOND = 40;
+
 /** The query keys the loader and vite use on a module request, and what a value may look like.
  *  Anything else is a way to ask the shared dev server for something new under the same path. */
 const QUERY_KEYS = ['c', 'import', 'n', 'r', 't', 'v'] as const;
@@ -98,6 +104,15 @@ export function createModuleFetcher(deps: ModuleFetcherDeps): (url: string) => P
   const reuse = new Map<string, Promise<ModuleAnswer>>();
   const now = deps.now ?? (() => Date.now());
   const variants = new Map<string, Map<string, number>>();
+  // A token bucket for spellings not seen before (`NEW_SPELLINGS_BURST`, refilled at
+  // `NEW_SPELLINGS_PER_SECOND`), shared by every card of the page.
+  let fresh = { tokens: NEW_SPELLINGS_BURST, at: now() };
+  const takeFresh = (t: number): boolean => {
+    fresh = { tokens: Math.min(NEW_SPELLINGS_BURST, fresh.tokens + ((t - fresh.at) / 1000) * NEW_SPELLINGS_PER_SECOND), at: t };
+    if (fresh.tokens < 1) return false;
+    fresh.tokens -= 1;
+    return true;
+  };
 
   async function load(path: string, tier: ModuleTier, isEntry: boolean): Promise<ModuleAnswer> {
     // The entry URL of a load carries its own nonce and the frame's loader walks the tiers and
@@ -145,7 +160,12 @@ export function createModuleFetcher(deps: ModuleFetcherDeps): (url: string) => P
     const t = now();
     const spellings = variants.get(url.pathname) ?? new Map<string, number>();
     for (const [spelling, at] of spellings) if (t - at >= COMPONENT_REUSE_MS) spellings.delete(spelling);
-    if (!spellings.has(key) && spellings.size >= MAX_VARIANTS_PER_PATH) return tooMany;
+    if (!spellings.has(key)) {
+      if (spellings.size >= MAX_VARIANTS_PER_PATH) return tooMany;
+      // The count barely binds once spellings age out, so a spelling not seen before also has its
+      // own, lower rate for the page: each one is a fresh compile on the shared dev server.
+      if (!takeFresh(t)) return tooMany;
+    }
     spellings.set(key, t);
     variants.set(url.pathname, spellings);
     const pending = load(key, tier, url.searchParams.has('n'));

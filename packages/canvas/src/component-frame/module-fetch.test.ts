@@ -4,7 +4,7 @@
 import { describe, expect, test } from 'bun:test';
 
 import { HELD_COMPONENT_HEADER } from '../../shared/component-module-paths';
-import { canonicalQuery, createModuleFetcher, heldInfoFromHeader, MAX_VARIANTS_PER_PATH } from './module-fetch';
+import { canonicalQuery, createModuleFetcher, heldInfoFromHeader, MAX_VARIANTS_PER_PATH, NEW_SPELLINGS_BURST, NEW_SPELLINGS_PER_SECOND } from './module-fetch';
 
 const ORIGIN = 'https://pad.example';
 const CV = 'cv_1';
@@ -201,9 +201,35 @@ describe('queries', () => {
       let refused = 0;
       for (let n = 0; n < MAX_VARIANTS_PER_PATH * 3; n++) if ((await t.fetcher(`${path}?r=${round}&n=${n}`)).status === 429) refused++;
       expect(refused).toBe(MAX_VARIANTS_PER_PATH * 2);
-      clock.now += 3_000;
+      clock.now += 5_000; // long enough for the page-wide rate for new spellings to refill what the round took
     }
     expect(t.seen).toHaveLength(MAX_VARIANTS_PER_PATH * 3);
+  });
+
+  test('a spelling not seen before is also held to a page-wide rate, across paths, and a repeat does not use it', async () => {
+    const clock = { now: 1_000_000 };
+    const t = setup(() => js(), clock);
+    const own = (name: string, n = 1) => `/src/canvas-${CV}/components/${name}.tsx?r=1&n=${n}`;
+    // A burst: a board of cards loading at once (one spelling each, so the per-path count is far off).
+    for (let i = 0; i < NEW_SPELLINGS_BURST; i++) expect((await t.fetcher(own(`C${i}`))).status).toBe(200);
+    expect((await t.fetcher(own('Over'))).status).toBe(429);
+    // A spelling already fetched is answered from the page's own reuse, not counted.
+    expect((await t.fetcher(own('C0'))).status).toBe(200);
+    expect(t.seen).toHaveLength(NEW_SPELLINGS_BURST);
+    // Then the steady rate: a second's worth, and not one more.
+    clock.now += 1_000;
+    let ok = 0;
+    for (let i = 0; i < NEW_SPELLINGS_PER_SECOND * 2; i++) if ((await t.fetcher(own(`D${i}`))).status === 200) ok++;
+    expect(ok).toBe(NEW_SPELLINGS_PER_SECOND);
+  });
+
+  test('an editing session (a fresh spelling each save) stays well under the rate for as long as it lasts', async () => {
+    const clock = { now: 1_000_000 };
+    const t = setup(() => js(), clock);
+    for (let i = 0; i < 2_000; i++) {
+      clock.now += 500; // two saves a second is far beyond a person
+      expect((await t.fetcher(`/src/canvas-${CV}/components/Card.tsx?r=${i}&n=1`)).status).toBe(200);
+    }
   });
 
   test('canonicalQuery on its own', () => {
