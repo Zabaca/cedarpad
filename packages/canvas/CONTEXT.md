@@ -653,8 +653,11 @@ The round-trip:
 
 ### Component frame
 
-- **Component frame**, the sandboxed `<iframe sandbox="allow-scripts allow-forms
-  allow-popups" srcdoc>` a Component renders in (ADR-0019, `src/component-frame/`).
+- **Component frame**, the sandboxed `<iframe sandbox="allow-scripts" srcdoc>` a Component
+  renders in (ADR-0019, `src/component-frame/`), under a Content-Security-Policy of
+  `default-src 'none'` (`FRAME_CSP`: no fetch, image, font, form or frame to any address; only
+  data and blob images, inline styles and scripts). So a card can send nothing out except
+  through the contract below.
   There is no `allow-same-origin`, so its origin is opaque: no cookies, no storage, no
   reach into the pad's DOM, and no session on any request it makes. Everything a card's code
   can ask of the app crosses one postMessage contract (`shared/component-frame-messages.ts`,

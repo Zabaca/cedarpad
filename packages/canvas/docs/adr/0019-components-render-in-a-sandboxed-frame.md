@@ -17,7 +17,7 @@ reach all of that once a member approved it, and the approval card could only sa
 
 ## Decision
 
-A Component renders in `<iframe sandbox="allow-scripts allow-forms" srcdoc>`
+A Component renders in `<iframe sandbox="allow-scripts" srcdoc>`
 (`src/component-frame/`). There is no `allow-same-origin`, so the frame's origin is opaque: no
 cookies, no storage, no way into the page's DOM, and any request the card makes carries no
 session. The page is the only thing between a card's code and the app, through three pieces:
@@ -57,6 +57,20 @@ session. The page is the only thing between a card's code and the app, through t
   and not under the app's registrable domain: its apex and every sibling host, a trailing-dot
   spelling included; `registrableDomain` in `frame-host.ts`, a short country-code list instead of
   the public suffix list, which errs toward refusing).
+- **The frame sends nothing out but through the contract** (`FRAME_CSP` in `srcdoc.ts`).
+  `default-src 'none'` closes `fetch`, XHR, WebSocket, beacons, images, fonts, media and frames
+  to any address; only inline script and style, `blob:` and `data:` images and `data:` fonts
+  are opened (and `'unsafe-eval'`, which vega's expression compiler needs: the policy is about
+  where bytes can go, not what runs). `form-action 'none'` and no `allow-forms` close form
+  submission, and DNS prefetch is switched off. What a card can no longer do: load an image,
+  font, stylesheet, script or iframe from a URL, call an API, or post a form. A card that
+  needs outside data is given it through its `data`. Of the platform cards only the HTML card
+  loses anything: a page pasted into it (a nested document, which inherits the policy) keeps its
+  inline script and style and loses its outside images, stylesheets and scripts. The GitHub repo,
+  markdown, chart and mermaid cards render as before (their links open through the page).
+  Not closed by any policy: navigating the
+  frame itself (`location = url`, which a sandbox allows; the page sees it afterwards) and
+  WebRTC.
 - **`/__recycle` is a POST from the app's own origin.** It destroys the workspace container, and
   a GET carries a SameSite=Lax cookie from anywhere. The edge answers 405 to any other method and
   403 when `Origin` is not the app's (a component frame's is `null`) or `Sec-Fetch-Site` is not

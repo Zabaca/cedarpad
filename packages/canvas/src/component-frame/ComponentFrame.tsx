@@ -1,6 +1,6 @@
 // A Component's card: the sandboxed frame it renders in, and the page's end of its protocol.
 //
-//   <iframe sandbox="allow-scripts allow-forms" srcdoc>
+//   <iframe sandbox="allow-scripts" srcdoc>
 //
 // There is no `allow-same-origin`, so the frame's origin is opaque: its code has no cookies, no
 // storage, no reach into this page and no session on any request it makes. The page is the only

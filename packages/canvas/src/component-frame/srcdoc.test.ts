@@ -3,15 +3,50 @@
 
 import { describe, expect, test } from 'bun:test';
 
-import { FRAME_RUNTIME_PATH, FRAME_SANDBOX, frameSrcdoc, inlineScript, THEME_TOKENS, themeCss } from './srcdoc';
+import { FRAME_CSP, FRAME_RUNTIME_PATH, FRAME_SANDBOX, frameSrcdoc, inlineScript, THEME_TOKENS, themeCss } from './srcdoc';
 
 describe('the sandbox', () => {
-  test('lets scripts and forms run, and never gives the frame the page\'s origin', () => {
-    expect(FRAME_SANDBOX.split(' ').sort()).toEqual(['allow-forms', 'allow-scripts']);
+  test('lets scripts run, and never gives the frame the page\'s origin', () => {
+    expect(FRAME_SANDBOX.split(' ')).toEqual(['allow-scripts']);
     // Each of these would hand a card something the whole design takes away.
-    for (const flag of ['allow-same-origin', 'allow-top-navigation', 'allow-modals', 'allow-downloads', 'allow-popups-to-escape-sandbox', 'allow-popups']) {
+    for (const flag of ['allow-same-origin', 'allow-top-navigation', 'allow-modals', 'allow-downloads', 'allow-popups-to-escape-sandbox', 'allow-popups', 'allow-forms']) {
       expect(FRAME_SANDBOX).not.toContain(flag);
     }
+  });
+});
+
+// A card holds its own data and the sources it was given; a request to an address of its own
+// choosing is how they would leave. The policy opens only what the frame itself needs.
+describe('the policy', () => {
+  const directives = Object.fromEntries(FRAME_CSP.split('; ').map((d) => [d.split(' ')[0], d.split(' ').slice(1)]));
+
+  test('denies everything by default, and forms and a rebased base', () => {
+    expect(directives['default-src']).toEqual(["'none'"]);
+    expect(directives['form-action']).toEqual(["'none'"]);
+    expect(directives['base-uri']).toEqual(["'none'"]);
+  });
+
+  test('opens only the sources the frame\'s own machinery needs, and none that names a host', () => {
+    expect(Object.keys(directives).sort()).toEqual(['base-uri', 'default-src', 'font-src', 'form-action', 'img-src', 'script-src', 'style-src']);
+    expect(directives['script-src']).toEqual(["'unsafe-inline'", "'unsafe-eval'", 'blob:']);
+    expect(directives['style-src']).toEqual(["'unsafe-inline'"]);
+    expect(directives['img-src']).toEqual(['data:', 'blob:']);
+    expect(directives['font-src']).toEqual(['data:']);
+    // No connect-src at all (so fetch, XHR, sockets and beacons fall to 'none'), and nothing anywhere
+    // that is a scheme or a host a card could send to.
+    expect(FRAME_CSP).not.toMatch(/connect-src|https?:|wss?:|\*/);
+  });
+
+  test('is the first thing the document parses, before any script, and DNS prefetch is off', () => {
+    const doc = frameSrcdoc({ esmsSource: '', theme: '' });
+    const meta = doc.indexOf('http-equiv="Content-Security-Policy"');
+    expect(meta).toBeGreaterThan(-1);
+    expect(meta).toBeLessThan(doc.indexOf('<script>'));
+    expect(meta).toBeLessThan(doc.indexOf('<style>'));
+    expect(doc).toContain(`content="${FRAME_CSP}"`);
+    expect(doc).toContain('http-equiv="x-dns-prefetch-control" content="off"');
+    // It names no quote that would end its own attribute.
+    expect(FRAME_CSP).not.toContain('"');
   });
 });
 
