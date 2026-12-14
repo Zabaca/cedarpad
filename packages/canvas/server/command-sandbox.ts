@@ -28,6 +28,7 @@ import {
   type QuickJSContext,
   type QuickJSHandle,
   type QuickJSRuntime,
+  type QuickJSWASMModule,
   shouldInterruptAfterDeadline,
 } from 'quickjs-emscripten-core';
 import { z } from 'zod';
@@ -159,12 +160,69 @@ export class SandboxError extends Error {}
  * Load `bundle` into a fresh sandbox. THROWS a `SandboxError` when the component's top level
  * throws (it touched `window`, `process`, anything the sandbox does not have), runs past the
  * deadline or runs out of memory; nothing is left open then.
+ *
+ * `moduleReady` is called once, when the WebAssembly module is compiled and instantiated and just
+ * before the deadline starts. Compiling the module is the engine's own work, not the component's,
+ * and on a busy machine it can take longer than the deadline, so the caller starts whatever clock
+ * it keeps over this call from here, not from before the call.
+ *
+ * A fault of the engine itself before a line of the component has been read (the module will not
+ * instantiate, a runtime or a context cannot be made: on CI, 2026-12-14, "access to a null
+ * reference" out of the first context of a fresh module) is tried once more with a new module,
+ * since nothing of the component, and nothing of the first module, is in play yet. The second
+ * fault, and anything the component does, is the answer.
  */
-export async function openCommandSandbox(bundle: string, limits: Partial<typeof SANDBOX_LIMITS> = {}): Promise<CommandSandbox> {
-  const lim = { ...SANDBOX_LIMITS, ...limits };
-  const pages = lim.memoryBytes / WASM_PAGE;
-  const module = await newQuickJSWASMModuleFromVariant(newVariant(variant, { wasmMemory: new WebAssembly.Memory({ initial: Math.min(INITIAL_PAGES, pages), maximum: pages }) }));
-  const runtime: QuickJSRuntime = module.newRuntime();
+export async function openCommandSandbox(
+  bundle: string,
+  options: { limits?: { [K in keyof typeof SANDBOX_LIMITS]?: number }; moduleReady?: () => void; newModule?: (memoryBytes: number) => Promise<QuickJSWASMModule> } = {},
+): Promise<CommandSandbox> {
+  const lim: { [K in keyof typeof SANDBOX_LIMITS]: number } = { ...SANDBOX_LIMITS, ...options.limits };
+  let told = false;
+  const moduleReady = (): void => {
+    if (told) return;
+    told = true;
+    options.moduleReady?.();
+  };
+  const newModule = options.newModule ?? newEngineModule;
+  try {
+    return await openOnce(bundle, lim, moduleReady, newModule);
+  } catch (e) {
+    if (!(e instanceof EngineFault)) throw e;
+    console.error(`[command-sandbox] the engine faulted before the component was read, trying once more: ${e.message}`);
+  }
+  try {
+    return await openOnce(bundle, lim, moduleReady, newModule);
+  } catch (e) {
+    throw e instanceof EngineFault ? new SandboxError(e.message) : e;
+  }
+}
+
+/** A fault of the engine, as opposed to the component: nothing of the component has run. */
+class EngineFault extends Error {}
+
+/** A new WebAssembly module of the engine, whose memory is at most `memoryBytes`. */
+export function newEngineModule(memoryBytes: number): Promise<QuickJSWASMModule> {
+  const pages = memoryBytes / WASM_PAGE;
+  return newQuickJSWASMModuleFromVariant(newVariant(variant, { wasmMemory: new WebAssembly.Memory({ initial: Math.min(INITIAL_PAGES, pages), maximum: pages }) }));
+}
+
+async function openOnce(
+  bundle: string,
+  lim: { [K in keyof typeof SANDBOX_LIMITS]: number },
+  moduleReady: () => void,
+  newModule: (memoryBytes: number) => Promise<QuickJSWASMModule>,
+): Promise<CommandSandbox> {
+  let module: QuickJSWASMModule;
+  let runtime: QuickJSRuntime;
+  try {
+    module = await newModule(lim.memoryBytes);
+    moduleReady();
+    runtime = module.newRuntime();
+  } catch (e) {
+    throw new EngineFault(`${(e as Error).name}: ${(e as Error).message}`.slice(0, 2000));
+  }
+  /** False until the component's code is first evaluated: what throws before is the engine's. */
+  let componentRead = false;
   let context: QuickJSContext | undefined;
   let drive: QuickJSHandle | undefined;
   // A dispose that throws means the module aborted; it is this call's own module, so it is
@@ -203,6 +261,7 @@ export async function openCommandSandbox(bundle: string, limits: Partial<typeof 
 
     const driver = ctx.unwrapResult(ctx.evalCode(DRIVE, 'sandbox-driver.js'));
     drive = driver;
+    componentRead = true;
     const loaded = ctx.evalCode(bundle, 'component.js');
     if (loaded.error) throw failure(loaded.error);
     loaded.value.dispose();
@@ -240,6 +299,7 @@ export async function openCommandSandbox(bundle: string, limits: Partial<typeof 
     };
   } catch (e) {
     dispose();
-    throw e;
+    if (componentRead) throw e;
+    throw new EngineFault(`${(e as Error).name}: ${(e as Error).message}`.slice(0, 2000));
   }
 }

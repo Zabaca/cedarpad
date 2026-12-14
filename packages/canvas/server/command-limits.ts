@@ -27,8 +27,9 @@ export const RUNNER_LIMITS = {
   /** How long a call waits for one of them. Counts against `openMs`: a call's time to be open
    *  is `openMs` from the moment it asked, the wait included. */
   queueMs: 5_000,
-  /** From the call asking to the process being about to open the sandbox: the wait for a slot
-   *  and the bundle (a cold build of a large component). The sandbox's own deadline runs from
+  /** From the call asking to the process being about to open the sandbox: the wait for a slot,
+   *  the bundle (a cold build of a large component) and the engine's WebAssembly module coming up
+   *  (the process says it is sandboxing once that is done). The sandbox's own deadline runs from
    *  there, so a file whose top level hangs is stopped at that deadline, not at this. */
   openMs: 10_000,
   /** How long past the sandbox's own deadline a call may take before the process is stopped. */

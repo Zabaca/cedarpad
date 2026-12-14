@@ -23,8 +23,10 @@ async function handle(request: CommandRequest): Promise<CommandReply> {
   if (request.op === 'open') {
     if (box) throw new Error('already open');
     const built = request.code === undefined ? await buildBundle({ file: request.file, roots: request.roots }) : undefined;
-    send({ id, sandboxing: true });
-    box = await openCommandSandbox(built?.code ?? (request.code as string));
+    // "sandboxing" is said once the engine's module is up, not before: the bridge's clock over the
+    // sandbox (its deadline and the grace) must not also pay for compiling WebAssembly, which a busy
+    // machine can take longer over than the whole deadline.
+    box = await openCommandSandbox(built?.code ?? (request.code as string), { moduleReady: () => send({ id, sandboxing: true }) });
     return { id, list: box.list(), ...(built ? { built } : {}) };
   }
   if (!box) throw new Error('not open');
