@@ -932,7 +932,7 @@ and reconnect/resume are the sync protocol's job now, not ours. What remains our
   not (it comes back the guest's, whoever asks). The check and the write are one step (the put is
   conditional on the version the check saw). The catalog says per entry whether a guest or a
   member wrote it (`writtenBy`). **For one release** an older container (one whose responses lack
-  `x-components-sandboxed`, whose pad has no frame) is still answered a stand-in for a guest's
+  `x-components-sandboxed`, whose pad has no frame) or an older pad (a tab left open from before the update: any request that is not the frame pad's `fetch()`, `Sec-Fetch-Dest: empty`) is still answered a stand-in for a guest's
   module (`worker/old-container-hold.ts`, no approval), until the release after ADR-0021's. **A conversation a guest has spoken in stays
   a guest's** (`ChatMeta.guest`): a member's send into it, a fork of it, or an agent's message to
   it starts a guest's turn, whose writes carry the guest's mark. A version from before authors

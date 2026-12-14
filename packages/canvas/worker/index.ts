@@ -24,8 +24,7 @@ import { handleShareAccept, readGuestSession } from './guest-session.ts';
 import { decideGuestGate } from './guest-gate.ts';
 import { guestCapabilities } from '../shared/guest-capabilities.ts';
 import { guestAuthor } from '../shared/guest-author.ts';
-import { COMPONENTS_SANDBOXED_HEADER } from '../shared/component-module-paths.ts';
-import { serveStandIn } from './old-container-hold.ts';
+import { runsGuestModuleInFrame, serveStandIn } from './old-container-hold.ts';
 import { d1RecordStore } from './record-store.ts';
 import { handleCanvasMutate, parseCanvasMutatePath } from './canvas-mutate-api.ts';
 import { handleCanvasSnapshot, parseCanvasSnapshotPath } from './canvas-snapshot-api.ts';
@@ -758,10 +757,14 @@ export default {
     }
 
     const res = await serveWorkspace(proxied, env, coords);
-    // The one-release bridge (worker/old-container-hold.ts): a container that does not say it runs
-    // a Component in the sandboxed frame is an image whose pad would import a guest's module into
-    // the member's own page, so the member is answered a stand-in in place of what it just served.
-    if (request.method === 'GET' && res.ok && !res.headers.has(COMPONENTS_SANDBOXED_HEADER)) {
+    // The one-release bridge (worker/old-container-hold.ts). The code that runs a Component is
+    // the page the member has open, and a tab left open from before an update keeps the old pad
+    // (it `import()`s a module into the member's own page) behind a container that already runs
+    // the frame. So the container's header is not enough: the member gets a guest's module only
+    // when the container says it runs the frame AND the request is the frame pad's `fetch()`
+    // (`Sec-Fetch-Dest: empty`, which page code cannot set). Anything else, a script load of the
+    // old pad or a request that says nothing (an old browser, curl), is answered the stand-in.
+    if (request.method === 'GET' && !runsGuestModuleInFrame(request.headers, res.headers)) {
       const standIn = await serveStandIn(() => d1RecordStore(createDbForWorker(env as unknown as Bindings)), workspaceId, url.pathname);
       if (standIn) {
         await res.body?.cancel().catch(() => {});

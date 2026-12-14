@@ -67,7 +67,8 @@ second mechanism for a display risk.
 - **A member's agent is told whose text it is.** The component catalog says, per own or shared
   entry, whether a guest or a member wrote it (`writtenBy`, the kind and never which guest);
   the in-canvas `list_components` marks a guest's, and the MCP door returns a guest's source
-  inside the `<canvas-content>` marker and says so. A nudge, not a boundary. A promote or adopt
+  inside the `<canvas-content>` marker and says so (judged by the own copy's author, else the
+  shared copy's, the order the bridge resolves in). A nudge, not a boundary. A promote or adopt
   refused by the guest rules is a 409 like a write and a restore.
 - **No migration.** The hold was derived from the current version's `updated_by` mark, with no
   column of its own, so there is no stored held state. On deploy, components that were held for
@@ -94,21 +95,34 @@ session. Its protection was the hold, and **only the server half of the hold is 
 what a guest writes. **The page half, the placeholder, was the edge's** (the stand-in an edge
 answered in place of the module). Removing it at the edge alone would put a v0.5.7 container
 behind an edge that serves a guest's module straight into a member's page. So for **one release**
-the edge keeps what an older image needs, and serves a guest's Component plainly only behind a
-container that says it runs the frame.
+the edge keeps what an older image needs, and serves a guest's Component plainly only when both
+the container and the request say the frame pad is asking.
 
-- **The container says so.** Every response of a current container's dev server carries
-  `x-components-sandboxed: 1` (`COMPONENTS_SANDBOXED_HEADER` in
-  `shared/component-module-paths.ts`, set in `vite.config.ts`). **Condition:** the edge answers a
-  member's successful GET of an own-tier Component module with the stand-in
-  (`worker/old-container-hold.ts`) when the container's answer lacks that header and the
-  Component's current version is by an outside author. A container with the header, a module that
-  is a member's, a data file, a shared or platform module and an error answer are passed through
-  untouched. The stand-in is the old one (it imports the old pad's own `src/held-component.tsx`
-  and carries none of the source). **There is no approval in the window**: the approve and
-  held-source routes are gone with the hold, so the placeholder stays until the container
-  updates, and the old card's buttons fail. A short window is the price of not running a guest's
-  code in a member's session.
+- **The container says so, and so does the request.** Every response of a current container's dev
+  server carries `x-components-sandboxed: 1` (`COMPONENTS_SANDBOXED_HEADER` in
+  `shared/component-module-paths.ts`, set in `vite.config.ts`). The container's header is not
+  enough on its own, because **the code that runs a Component is the page the member has open, not
+  the container**: a tab left open from before the update keeps the old pad (a background tab is
+  not reloaded by the dev server's client until it is shown, and a visible one has a second or so
+  of the same gap), and that pad `import()`s a guest's new module into the member's own page
+  while the updated container answers it. So the edge also judges the request. The frame pad
+  reads a module with `fetch()` (`src/component-frame/module-fetch.ts`), which a browser sends
+  with `Sec-Fetch-Dest: empty`; the old pad's `import()` is `script`; page code cannot set that
+  header. Nothing in the new pad loads an own-tier module as a script: the frame's inline boot
+  and es-module-shims scripts are inline, a component's own imports go through the same page
+  fetch, and blob URLs are made inside the frame and never reach the edge.
+  **Condition:** the edge answers a member's GET (any status) of an own-tier Component module with
+  the stand-in (`worker/old-container-hold.ts`) unless the container's answer carries that header
+  **and** the request's `Sec-Fetch-Dest` is `empty`, when the Component's current version is by
+  an outside author. A request with no `Sec-Fetch-Dest` (an old browser, curl) fails closed: it
+  gets the stand-in. A module that is a member's, a data file, a shared or platform module, and
+  any method but GET are passed through untouched. The stand-in is the old one (it imports the old
+  pad's own `src/held-component.tsx` and carries none of the source). In a tab left open behind an
+  updated container that file is gone, so the old pad's card shows a load error until the tab is
+  reloaded: nothing of the guest's code ran. **There is no approval in the window**: the
+  approve and held-source routes are gone with the hold, so the placeholder stays until the
+  container updates, and the old card's buttons fail. A short window is the price of not running
+  a guest's code in a member's session.
 - **`AGENT_CALL_HEADER`** (`x-canvas-agent`, `shared/bridge-wire.ts`). The edge's MCP door keeps
   stamping it on the bridge calls it makes for a member's outside agent
   (`agentCallHeaders`): an older container refuses such a caller a guest-written Component's
@@ -124,7 +138,9 @@ container that says it runs the frame.
 - **A restore keeps a guest's mark.** A version a guest wrote comes back as the guest's whoever
   asks, so a member's agent in an older container cannot make a guest's text a member's, and so
   servable plainly to an old pad, by restoring it. This stays after the window: bringing a text
-  back is not taking it over.
+  back is not taking it over. The shared library takes no guest's text at all, so a version a
+  guest wrote is not restored into it by anyone (the shared tier has no stand-in, and its
+  modules are imported by every canvas of the workspace); a member reads it and writes it.
 
 **Closed by:** delete `worker/old-container-hold.ts` and its test, its call in `worker/index.ts`,
 `COMPONENTS_SANDBOXED_HEADER` and its line in `vite.config.ts`, `AGENT_CALL_HEADER` and

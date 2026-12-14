@@ -134,8 +134,15 @@ export function componentStore(records: RecordStore): ComponentStore {
       // a version and undeletes the Record. It is attributed to whoever asked for the restore,
       // with one exception: a version a non-member wrote comes back as that non-member's,
       // whoever asked. Bringing a text back is not a member taking it over, so what a guest wrote
-      // is not made promotable, nor a member's, by a restore.
+      // is not made promotable, nor a member's, by a restore. The shared library takes no
+      // non-member's text at all (it is imported by canvases a guest was never invited to), so
+      // a version a guest wrote is not restored into it either; a member reads it and writes it.
       const updatedBy = isOutsideAuthor(prior.createdBy) ? prior.createdBy : userId;
+      if (key.canvasId === null && isOutsideAuthor(updatedBy)) {
+        throw new GuestWriteRefused(
+          `version ${version} of "${key.name}" was written by ${describeOutsideAuthor(updatedBy ?? '')}, and the shared library is imported by canvases a guest was never invited to, so it cannot be restored there. Read it and write what you want of it.`,
+        );
+      }
       return { rev: (await putChecked(records, key, userId, { source: prior.source, updatedBy })).rev };
     },
     promote: async ({ workspaceId, canvasId, name, userId }) => {

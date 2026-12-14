@@ -186,16 +186,75 @@ describe("a Component a guest wrote and a member's browser", () => {
     queryRows = [];
   });
 
-  test('a container that says it runs the frame: the module goes to the member as it is, and the edge asks the store nothing', async () => {
+  // What a browser sends for each kind of load. The frame pad reads module source with `fetch()`
+  // (`Sec-Fetch-Dest: empty`); the v0.5.7 pad `import()`s it (`script`). Page code cannot set the
+  // header, which is why the edge judges by it.
+  const FETCH = { 'sec-fetch-dest': 'empty' };
+  const SCRIPT = { 'sec-fetch-dest': 'script' };
+
+  test("a container that runs the frame and the frame pad's own fetch: the module goes to the member as it is, and the edge asks the store nothing", async () => {
     session = { user: { id: 'u_1' } };
     workspaceRecord = { id: 'ws_1' };
     containerAnswer = frameContainer;
     // Every lookup would answer "written by a guest": the edge must not ask.
     queryRows = [record(GUEST)];
     served = [];
-    const res = await asMember(moduleUrl);
+    const res = await asMember(moduleUrl, { headers: FETCH });
     expect(await res.text()).toBe('pad-html');
     expect(served).toHaveLength(1);
+  });
+
+  // A tab left open from before the update keeps the old pad (a background tab is not reloaded
+  // until it is shown), and that pad imports the module into the member's own page.
+  test("a container that runs the frame but a script load (the old pad of a tab left open): a guest's module is answered with the stand-in", async () => {
+    session = { user: { id: 'u_1' } };
+    workspaceRecord = { id: 'ws_1' };
+    containerAnswer = frameContainer;
+    queryRows = [record(GUEST)];
+    const res = await asMember(moduleUrl, { headers: SCRIPT });
+    const body = await res.text();
+    expect(body).toContain('heldStub(');
+    expect(body).not.toContain('pad-html');
+  });
+
+  test('a request that says nothing about its destination (an old browser, curl) is not the frame pad: the stand-in, even from a container that runs the frame', async () => {
+    session = { user: { id: 'u_1' } };
+    workspaceRecord = { id: 'ws_1' };
+    containerAnswer = frameContainer;
+    queryRows = [record(GUEST)];
+    expect(await (await asMember(moduleUrl)).text()).toContain('heldStub(');
+  });
+
+  test('every destination but empty gets the stand-in (document, worker, style, image, iframe)', async () => {
+    session = { user: { id: 'u_1' } };
+    workspaceRecord = { id: 'ws_1' };
+    containerAnswer = frameContainer;
+    queryRows = [record(GUEST)];
+    for (const dest of ['document', 'iframe', 'worker', 'sharedworker', 'style', 'image', 'script', 'EMPTY', '']) {
+      expect(await (await asMember(moduleUrl, { headers: { 'sec-fetch-dest': dest } })).text()).toContain('heldStub(');
+    }
+  });
+
+  test("a script load of a member's own Component, or one with no author, or a data file, or another tier, is proxied as it is", async () => {
+    session = { user: { id: 'u_1' } };
+    workspaceRecord = { id: 'ws_1' };
+    containerAnswer = frameContainer;
+    for (const author of ['u_2', null]) {
+      queryRows = [record(author)];
+      expect(await (await asMember(moduleUrl, { headers: SCRIPT })).text()).toBe('pad-html');
+    }
+    queryRows = [record(GUEST)];
+    for (const path of ['/src/canvas-cv_1/components/Card.json', '/shared/components/Card.tsx', '/src/canvas-components/Card.tsx', '/src/main.tsx']) {
+      expect(await (await asMember(path, { headers: SCRIPT })).text()).toBe('pad-html');
+    }
+  });
+
+  test('only a GET is a module load: a HEAD is proxied as it is', async () => {
+    session = { user: { id: 'u_1' } };
+    workspaceRecord = { id: 'ws_1' };
+    containerAnswer = frameContainer;
+    queryRows = [record(GUEST)];
+    expect(await (await asMember(moduleUrl, { method: 'HEAD', headers: SCRIPT })).text()).toBe('pad-html');
   });
 
   // The store is asked after the container has answered (a write reaches the store before the
@@ -241,14 +300,29 @@ describe("a Component a guest wrote and a member's browser", () => {
     }
   });
 
-  test("an older image's error is the member's answer, not a stand-in", async () => {
+  test('an older image, whatever the request says (a fetch too): the stand-in, because the container does not run the frame', async () => {
+    session = { user: { id: 'u_1' } };
+    workspaceRecord = { id: 'ws_1' };
+    containerAnswer = {};
+    queryRows = [record(GUEST)];
+    expect(await (await asMember(moduleUrl, { headers: FETCH })).text()).toContain('heldStub(');
+  });
+
+  // A module that is not served (a file the container has not written yet, a failing server) is
+  // answered the stand-in too when a guest wrote it: nothing a member's page imports as a script
+  // is the container's to answer for a guest's module. A member's own module's error is its own.
+  test("a guest's module that the container answered with an error is the stand-in; a member's is the error", async () => {
     session = { user: { id: 'u_1' } };
     workspaceRecord = { id: 'ws_1' };
     containerAnswer = { status: 502 };
     queryRows = [record(GUEST)];
-    const res = await asMember(moduleUrl);
-    expect(res.status).toBe(502);
-    expect(await res.text()).toBe('pad-html');
+    const guest = await asMember(moduleUrl);
+    expect(guest.status).toBe(200);
+    expect(await guest.text()).toContain('heldStub(');
+    queryRows = [record('u_2')];
+    const member = await asMember(moduleUrl);
+    expect(member.status).toBe(502);
+    expect(await member.text()).toBe('pad-html');
   });
 
   test('an account that is not in the workspace gets a 404 for the module, and nothing is asked', async () => {

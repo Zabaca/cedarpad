@@ -6,7 +6,8 @@ import { describe, expect, test } from 'bun:test';
 
 import { HUDDLE_AUTHOR } from '../shared/guest-author.ts';
 import { componentStore } from './component-store.ts';
-import { parseOwnComponentPath, serveStandIn, standInSource } from './old-container-hold.ts';
+import { COMPONENTS_SANDBOXED_HEADER } from '../shared/component-module-paths.ts';
+import { parseOwnComponentPath, runsGuestModuleInFrame, serveStandIn, standInSource } from './old-container-hold.ts';
 import { memRecordStore } from './record-store.ts';
 
 const WS = 'ws_1';
@@ -124,6 +125,18 @@ describe("a request for a Component a guest wrote, behind a container from befor
       throw new Error('d1 unavailable');
     };
     await expect(serveStandIn(failing as never, WS, url())).rejects.toThrow('d1 unavailable');
+  });
+
+  test("runsGuestModuleInFrame is true only for a container that says it runs the frame AND the frame pad's own fetch", () => {
+    const sandboxed = new Headers({ [COMPONENTS_SANDBOXED_HEADER]: '1' });
+    const older = new Headers();
+    const dest = (value?: string) => new Headers(value === undefined ? {} : { 'sec-fetch-dest': value });
+    expect(runsGuestModuleInFrame(dest('empty'), sandboxed)).toBe(true);
+    expect(runsGuestModuleInFrame(dest('script'), sandboxed)).toBe(false);
+    expect(runsGuestModuleInFrame(dest(), sandboxed)).toBe(false);
+    expect(runsGuestModuleInFrame(dest('empty'), older)).toBe(false);
+    expect(runsGuestModuleInFrame(dest('script'), older)).toBe(false);
+    expect(runsGuestModuleInFrame(dest(), older)).toBe(false);
   });
 
   test('parseOwnComponentPath reads a module and refuses what is not one', () => {

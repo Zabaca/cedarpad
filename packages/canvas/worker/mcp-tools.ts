@@ -324,7 +324,11 @@ export function buildMcpTools(deps: McpToolDeps) {
       // inside the marker the in-canvas agent's reads use (`server/canvas-content.ts`), and the
       // answer says so. A cheap nudge, not a boundary (canvas ADR-0018); a member's own source
       // is returned as it was.
-      const head = await d1RecordStore(deps.db).head({ workspaceId: ws.id, canvasId: input.canvas_id ?? DEFAULT_CANVAS_ID, name: res.module });
+      // The tier the read resolved in, own then shared (as the bridge does): the head that counts
+      // is the own copy's if there is one, else the shared library's.
+      const records = d1RecordStore(deps.db);
+      const named = { workspaceId: ws.id, name: res.module };
+      const head = (await records.head({ ...named, canvasId: input.canvas_id ?? DEFAULT_CANVAS_ID })) ?? (await records.head({ ...named, canvasId: null }));
       if (head?.kind === 'component' && isOutsideAuthor(head.updatedBy)) {
         return { module: res.module, offset, limit: shown.length, lines: lines.length, writtenBy: 'guest' as const, source: wrapCanvasContent(numbered) };
       }

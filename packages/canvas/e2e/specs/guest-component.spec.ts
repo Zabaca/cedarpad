@@ -83,12 +83,18 @@ test('a guest-written component runs for a member in the frame, and a guest cann
   await expect(member.locator('[data-held-component]')).toHaveCount(0);
 
   // The container says it runs the frame (the header the edge reads, canvas ADR-0021), and the
-  // module a member is served for the guest's component is the real one: not the stand-in an
-  // older container gets.
-  const served = await memberContext.request.get(`${EDGE_BASE_URL}/src/canvas-${canvasId}/components/${module}.tsx`, { headers: { 'x-canvas-id': canvasId } });
+  // frame pad's own fetch (which the page above just made, with a real browser's headers) is
+  // served the real module. The same module asked for as a script (an old pad of a tab left open),
+  // or by a request that says nothing about its destination, is the stand-in an older image gets.
+  const moduleUrl = `${EDGE_BASE_URL}/src/canvas-${canvasId}/components/${module}.tsx`;
+  const served = await memberContext.request.get(moduleUrl, { headers: { 'x-canvas-id': canvasId, 'sec-fetch-dest': 'empty' } });
   expect(served.status()).toBe(200);
   expect(served.headers()['x-components-sandboxed']).toBe('1');
   expect(await served.text()).not.toContain('heldStub');
+  for (const headers of [{ 'sec-fetch-dest': 'script' }, {}]) {
+    const asScript = await memberContext.request.get(moduleUrl, { headers: { 'x-canvas-id': canvasId, ...headers } });
+    expect(await asScript.text()).toContain('heldStub');
+  }
 
   // The guest sees the same thing.
   const guest = await guestContext.newPage();

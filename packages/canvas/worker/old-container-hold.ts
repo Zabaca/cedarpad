@@ -7,7 +7,9 @@
 // no frame. So behind such a container the edge must still answer a member's request for a
 // Component whose current version a guest wrote with a stand-in that renders a placeholder, as it
 // did before ADR-0021. The container says it runs the frame by a header on every response
-// (`COMPONENTS_SANDBOXED_HEADER`); a container that does not say so is judged old.
+// (`COMPONENTS_SANDBOXED_HEADER`); a container that does not say so is judged old. So is a REQUEST
+// that is not the new pad's: a tab left open from before the update still runs the old pad, behind
+// a container that has updated (`runsGuestModuleInFrame`).
 //
 // There is no approval in the window: the approve and held-source routes are gone with the hold,
 // so the placeholder stays until the container updates, and the page of such an image shows its
@@ -19,9 +21,26 @@
 // `AGENT_CALL_HEADER`.
 
 import { DATA_FILE_NAME_RE } from '../shared/bridge-wire.ts';
+import { COMPONENTS_SANDBOXED_HEADER } from '../shared/component-module-paths.ts';
 import { isOutsideAuthor } from '../shared/guest-author.ts';
 import { assertComponentName } from './component-store.ts';
 import type { RecordStore } from './record-store.ts';
+
+/**
+ * Whether a member's request for a module may be answered with what the container served, if the
+ * module turns out to be a guest's: the container runs the frame (it says so by the header) AND
+ * the request is the frame pad's own `fetch()`, which carries `Sec-Fetch-Dest: empty`.
+ *
+ * The container's header is not enough, because the code that runs a Component is the PAGE the
+ * member has open: a tab left open from before the update (a background tab is not reloaded by
+ * the dev server's client until it is shown) keeps the old pad, which `import()`s the module into
+ * the member's own page with `Sec-Fetch-Dest: script`. A page's code cannot set that header, so
+ * it is the one thing the edge can believe about who is asking. A request with no such header (an
+ * old browser, curl) fails closed: it is not the frame pad's fetch until it says so.
+ */
+export function runsGuestModuleInFrame(requestHeaders: Headers, containerHeaders: Headers): boolean {
+  return containerHeaders.has(COMPONENTS_SANDBOXED_HEADER) && requestHeaders.get('sec-fetch-dest') === 'empty';
+}
 
 /** Any path that ends in a canvas's own component directory and one file name, whatever
  *  prefix the dev server would accept in front of it (`/src/`, `/@fs/<absolute>/src/`) and

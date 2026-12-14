@@ -55,7 +55,7 @@ export const CORE_MODULES: ReadonlySet<string> = new Set([
  *  the one that ships canvas ADR-0021. */
 export const COMPONENTS_SANDBOXED_HEADER = 'x-components-sandboxed';
 
-export type ModuleTier ='own' | 'shared' | 'platform' | 'deps' | 'core';
+export type ModuleTier = 'own' | 'shared' | 'platform' | 'deps' | 'core';
 
 /**
  * A request path in the one spelling the dev server would read it as, or null for anything it

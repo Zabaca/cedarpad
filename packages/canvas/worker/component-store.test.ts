@@ -423,6 +423,20 @@ describe('ComponentStore: what a non-member may write', () => {
     expect(await store.restore({ ...own, version: 9, userId: GUEST })).toBeNull();
   });
 
+  test("a version a guest wrote is not restored into the shared library by anyone; a member's version is", async () => {
+    const records = memRecordStore();
+    const store = componentStore(records);
+    const sharedKey = { workspaceId: 'ws_a', canvasId: null, name: 'Legend' };
+    // Shared history that holds a guest's version (a canvas's component that a member changed
+    // and promoted): written straight to the store, since no guest writes the shared tier.
+    await records.put({ ...sharedKey, kind: 'component', source: 'by guest', updatedBy: GUEST });
+    await store.write({ ...sharedKey, source: 'by member', userId: 'u_1' });
+    await expect(store.restore({ ...sharedKey, version: 1, userId: 'u_1' })).rejects.toBeInstanceOf(GuestWriteRefused);
+    expect(await store.read(sharedKey)).toBe('by member');
+    expect(await store.restore({ ...sharedKey, version: 2, userId: 'u_1' })).toEqual({ rev: 3 });
+    expect((await records.get(sharedKey))?.updatedBy).toBe('u_1');
+  });
+
   // A check and then a write are two steps; the write is made only if nothing changed in
   // between, so a member's write that lands there is not replaced by a guest's.
   describe('a guest write that a member write outruns', () => {
