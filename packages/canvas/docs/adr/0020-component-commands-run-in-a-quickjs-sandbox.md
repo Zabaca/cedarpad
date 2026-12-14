@@ -49,17 +49,25 @@ no way out, inside a process the bridge starts for the call and stops.
   its fate; a process that hangs or crashes is a failed call.
 - **Bounded: three at once.** Each command process is about 120 MB, and one that hangs holds it
   until the deadline stops it; 30 hanging calls took a machine to about 3.6 GB before this. The
-  bridge keeps a semaphore (`server/command-slots.ts`) of 3 processes. A call that finds all three
-  taken waits in a queue, in the order calls came, for at most 5 seconds, and that wait is part of
+  bridge keeps a semaphore (`server/command-slots.ts`) of 3 processes. A call that finds none
+  free for its canvas waits in a queue for at most 5 seconds, and that wait is part of
   its time (the 10 seconds to be open count from the moment it asked). A call whose wait ends is
   refused with "too many commands are running at once (3 at a time) and none finished within ... ms;
   try again", and has started no process. A slot is given back when the process has really exited,
-  not when it was asked to, so the count is of live processes. In the worst case a hostile
-  component that hangs holds a slot for about 1.75 seconds, so three of them keep every other
-  call waiting that long, and a burst of them can make other calls on that bridge fail with the
-  queue error until they stop; the bound is on memory, not a defence against that annoyance. A share of
-  the slots per canvas (so that one canvas cannot hold all three) would be, and is a later follow-up,
-  not built.
+  not when it was asked to, so the count is of live processes.
+- **Shared out by canvas.** A hostile component that hangs holds a slot for about 1.75 seconds, and
+  a canvas that floods the bridge with such calls used to hold all three and queue the rest in front of
+  every other canvas, whose calls then failed with the queue error. Now a canvas holds at most all but
+  one of the slots (two of three; one when there is one slot), so that one is always free for a
+  canvas that holds none; a slot that comes free goes to the waiting canvas that holds the fewest
+  (the one that asked first, of canvases holding the same), and within a canvas calls are served
+  in the order they asked. A call is keyed by the canvas it is on (`openRemoteCommands`'s
+  `canvasId`). The price is that a canvas alone on the bridge runs two commands at once, not three:
+  a third call that overlaps two others waits for the first to finish, which is about 60 ms
+  unless they hang. What a flood from one canvas can still do is keep two slots busy, 1.75 seconds
+  at a time, so that every other canvas shares the third; and canvases that all flood take turns
+  by the rule above, each waiting for the next slot to come free and not for another canvas's whole
+  queue. The bound is still on memory, not a defence against that annoyance.
 - **Fewer privileges than the bridge, where the bridge has them to give up.** The workspace image
   (container and sandbox forms) runs the bridge as root: the container is the boundary, and in the
   sandbox the walls are gVisor and the network policy. Bun's `spawn` ignores a `uid` option (it
@@ -76,6 +84,22 @@ no way out, inside a process the bridge starts for the call and stops.
   bridge, `/dev/urandom` and the loader's own (the `bun` and `setpriv` binaries and the event
   loop's), no file or socket of the bridge's; its environment holds only the channel's two
   variables. If the bridge is root and `/usr/bin/setpriv` is missing, commands are refused, not run as root.
+  **A user is cleaned before it is used again.** Stopping the process from outside kills that
+  process only, so what an escaped child left behind (a fork that outlives it) would still be
+  running as that user when its number came round again, as the same user as a later guest's
+  process. So once a process has exited its user is cleaned (`server/command-uids.ts`, `cleanUid`
+  in `server/command-runner.ts`): `setpriv` as that user, with no groups and `no_new_privs`, runs
+  `/bin/sh -c 'kill -9 -1'`, a SIGKILL to every process the user may signal, which is its own and
+  no one else's, and which the kernel delivers with no process of the user able to fork past it.
+  The user is free for another process only when that has finished. It is done only on this
+  root-on-Linux path (elsewhere there is only the bridge's own user, and nothing to clean), and it
+  fails closed: a user whose cleaning fails, takes over 5 seconds or cannot start is logged and
+  never used again. So that a run of those cannot count down into the system's own users, the
+  users are a fixed 64 from 65534 down, and when all are taken or given up, commands are refused
+  with a message that says so. The slot is given back at the exit as before, without waiting for
+  the cleaning. Checked on Linux as root (the bun 1.3.12 image): a process and the forks it left
+  behind (`sleep`s started from subshells, as that user) are gone after the cleaning while another
+  user's process is not, and a user with nothing left running is clean.
   What this changes: the process cannot read a file the bridge keeps private (a root-only file, a
   mode 700 folder, `/proc/<bridge>/environ`), write anything the bridge owns, signal the bridge
   or its other children, or gain anything from a setuid file. What it does not: it still reads
