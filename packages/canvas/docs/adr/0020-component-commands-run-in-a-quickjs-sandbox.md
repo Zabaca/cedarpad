@@ -67,7 +67,10 @@ no way out, inside a process the bridge starts for the call and stops.
   unless they hang. What a flood from one canvas can still do is keep two slots busy, 1.75 seconds
   at a time, so that every other canvas shares the third; and canvases that all flood take turns
   by the rule above, each waiting for the next slot to come free and not for another canvas's whole
-  queue. The bound is still on memory, not a defence against that annoyance.
+  queue. The bound is still on memory, not a defence against that annoyance. The fairness is
+  between canvases, not between the people on one: a guest who floods a canvas it shares with
+  members (through a share link) keeps that canvas's two slots busy, and the members' calls on that
+  same canvas queue behind it and fail with the queue error, while other canvases are unaffected.
 - **Fewer privileges than the bridge, where the bridge has them to give up.** The workspace image
   (container and sandbox forms) runs the bridge as root: the container is the boundary, and in the
   sandbox the walls are gVisor and the network policy. Bun's `spawn` ignores a `uid` option (it
@@ -93,13 +96,27 @@ no way out, inside a process the bridge starts for the call and stops.
   no one else's, and which the kernel delivers with no process of the user able to fork past it.
   The user is free for another process only when that has finished. It is done only on this
   root-on-Linux path (elsewhere there is only the bridge's own user, and nothing to clean), and it
-  fails closed: a user whose cleaning fails, takes over 5 seconds or cannot start is logged and
-  never used again. So that a run of those cannot count down into the system's own users, the
-  users are a fixed 64 from 65534 down, and when all are taken or given up, commands are refused
-  with a message that says so. The slot is given back at the exit as before, without waiting for
-  the cleaning. Checked on Linux as root (the bun 1.3.12 image): a process and the forks it left
-  behind (`sleep`s started from subshells, as that user) are gone after the cleaning while another
-  user's process is not, and a user with nothing left running is clean.
+  fails closed. Whether the user is clean is decided by the bridge, not by the cleaner: after the
+  cleaner has run (its exit code and what it printed decide nothing, since a leftover process of
+  that user could fake either), the bridge, as root, reads `/proc/*/status` until no process that
+  is not a zombie has the user as its real, effective or saved id, which it waits for because
+  SIGKILL is not instant. A user that still has one at 5 seconds, or whose cleaner cannot start,
+  is logged and never used again. So that a run of those cannot count down into the system's own
+  users, the users are a fixed 64 from 65534 down, and when all are taken or given up, commands
+  are refused with a message that says so. The slot is given back at the exit as before, without
+  waiting for the cleaning. Checked on Linux as root (the bun 1.3.12 image): a process and the
+  forks it left behind (`sleep`s started from subshells, as that user) are gone after the cleaning
+  while another user's process is not, a user with nothing left running is clean, and a
+  cleaner that only says what the first version took for success does not make a user with a
+  leftover process clean.
+  What the cleaning does not reach: it kills processes, not what a user left behind in files or
+  shared memory (a file in `/tmp`, a System V segment, a socket path), which the next process of
+  that number could read or write; a command process is the same user as no one else's while it
+  lives, but that is all this gives. And the pool is bounded, not self-healing: a leftover process
+  that cannot be killed (stuck in an uninterruptible wait, say) or that keeps forking past the
+  scan makes its user unusable for good, so 64 such escapes exhaust the pool and every call is
+  refused until the bridge restarts. That is bounded (64 runs, each logged with the user and the
+  cleaner's exit) and fails closed, which is why it is not made to recover.
   What this changes: the process cannot read a file the bridge keeps private (a root-only file, a
   mode 700 folder, `/proc/<bridge>/environ`), write anything the bridge owns, signal the bridge
   or its other children, or gain anything from a setuid file. What it does not: it still reads

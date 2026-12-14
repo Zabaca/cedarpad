@@ -10,7 +10,7 @@
 // bridge. A process that crashes or hangs is a failed call. The bridge's event loop is never held:
 // every wait here is a promise.
 
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { type CommandCheckResult, CommandReply, type CommandList, type CommandRequest, type CommandRoots } from '../shared/command-wire.ts';
@@ -71,26 +71,56 @@ export function cleanupCommand(platform: string, bridgeUid: number | undefined, 
 /** How long cleaning a user may take before it counts as failed. */
 const CLEANUP_MS = 5_000;
 
+/** Whether the text of a `/proc/<pid>/status` is of a process, not a zombie, that has `uid` as its
+ *  real, effective or saved user (the filesystem user follows the effective one). */
+export function statusRunsAs(status: string, uid: number): boolean {
+  if (/^State:\s+Z/m.test(status)) return false;
+  const ids = /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)/m.exec(status);
+  return ids !== null && ids.slice(1, 4).some((id) => Number(id) === uid);
+}
+
+/** Whether any process of this machine's `/proc` runs as `uid`. Read by the bridge, as root, so
+ *  what a process of that user says or does not say decides nothing. A process that ends while it
+ *  is looked at is not one. */
+export function anyRunningAs(uid: number): boolean {
+  return readdirSync('/proc').some((name) => {
+    if (!/^\d+$/.test(name)) return false;
+    try {
+      return statusRunsAs(readFileSync(`/proc/${name}/status`, 'utf8'), uid);
+    } catch {
+      return false;
+    }
+  });
+}
+
 /**
- * Kill what is left running as `uid` and say whether that worked. True when there is nothing to
- * clean (the bridge is not root on Linux), when the kill went out, and when the shell says there
- * was no process to signal (the kernel's answer when the only process besides the shell is the
- * first one of the container). False when it failed or took too long: the user is then not used
- * again. REJECTS when `cleanupCommand` throws or the cleaner cannot be spawned.
+ * Kill what is left running as `uid` and say whether nothing is. The cleaner's own answer (its exit
+ * code, what it printed) decides nothing, since a process of that user could fake it: after it has
+ * run, the bridge looks at `/proc` until no process has the user as its real, effective or saved
+ * id (SIGKILL is not instant), and gives the user up when one still does at `timeoutMs`. True
+ * without looking when there is nothing to clean (the bridge is not root on Linux). REJECTS when
+ * `cleanupCommand` throws or the cleaner cannot be spawned.
  */
 export async function cleanUid(
   uid: number,
   argv: string[] | undefined = cleanupCommand(process.platform, process.getuid?.(), uid, existsSync),
   timeoutMs = CLEANUP_MS,
+  stillRunning: (uid: number) => boolean = anyRunningAs,
 ): Promise<boolean> {
   if (!argv) return true;
+  const deadline = Date.now() + timeoutMs;
   const cleaner = Bun.spawn(argv, { cwd: PACKAGE_DIR, env: {}, stdin: 'ignore', stdout: 'ignore', stderr: 'pipe' });
   const stop = setTimeout(() => cleaner.kill('SIGKILL'), timeoutMs);
   const [err, code] = await Promise.all([drain(cleaner.stderr, 500), cleaner.exited]);
   clearTimeout(stop);
-  if (code === 0 || /No such process/.test(err)) return true;
-  console.error(`[commands] cleaning user ${uid} failed: exit ${code}: ${err || '(no output)'}`);
-  return false;
+  while (stillRunning(uid)) {
+    if (Date.now() >= deadline) {
+      console.error(`[commands] cleaning user ${uid} failed: a process still runs as it (cleaner exit ${code}: ${err || '(no output)'})`);
+      return false;
+    }
+    await Bun.sleep(25);
+  }
+  return true;
 }
 
 /** The users the command processes run as. Each live process gets its own, so that one guest's
