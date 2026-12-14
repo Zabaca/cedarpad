@@ -1,5 +1,5 @@
 import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -12,6 +12,9 @@ import { ownComponentDir } from './components.ts';
 // production runs. Most fixtures carry a hand-rolled `safeParse`; the ones that import zod show
 // that zod is bundled in whatever the file's directory has installed.
 const dir = mkdtempSync(join(tmpdir(), 'cedarpad-cmds-'));
+// mkdtemp makes a folder only its owner can enter; the command process is another user when the
+// bridge is root (ADR-0020) and has to read these, so they are made as readable as a real canvas's.
+chmodSync(dir, 0o755);
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 const fixture = (name: string, source: string) => {
@@ -154,6 +157,21 @@ describe('callComponent', () => {
     expect(asked).toEqual(['cv/Thing']);
     const s = store.getState().shapes[0]!;
     expect(s.type === 'component' && s.data).toEqual({ n: 1, last: 'ping' });
+  });
+
+  test('an instance that became another component while its commands loaded is not written to', async () => {
+    const store = createStore();
+    store.upsert([{ id: 'cmp_1', type: 'component', color: 'black', x: 0, y: 0, w: 1, h: 1, module: 'Thing', data: { n: 1 }, rev: 1 }]);
+    const r = await callComponent(store, 'cv', 'cmp_1', 'ping', {}, async (module, canvasId) => {
+      // Between the call asking for Thing's commands and getting them (a queue, a bundle, an open),
+      // the instance is replaced by another component's.
+      store.upsert([{ id: 'cmp_1', type: 'component', color: 'black', x: 0, y: 0, w: 1, h: 1, module: 'Invoice', data: { total: 5 }, rev: 2 }]);
+      return loadCommands(module, canvasId, fixture('Thing', commandsSource('ping')));
+    });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain('became a different component while it ran');
+    const s = store.getState().shapes[0]!;
+    expect(s.type === 'component' && [s.module, s.data]).toEqual(['Invoice', { total: 5 }]);
   });
 
   test('a missing instance errors without loading anything', async () => {

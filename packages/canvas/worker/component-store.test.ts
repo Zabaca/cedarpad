@@ -19,6 +19,22 @@ describe('ComponentStore: a source past the cap', () => {
   });
 });
 
+describe('ComponentStore: a Component already over the cap', () => {
+  test('is let through by an edit that keeps or reduces its size, and refused when it grows', async () => {
+    const records = memRecordStore();
+    const store = componentStore(records);
+    const key = { workspaceId: 'ws_a', canvasId: 'cv_1', name: 'Old' };
+    const over = `export default () => null; // ${'x'.repeat(COMPONENT_SOURCE_MAX_BYTES)}`;
+    // As if saved before the cap: put straight into the records.
+    await records.put({ ...key, kind: 'component', source: over, updatedBy: 'u_1' });
+    await store.write({ ...key, source: over.replace('null', 'nul2'), userId: 'u_1' });
+    await store.write({ ...key, source: over.slice(0, -10), userId: 'u_1' });
+    await expect(store.write({ ...key, source: over + 'xxxxxxxx', userId: 'u_1' })).rejects.toThrow(/may keep or reduce its size but not grow it/);
+    const kept = await store.read(key);
+    expect(kept).toBe(over.slice(0, -10));
+  });
+});
+
 describe('ComponentStore — an own-tier Component round-trips', () => {
   test('a written Component reads back with its source', async () => {
     const store = componentStore(memRecordStore());

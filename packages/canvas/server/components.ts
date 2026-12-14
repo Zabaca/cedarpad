@@ -27,7 +27,7 @@
 // The PLATFORM tier stays image-only, and data files still live only on disk (slice #360).
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { assertComponentSourceSize, assertDataFileName, assertDataFileSource, COMPONENT_NAME_RE } from '../shared/bridge-wire.ts';
+import { assertComponentSourceSize, assertDataFileName, assertDataFileSource, COMPONENT_NAME_RE, COMPONENT_SOURCE_MAX_BYTES, utf8Bytes } from '../shared/bridge-wire.ts';
 import { leadingComment } from '../shared/component-description.ts';
 import { CANVAS_ID_RE } from '../shared/component-module-paths.ts';
 import { describeOutsideAuthor } from '../shared/guest-author.ts';
@@ -419,7 +419,9 @@ export function writeComponent(
 
 async function writeComponentUnlocked(module: string, source: string, canvasId: string, records: ComponentRecords | null): Promise<void> {
   if (typeof source !== 'string' || source.trim().length === 0) throw new Error('source must be non-empty');
-  assertComponentSourceSize(source);
+  // Only a source over the cap needs the one it replaces: a Component that was saved before the
+  // cap and is already over it may be edited so long as the edit does not grow it.
+  if (utf8Bytes(source) > COMPONENT_SOURCE_MAX_BYTES) assertComponentSourceSize(source, await readComponent(module, canvasId, records).catch(() => null));
   const shared = (await resolvedTier(module, canvasId, records)) === 'shared';
   const dir = shared ? SHARED_DIR : ownDir(canvasId);
   const file = fileIn(dir, module); // validates the name before we ask the store anything

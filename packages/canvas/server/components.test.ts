@@ -83,6 +83,27 @@ describe('component file CRUD', () => {
     }
   });
 
+  test('a Component already over the cap (saved before it) may be edited so long as the edit does not grow it', async () => {
+    try {
+      const over = `export default () => null; // MARK-A\n// ${'x'.repeat(COMPONENT_SOURCE_MAX_BYTES)}\n`;
+      writeFileSync(tmpPath, over);
+      // The same size, and a smaller one, are let through.
+      await editComponent(TMP, 'MARK-A', 'MARK-B');
+      expect(readFileSync(tmpPath, 'utf8')).toContain('MARK-B');
+      await editComponent(TMP, 'MARK-B', 'M');
+      expect(readFileSync(tmpPath, 'utf8')).toContain('// M\n');
+      // One that grows it is refused, with the reason and the size it is already at.
+      const grow = editComponent(TMP, '// M', '// a much longer marker than before');
+      await expect(grow).rejects.toThrow(/may keep or reduce its size but not grow it/);
+      await expect(grow).rejects.toThrow(/over the 262144-byte limit/);
+      expect(readFileSync(tmpPath, 'utf8')).toContain('// M\n');
+      // A write that brings it under the cap is an ordinary write.
+      await writeComponent(TMP, 'export default () => null;\n');
+    } finally {
+      cleanup();
+    }
+  });
+
   test('rejects path-escaping / invalid names', async () => {
     expect(readComponent('../secret')).rejects.toThrow(/invalid component name/);
     expect(writeComponent('a/b', 'x')).rejects.toThrow(/invalid component name/);

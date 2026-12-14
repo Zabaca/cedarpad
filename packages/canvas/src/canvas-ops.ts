@@ -431,6 +431,11 @@ export interface ComponentCommand {
 }
 export type ComponentCommands = Record<string, ComponentCommand>;
 
+const changedModule = (module: string, command: string, id: string): OpResult => ({
+  text: `Error: ${module}.${command} was not run: ${id} became a different component while it ran, and the result is not written onto it.`,
+  isError: true,
+});
+
 /** How many times a command is run again on newer data when the instance changed under it. */
 const COMMAND_RERUNS = 3;
 
@@ -442,25 +447,38 @@ const COMMAND_RERUNS = 3;
  *
  * A reducer that answers later (the server runs it in a process of its own) is run against the
  * data it was given; if the instance changed while it ran, it is run again on the new data, so
- * the write is never made from a stale read. A reducer that answers at once never meets this.
+ * the write is never made from a stale read; if the instance became another component, nothing
+ * is written. `commandsOf` is the module the commands were loaded for (a caller that loads them
+ * first passes the module it read before loading, so a change during the load is seen too). A reducer that answers at once never meets this.
  */
-export async function callComponentOp(store: CanvasStore, id: string, commands: ComponentCommands, command: string, args: unknown): Promise<OpResult> {
+export async function callComponentOp(
+  store: CanvasStore,
+  id: string,
+  commands: ComponentCommands,
+  command: string,
+  args: unknown,
+  commandsOf?: string,
+): Promise<OpResult> {
   const first = store.getState().shapes.find((s) => s.id === id);
   if (!first || first.type !== 'component') return { text: `Error: no component shape with id "${id}"`, isError: true };
+  // The module the commands belong to: the caller's, when they were loaded before this was called.
+  const module = commandsOf ?? first.module;
+  if (first.module !== module) return changedModule(module, command, id);
   const names = Object.keys(commands);
   const cmd = Object.hasOwn(commands, command) ? commands[command] : undefined;
   if (!cmd) {
     const available = names.length ? names.join(', ') : '(none: this component exports no commands; use set_component_data)';
-    return { text: `Error: <${first.module}> has no command "${command}". Available: ${available}`, isError: true };
+    return { text: `Error: <${module}> has no command "${command}". Available: ${available}`, isError: true };
   }
   const parsed = await cmd.args.safeParse(args);
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => `${i.path.join('.') || '(args)'}: ${i.message}`).join('; ');
-    return { text: `Error: bad args for ${first.module}.${command}: ${issues}`, isError: true };
+    return { text: `Error: bad args for ${module}.${command}: ${issues}`, isError: true };
   }
   for (let attempt = 0; attempt < COMMAND_RERUNS; attempt++) {
     const existing = store.getState().shapes.find((s) => s.id === id);
     if (!existing || existing.type !== 'component') return { text: `Error: no component shape with id "${id}"`, isError: true };
+    if (existing.module !== module) return changedModule(module, command, id);
     let data: unknown;
     try {
       data = await cmd.run(existing.data, parsed.data as never);
@@ -472,11 +490,14 @@ export async function callComponentOp(store: CanvasStore, id: string, commands: 
     }
     const now = store.getState().shapes.find((s) => s.id === id);
     if (!now || now.type !== 'component') return { text: `Error: no component shape with id "${id}"`, isError: true };
+    // The reducer's answer is never written onto an instance that has since become another
+    // component than the one the commands were loaded for.
+    if (now.module !== module) return changedModule(module, command, id);
     if (now.data !== existing.data && JSON.stringify(now.data) !== JSON.stringify(existing.data)) continue;
     store.upsert([{ ...now, data: data as Record<string, unknown> }]);
     return { text: `Ran ${existing.module}.${command} on ${id}.` };
   }
-  return { text: `Error: ${first.module}.${command} was not run: the component was changed while it ran, ${COMMAND_RERUNS} times. Try again.`, isError: true };
+  return { text: `Error: ${module}.${command} was not run: the component was changed while it ran, ${COMMAND_RERUNS} times. Try again.`, isError: true };
 }
 
 /** A rev greater than any component shape's current rev — guarantees a reload. */
