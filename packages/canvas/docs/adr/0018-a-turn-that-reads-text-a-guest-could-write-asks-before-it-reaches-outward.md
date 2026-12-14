@@ -81,12 +81,20 @@ The boundary is a person's yes, asked for at the point where the effect leaves t
 - The MCP door for outside agents (`worker/mcp-tools`) reads the canvas raw, for a caller that
   is its own agent under its own approval.
 - A component a steered turn writes. `write_component`, `edit_component` and `restore_component`
-  are asked about (above), but the held-component mechanism does NOT cover a member's tainted
-  turn: it holds a component only when an outsider wrote its current version
-  (`worker/component-store.ts`), and a member's turn writes as the member. Until components run
-  in a frame of their own, a component a member allows is code that runs in their page, so the
-  member is asked, and the card says where it runs. A guest who steers a member's agent into
-  writing a component is stopped by the card, not by the hold.
+  are asked about (above), because the held-component mechanism does NOT cover a member's
+  tainted turn: it holds a component only when an outsider wrote its current version
+  (`worker/component-store.ts`), and a member's turn writes as the member. A guest who steers a
+  member's agent into writing a component is stopped by the card, not by the hold. Since
+  ADR-0019 a component renders in a sandboxed frame with no session, so what it writes can no
+  longer read the member's canvases, approve itself or answer a confirm card (the card's answer
+  is also taken only from this site's own page); the card stays as defence in depth and for what
+  a component can still show and do on a click.
+- **A frame has no network limit.** The sandboxed frame has no session, but the srcdoc it is
+  created with sets no `connect-src`, so a component can still send what it is given (its
+  `data`, the viewer's name) to any address from the member's browser. A `connect-src 'none'`
+  content security policy on the frame's srcdoc (`src/component-frame/srcdoc.ts`) would close
+  that; the frame loads its modules through the page, not itself, so the loader should not need it (a component that fetched from outside would stop working, which is the point). That
+  file is ADR-0019's, so it is named here and left for its owner to decide.
 - Exposure is read at each send, and a chat that was never tainted before a canvas was shared
   becomes tainted from its next send on.
 

@@ -24,7 +24,7 @@ describe('which calls a tainted turn asks about', () => {
   test('so do the tools that write code a member’s page runs, and the ones that remove shapes', () => {
     const asked = (tool: string, input: Record<string, unknown>) => askAbout(`mcp__canvas__${tool}`, input, canvasServer)?.summary;
     expect(asked('write_component', { module: 'Card', source: 'export default () => null' })).toContain('"Card"');
-    expect(asked('write_component', { module: 'Card', source: 'x' })).toContain('runs in the page of everyone');
+    expect(asked('write_component', { module: 'Card', source: 'x' })).toContain('runs on the screen of everyone');
     expect(asked('edit_component', { module: 'Card', old_string: 'a', new_string: 'b' })).toContain('"Card"');
     expect(asked('restore_component', { module: 'Card', version: 3 })).toContain('version 3');
     expect(asked('delete_shapes', { ids: ['a', 'b'] })).toContain('2 shapes');

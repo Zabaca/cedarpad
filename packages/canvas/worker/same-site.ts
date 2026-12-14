@@ -4,8 +4,7 @@
 // on that alone, and ask the request to say it is same-origin and to carry a JSON body, the two
 // things a form or a script on another site cannot both do with a member's cookie.
 //
-// `worker/held-components.ts` holds its own copy of the same two checks for the approve route;
-// when its change lands, that file imports these and the copy goes (one meaning, one place).
+// `worker/held-components.ts` uses the same two checks for the approve route.
 
 /** The request says it is same-origin: an `Origin` that is this site, a `Sec-Fetch-Site` of
  *  `same-origin`, and at least one of the two present. */

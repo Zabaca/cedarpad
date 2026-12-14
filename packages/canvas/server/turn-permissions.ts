@@ -90,11 +90,11 @@ function canvasSummary(tool: string, input: Record<string, unknown>): string {
     case 'promote_component':
       return `Move the component "${mod}" into the shared library, where every canvas can place it`;
     case 'write_component':
-      return `Write the component "${mod}" (${count(str(input.source).length, 'character')} of code); it runs in the page of everyone who opens this canvas`;
+      return `Write the component "${mod}" (${count(str(input.source).length, 'character')} of code); it runs on the screen of everyone who opens this canvas`;
     case 'edit_component':
-      return `Change the code of the component "${mod}"; it runs in the page of everyone who opens this canvas`;
+      return `Change the code of the component "${mod}"; it runs on the screen of everyone who opens this canvas`;
     case 'restore_component':
-      return `Put the component "${mod}" back to version ${typeof input.version === 'number' ? input.version : '?'}; it runs in the page of everyone who opens this canvas`;
+      return `Put the component "${mod}" back to version ${typeof input.version === 'number' ? input.version : '?'}; it runs on the screen of everyone who opens this canvas`;
     case 'delete_shapes':
       return `Delete ${count(Array.isArray(input.ids) ? input.ids.length : 0, 'shape')} from the canvas`;
     case 'clear_canvas':
