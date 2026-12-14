@@ -665,17 +665,21 @@ The round-trip:
 
 ### Component frame
 
-- **Component frame**, the sandboxed `<iframe sandbox="allow-scripts allow-forms
-  allow-popups" srcdoc>` a Component renders in (ADR-0019, `src/component-frame/`).
+- **Component frame**, the sandboxed `<iframe sandbox="allow-scripts" srcdoc>` a Component
+  renders in (ADR-0019, `src/component-frame/`), under a Content-Security-Policy of
+  `default-src 'none'` (`FRAME_CSP`: no fetch, image, font, form or frame to any address; only
+  data and blob images, inline styles and scripts). So a card can send nothing out except
+  through the contract below.
   There is no `allow-same-origin`, so its origin is opaque: no cookies, no storage, no
   reach into the pad's DOM, and no session on any request it makes. Everything a card's code
   can ask of the app crosses one postMessage contract (`shared/component-frame-messages.ts`,
   zod on both sides): the page sends `render {module, rev, canvasId, data, viewer,
   unguarded}`; the frame sends `setData` (its own card's data only, size-capped, no shape
   id to name), `sendToAgent`, `place` and `openLink` (only on a real click; a link opens in a new
-  tab only when it is a plain web link to another site, the frame having no `allow-popups`),
-  `setDisplayName`, `status`, `listComponents`, `gesture` (a press only on a click and inside the
-  card's box) and the snapshot reply. A page reads a message only from
+  tab only when it is a plain web link to a site outside the app's registrable domain, the frame
+  having no `allow-popups`), `setDisplayName`, `status`, `listComponents`, `gesture` (a press
+  only on a click, inside the card's box and where the card is the board's topmost shape, with
+  no modifier keys; a ctrl+wheel only on a click) and the snapshot reply. A page reads a message only from
   that card's own frame window (`event.source`), and unknown or oversized ones are dropped.
   _Avoid_: calling it a "sandbox" for the held-Component hold (that is a different, older
   mechanism) or expecting a card to read the page (`window.parent.document`, cookies and

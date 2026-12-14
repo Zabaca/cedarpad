@@ -17,7 +17,7 @@ reach all of that once a member approved it, and the approval card could only sa
 
 ## Decision
 
-A Component renders in `<iframe sandbox="allow-scripts allow-forms" srcdoc>`
+A Component renders in `<iframe sandbox="allow-scripts" srcdoc>`
 (`src/component-frame/`). There is no `allow-same-origin`, so the frame's origin is opaque: no
 cookies, no storage, no way into the page's DOM, and any request the card makes carries no
 session. The page is the only thing between a card's code and the app, through three pieces:
@@ -42,21 +42,45 @@ session. The page is the only thing between a card's code and the app, through t
   `[from component X]` with the page's own module name. A card is told who is looking without the
   address (`viewerOf`), and `localStorage` inside it is an in-memory stand-in.
 - **The gesture channel is gated the same way.** A `gesture` drives tldraw's tools as the member,
-  so the page takes a `down` only while a person's click is live and the point is inside the
-  card's own box, a `move` or `up` only for the pointer of an accepted `down` (at most 30
-  seconds), and a `wheel` only with ctrl and inside the box, each under a rate limit. A card that
-  posts gestures on its own moves nothing and does not take focus.
+  so the page takes a `down` only while a person's click is live, the point is inside the card's
+  own box and the board's topmost shape there is this card (not another shape lying over it); a
+  `move` or `up` only for the pointer of an accepted `down` (at most 30 seconds); and a `wheel`
+  only with ctrl, a live click and the point inside the box, each under a rate limit. What is
+  handed to the editor drops modifier keys: none on a press (shift, alt, ctrl and meta would
+  extend a selection, clone or pick tools), only shift on a drag. A card that posts gestures on
+  its own moves nothing and does not take focus. A consequence: zooming the board with ctrl+wheel
+  over a card works only for the few seconds after a click in that card.
 - **No `allow-popups`.** A window a card opens is a top-level request from an opaque origin that
-  still carries the member's Lax cookie, and the app has GET routes that act (`/__recycle`
-  destroys the workspace container). The frame cannot open windows; a link a person clicks in a
-  card is handed to the page (`open-link`), which opens it in a new tab with `noopener` only when
-  a click is live and it is a plain `http` or `https` link to another site (no credentials, not
-  this app's own host or a subdomain of it). The edge also refuses `/__recycle` when the browser
-  says another site started the request (`Sec-Fetch-Site`).
+  still carries the member's Lax cookie. The frame cannot open windows; a link a person clicks in
+  a card is handed to the page (`open-link`), which opens it in a new tab with `noopener` only
+  when a click is live and it is a plain `http` or `https` link to another site (no credentials,
+  and not under the app's registrable domain: its apex and every sibling host, a trailing-dot
+  spelling included; `registrableDomain` in `frame-host.ts`, a short country-code list instead of
+  the public suffix list, which errs toward refusing).
+- **The frame sends nothing out but through the contract** (`FRAME_CSP` in `srcdoc.ts`).
+  `default-src 'none'` closes `fetch`, XHR, WebSocket, beacons, images, fonts, media and frames
+  to any address; only inline script and style, `blob:` and `data:` images and `data:` fonts
+  are opened (and `'unsafe-eval'`, which vega's expression compiler needs: the policy is about
+  where bytes can go, not what runs). `form-action 'none'` and no `allow-forms` close form
+  submission, and DNS prefetch is switched off. What a card can no longer do: load an image,
+  font, stylesheet, script or iframe from a URL, call an API, or post a form. A card that
+  needs outside data is given it through its `data`. Of the platform cards only the HTML card
+  loses anything: a page pasted into it (a nested document, which inherits the policy) keeps its
+  inline script and style and loses its outside images, stylesheets and scripts. The GitHub repo,
+  markdown, chart and mermaid cards render as before (their links open through the page).
+  Not closed by any policy: navigating the
+  frame itself (`location = url`, which a sandbox allows; the page sees it afterwards) and
+  WebRTC.
+- **`/__recycle` is a POST from the app's own origin.** It destroys the workspace container, and
+  a GET carries a SameSite=Lax cookie from anywhere. The edge answers 405 to any other method and
+  403 when `Origin` is not the app's (a component frame's is `null`) or `Sec-Fetch-Site` is not
+  `same-origin`; a client that is not a browser sends neither header and is served. Nothing in
+  the code called it; it is for a person with a cookie (`curl -X POST`).
 - **A module request keeps only the loader's own query keys** (`r`, `n`, `c`, `v`, `t`,
   `import`, with plain-token values); a dependency or core file is fetched under none, and one
-  path is fetched under at most 200 spellings per page, so a card cannot make the shared dev
-  server compile endless variants of one path.
+  path is fetched under at most 200 spellings within one reuse window (3 seconds; a spelling
+  ages out of the count after it), so a card cannot make the shared dev server compile endless
+  variants of one path and a long editing session is not cut off.
 
 The guest gate answers vite module paths from the same list (`guestMayFetchModule`): before, a
 guest could GET any `/src/` or `/@fs/` path, which included another canvas's private component

@@ -9,7 +9,7 @@ import { canonicalQuery, createModuleFetcher, heldInfoFromHeader, MAX_VARIANTS_P
 const ORIGIN = 'https://pad.example';
 const CV = 'cv_1';
 
-function setup(answer: (path: string, n: number) => Response) {
+function setup(answer: (path: string, n: number) => Response, clock: { now: number } = { now: 1_000_000 }) {
   const seen: Array<{ url: string; init?: RequestInit }> = [];
   const counts = new Map<string, number>();
   const fetchImpl = (async (url: string, init?: RequestInit) => {
@@ -19,7 +19,7 @@ function setup(answer: (path: string, n: number) => Response) {
     return answer(String(url), n);
   }) as unknown as typeof fetch;
   const sleeps: number[] = [];
-  const fetcher = createModuleFetcher({ origin: ORIGIN, canvasId: CV, fetchImpl, sleep: async (ms) => void sleeps.push(ms), retryDelaysMs: [1, 2, 3, 4] });
+  const fetcher = createModuleFetcher({ origin: ORIGIN, canvasId: CV, fetchImpl, sleep: async (ms) => void sleeps.push(ms), retryDelaysMs: [1, 2, 3, 4], now: () => clock.now });
   return { fetcher, seen, sleeps };
 }
 
@@ -173,6 +173,37 @@ describe('queries', () => {
     expect((await t.fetcher(`/src/canvas-${CV}/components/Card.tsx?r=1&n=${MAX_VARIANTS_PER_PATH}`)).status).toBe(429);
     expect((await t.fetcher(`/src/canvas-${CV}/components/Card.tsx?r=1&n=0`)).status).toBe(200);
     expect(t.seen).toHaveLength(MAX_VARIANTS_PER_PATH); // that one came from the page's own reuse
+  });
+
+  test('a spelling ages out of the count after the reuse window, so a long editing session is not cut off', async () => {
+    const clock = { now: 1_000_000 };
+    const t = setup(() => js(), clock);
+    const path = `/src/canvas-${CV}/components/Card.tsx`;
+    // A full window of spellings, then the next is refused.
+    for (let n = 0; n < MAX_VARIANTS_PER_PATH; n++) await t.fetcher(`${path}?r=1&n=${n}`);
+    expect((await t.fetcher(`${path}?r=1&n=${MAX_VARIANTS_PER_PATH}`)).status).toBe(429);
+    clock.now += 2_999; // still inside the reuse window
+    expect((await t.fetcher(`${path}?r=1&n=${MAX_VARIANTS_PER_PATH}`)).status).toBe(429);
+    clock.now += 1; // the window has passed: those spellings no longer count
+    expect((await t.fetcher(`${path}?r=1&n=${MAX_VARIANTS_PER_PATH}`)).status).toBe(200);
+    // And it carries on for as long as the editing does: a fresh revision a second, for a long while.
+    for (let i = 0; i < 1_000; i++) {
+      clock.now += 1_000;
+      expect((await t.fetcher(`${path}?r=${i + 2}&n=1`)).status).toBe(200);
+    }
+  });
+
+  test('a loop inside one window is still cut, window after window', async () => {
+    const clock = { now: 1_000_000 };
+    const t = setup(() => js(), clock);
+    const path = `/src/canvas-${CV}/components/Card.tsx`;
+    for (let round = 0; round < 3; round++) {
+      let refused = 0;
+      for (let n = 0; n < MAX_VARIANTS_PER_PATH * 3; n++) if ((await t.fetcher(`${path}?r=${round}&n=${n}`)).status === 429) refused++;
+      expect(refused).toBe(MAX_VARIANTS_PER_PATH * 2);
+      clock.now += 3_000;
+    }
+    expect(t.seen).toHaveLength(MAX_VARIANTS_PER_PATH * 3);
   });
 
   test('canonicalQuery on its own', () => {

@@ -19,10 +19,36 @@ export const FRAME_RUNTIME_PATH = '/src/component-frame/frame-runtime.tsx';
 /** `allow-same-origin` is the one flag that must never be here: it would give the frame the
  *  page's origin, its cookies and its DOM, which is the whole of what the frame is for.
  *  `allow-popups` is not here either: a window a card opens is a top-level request that carries
- *  the member's Lax cookie even from an opaque origin, and the app has GET routes that act
- *  (`/__recycle`). A link a person clicks in a card is opened by the page after a check
- *  (`linkToOpen`, the `open-link` message). */
-export const FRAME_SANDBOX = 'allow-scripts allow-forms';
+ *  the member's Lax cookie even from an opaque origin (`/__recycle`, which destroys the
+ *  workspace container, is a same-origin POST for that reason). A link a person clicks in a
+ *  card is opened by the page after a check (`linkToOpen`, the `open-link` message). */
+export const FRAME_SANDBOX = 'allow-scripts';
+
+/**
+ * What the frame may load or send, which is nothing: a card has no business reaching an address
+ * of its own choosing, and what it holds (its data, the sibling sources it was given) is exactly
+ * what a request to one would carry out. `default-src 'none'` closes `fetch`, XHR, WebSocket,
+ * EventSource, beacons, images, fonts, media, frames, objects and every other fetch the document
+ * makes; what is opened again is only what the frame itself needs:
+ *  - `script-src 'unsafe-inline' 'unsafe-eval' blob:`: the inline bootstrap, es-module-shims, which
+ *    runs each module as a blob, and libraries that compile expressions (vega). Code is the one
+ *    thing a card is for; the policy is about where bytes can go, not what runs;
+ *  - `style-src 'unsafe-inline'`: the theme, and React's inline `style` attributes;
+ *  - `img-src data: blob:` and `font-src data:`: what a card draws from its own data (SVG, a
+ *    chart's canvas, an inlined font) and the picture the frame makes of itself for `view_canvas`.
+ * `form-action 'none'` and no `allow-forms` close form submission, `base-uri 'none'` a rebased
+ * relative URL. Not closed by any CSP: navigating the frame itself (`location = url`), which the
+ * sandbox allows and the page sees afterwards (`ComponentFrame`'s navigated state), and WebRTC.
+ */
+export const FRAME_CSP = [
+  "default-src 'none'",
+  "script-src 'unsafe-inline' 'unsafe-eval' blob:",
+  "style-src 'unsafe-inline'",
+  'img-src data: blob:',
+  'font-src data:',
+  "form-action 'none'",
+  "base-uri 'none'",
+].join('; ');
 
 /** The pad's design tokens a card's inline styles read (`var(--surface)` …), by name. */
 export const THEME_TOKENS = [
@@ -139,7 +165,11 @@ function bootScript(): string {
  *  as text); `theme` is `themeCss(...)`. */
 export function frameSrcdoc(opts: { esmsSource: string; theme: string }): string {
   return (
+    // The policy is the first thing the document parses: it binds everything after it. The DNS
+    // prefetch switch is off because a prefetched host name is a request a policy does not see.
     '<!doctype html><html><head><meta charset="utf-8">' +
+    `<meta http-equiv="Content-Security-Policy" content="${FRAME_CSP}">` +
+    '<meta http-equiv="x-dns-prefetch-control" content="off">' +
     `<style>${opts.theme}${BASE_CSS}</style>` +
     `<script>${bootScript()}</script>` +
     `<script>${inlineScript(opts.esmsSource)}</script>` +

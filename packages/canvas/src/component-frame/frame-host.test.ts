@@ -6,7 +6,7 @@ import { describe, expect, test } from 'bun:test';
 
 import { FETCH_MODULE, GESTURE, LIST_COMPONENTS, OPEN_LINK, MODULE_RESULT, PLACE, READY, REPLY, SEND_TO_AGENT, SET_DATA, SET_DISPLAY_NAME, STATUS } from '../../shared/component-frame-messages';
 import type { HeldInfo } from '../held-component';
-import { createFrameHost, type FrameHandlers, GESTURE_MAX_MS, linkToOpen, MIN_ACTION_GAP_MS } from './frame-host';
+import { createFrameHost, type FrameHandlers, GESTURE_MAX_MS, linkToOpen, MIN_ACTION_GAP_MS, registrableDomain } from './frame-host';
 
 const flush = () => new Promise<void>((r) => setTimeout(r, 0));
 
@@ -27,13 +27,14 @@ function setup(opts: { userActive?: () => boolean; fetchModule?: (url: string) =
     ready: () => void calls.push(['ready', null]),
     openLink: (u) => void calls.push(['openLink', u]),
   };
-  const state = { active: true };
+  const state = { active: true, hitsCard: true };
   const host = createFrameHost({
     frameWindow: () => mine as unknown as Window,
     module: 'Card',
     canvasId: 'cv_1',
     frameSize: () => ({ w: 400, h: 300 }),
     pageOrigin: 'https://pad.example',
+    pressHitsCard: () => state.hitsCard,
     fetchModule: opts.fetchModule ?? (async () => ({ status: 200, body: 'export default 1' })),
     handlers,
     userActive: opts.userActive ?? (() => state.active),
@@ -90,6 +91,7 @@ describe('whose messages are read', () => {
       canvasId: 'cv_1',
       frameSize: () => ({ w: 400, h: 300 }),
       pageOrigin: 'https://pad.example',
+      pressHitsCard: () => true,
       fetchModule: async () => ({ status: 200, body: '' }),
       handlers: { setData: (p: unknown) => void calls.push(p) } as unknown as FrameHandlers,
       userActive: () => true,
@@ -201,6 +203,7 @@ describe('sendToAgent and place need a person', () => {
       canvasId: 'cv_1',
       frameSize: () => ({ w: 400, h: 300 }),
       pageOrigin: 'https://pad.example',
+      pressHitsCard: () => true,
       fetchModule: async () => ({ status: 200, body: '' }),
       handlers: { sendToAgent: async () => { throw new Error('No chat to reply to'); } } as unknown as FrameHandlers,
       userActive: () => true,
@@ -321,6 +324,7 @@ describe('snapshots (the board export draws a card from a picture its frame made
       canvasId: 'cv_1',
       frameSize: () => ({ w: 400, h: 300 }),
       pageOrigin: 'https://pad.example',
+      pressHitsCard: () => true,
       fetchModule: async () => ({ status: 200, body: '' }),
       handlers: {} as FrameHandlers,
       userActive: () => true,
@@ -403,6 +407,65 @@ describe('gestures need a person and stay in the card', () => {
     expect(kinds(t)).toEqual(['down', 'up']);
   });
 
+  test('a press where another shape lies over the card is dropped, and so is the drag that would follow', () => {
+    const t = setup();
+    t.state.hitsCard = false; // the board's topmost shape at that point is not this card
+    t.send(down(300, 200));
+    t.send(move());
+    t.send(up());
+    expect(kinds(t)).toEqual([]);
+    t.state.hitsCard = true;
+    t.send(down(10, 10));
+    expect(kinds(t)).toEqual(['down']);
+  });
+
+  test('the hit test is asked about the point the card named, in the frame\'s own pixels', () => {
+    const asked: Array<{ x: number; y: number }> = [];
+    const handlers = { gesture() {} } as unknown as FrameHandlers;
+    const mine = { postMessage() {} };
+    const host = createFrameHost({
+      frameWindow: () => mine as unknown as Window,
+      module: 'Card',
+      canvasId: 'cv_1',
+      frameSize: () => ({ w: 400, h: 300 }),
+      pageOrigin: 'https://pad.example',
+      pressHitsCard: (p) => (asked.push(p), true),
+      fetchModule: async () => ({ status: 200, body: '' }),
+      handlers,
+      userActive: () => true,
+    });
+    host.onMessage({ source: mine, data: down(123, 45) });
+    expect(asked).toEqual([{ x: 123, y: 45 }]);
+  });
+
+  test('a press carries no modifier key, a drag only shift, so a card cannot ask for a clone, an extended selection or a menu', () => {
+    const t = setup();
+    const gestures = () => t.calls.filter(([k]) => k === 'gesture').map(([, g]) => g as Record<string, unknown>);
+    const mods = { shift: true, alt: true, ctrl: true, meta: true };
+    t.send({ ...down(), ...mods });
+    t.send({ ...move(), ...mods });
+    t.send({ ...up(), ...mods });
+    const [d, m, u] = gestures();
+    for (const key of ['shift', 'alt', 'ctrl', 'meta']) expect(d).not.toHaveProperty(key);
+    expect(m).toMatchObject({ kind: 'move', shift: true });
+    expect(u).toMatchObject({ kind: 'up', shift: true });
+    for (const g of [m, u]) for (const key of ['alt', 'ctrl', 'meta']) expect(g).not.toHaveProperty(key);
+    // The point and the pointer still come through.
+    expect(d).toMatchObject({ kind: 'down', x: 10, y: 10, pointerId: 1, button: 0 });
+  });
+
+  test('a wheel needs a live click as well as ctrl', () => {
+    const t = setup();
+    const wheel = { type: GESTURE, kind: 'wheel', x: 10, y: 10, deltaY: -5, ctrl: true };
+    t.state.active = false;
+    t.send(wheel);
+    expect(kinds(t)).toEqual([]);
+    t.state.active = true;
+    t.send(wheel);
+    expect(kinds(t)).toEqual(['wheel']);
+    expect(t.calls.find(([k]) => k === 'gesture')?.[1]).toMatchObject({ ctrl: true }); // the zoom keeps its ctrl
+  });
+
   test('a wheel passes only with ctrl and inside the card', () => {
     const t = setup();
     const wheel = (x: number, y: number, ctrl?: boolean) => ({ type: GESTURE, kind: 'wheel', x, y, deltaY: -5, ...(ctrl === undefined ? {} : { ctrl }) });
@@ -464,6 +527,41 @@ describe('links', () => {
     expect(linkToOpen('https://example.com/a b', origin)).toBe('https://example.com/a%20b');
     expect(linkToOpen('http://example.com', origin)).toBe('http://example.com/');
     expect(linkToOpen('https://example.com/', 'not an origin')).toBeNull();
+  });
+
+  test('nothing under the app\'s registrable domain is opened: its apex, siblings and a trailing-dot spelling', () => {
+    const origin = 'https://app.cedarpad.example';
+    for (const raw of [
+      'https://cedarpad.example/',
+      'https://www.cedarpad.example/',
+      'https://other.cedarpad.example/x',
+      'https://a.b.cedarpad.example/x',
+      'https://app.cedarpad.example./__recycle', // the same host to a resolver
+      'https://CEDARPAD.EXAMPLE/',
+      'http://cedarpad.example:8080/',
+    ]) {
+      expect(linkToOpen(raw, origin)).toBeNull();
+    }
+    expect(linkToOpen('https://notcedarpad.example/', origin)).toBe('https://notcedarpad.example/');
+    expect(linkToOpen('https://cedarpad.example.evil.test/', origin)).toBe('https://cedarpad.example.evil.test/');
+    expect(linkToOpen('https://github.com/x/y', origin)).toBe('https://github.com/x/y');
+  });
+
+  test('the registrable domain: two labels, three under a country code\'s second level, a literal or one label whole', () => {
+    expect(registrableDomain('app.cedarpad.com')).toBe('cedarpad.com');
+    expect(registrableDomain('cedarpad.com')).toBe('cedarpad.com');
+    expect(registrableDomain('A.B.Example.CO.UK.')).toBe('example.co.uk');
+    expect(registrableDomain('pad.example.com.au')).toBe('example.com.au');
+    expect(registrableDomain('localhost')).toBe('localhost');
+    expect(registrableDomain('127.0.0.1')).toBe('127.0.0.1');
+    expect(registrableDomain('[::1]')).toBe('[::1]');
+    // A page on a country-code second level: its siblings are refused, another registrant's is not.
+    expect(linkToOpen('https://other.example.co.uk/', 'https://pad.example.co.uk')).toBeNull();
+    expect(linkToOpen('https://another.co.uk/', 'https://pad.example.co.uk')).toBe('https://another.co.uk/');
+    // A page on an address or localhost: a link to the same host is the app's own.
+    expect(linkToOpen('http://localhost:3000/__recycle', 'http://localhost:5173')).toBeNull();
+    expect(linkToOpen('http://127.0.0.1:3000/', 'http://127.0.0.1:5173')).toBeNull();
+    expect(linkToOpen('https://example.test/', 'http://localhost:5173')).toBe('https://example.test/');
   });
 
   test('a loop of links is cut', () => {

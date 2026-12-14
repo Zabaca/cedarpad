@@ -76,6 +76,9 @@ export interface FrameHostDeps {
   /** The frame's own box in its own CSS pixels (what a gesture's point is measured in), or null
    *  when it has none. A press must land inside it. */
   frameSize: () => { w: number; h: number } | null;
+  /** The topmost shape of the board at a point of the frame (in the frame's own CSS pixels) is
+   *  this card. A press elsewhere would be a drag of something else, synced to everyone. */
+  pressHitsCard: (point: { x: number; y: number }) => boolean;
   now?: () => number;
 }
 
@@ -84,8 +87,8 @@ export interface FrameHostDeps {
  * The frame has no `allow-popups` (a window a card opens is a top-level request from an opaque
  * origin that still carries the member's Lax cookie, and the app has GET routes that do things),
  * so the frame hands the click to the page, which opens only a plain web link to another site:
- * http or https, no credentials in it, and not this app's own host (a relative link in the frame
- * resolves against the page, so `/__recycle` and every other route of the app lands here).
+ * http or https, no credentials in it, and nothing under the app's registrable domain (a relative
+ * link in the frame resolves against the page, so every route of the app lands there).
  */
 export function linkToOpen(raw: string, pageOrigin: string): string | null {
   let url: URL;
@@ -98,8 +101,33 @@ export function linkToOpen(raw: string, pageOrigin: string): string | null {
   }
   if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
   if (url.username || url.password) return null;
-  if (url.hostname === page.hostname || url.hostname === '' || url.hostname.endsWith(`.${page.hostname}`)) return null;
+  if (url.hostname === '') return null;
+  // Not the app's own site: any host under the page's registrable domain (the app, its apex and
+  // every sibling the same cookies or routes could reach), not only the page's own host.
+  if (registrableDomain(url.hostname) === registrableDomain(page.hostname)) return null;
   return url.href;
+}
+
+/** Second-level labels that sit under a country code (`co.uk`, `com.au`): one more label is the
+ *  registrable part there. A short list on purpose: a suffix that is not on it is read as two
+ *  labels, which refuses every site under that suffix, never fewer than the app's own. */
+const SECOND_LEVEL = new Set(['co', 'com', 'org', 'net', 'gov', 'edu', 'ac', 'or', 'ne', 'go']);
+
+/**
+ * The registrable domain of a host: its last two labels (`cedarpad.com` for `app.cedarpad.com`),
+ * three under a country code's second level (`example.co.uk`). A trailing dot (`host.`, the same
+ * host to a resolver) is removed, an IP address or a one-label host (`localhost`) is itself.
+ * Not the public suffix list, which would be a dependency for a check that errs toward refusing.
+ */
+export function registrableDomain(hostname: string): string {
+  const host = hostname.toLowerCase().replace(/\.+$/, '');
+  if (host.includes(':') || /^\d+(\.\d+){3}$/.test(host)) return host; // an IPv6 or IPv4 literal
+  const labels = host.split('.');
+  if (labels.length <= 2) return host;
+  const tld = labels[labels.length - 1] as string;
+  const second = labels[labels.length - 2] as string;
+  const take = tld.length === 2 && SECOND_LEVEL.has(second) ? 3 : 2;
+  return labels.slice(-take).join('.');
 }
 
 /** A token bucket: `capacity` at once, refilled at `perSecond`. */
@@ -194,7 +222,16 @@ export function createFrameHost(deps: FrameHostDeps): FrameHost {
     const size = deps.frameSize();
     return !!size && g.x >= 0 && g.y >= 0 && g.x <= size.w && g.y <= size.h;
   };
-  function gestureAllowed(g: Gesture): boolean {
+  /** What the editor is given of a gesture: the point and the pointer, and a press carries no
+   *  modifier at all (shift extends a selection, alt clones, ctrl and meta open menus and pick
+   *  tools), a drag none but shift (which constrains an axis). A wheel keeps ctrl: it is the zoom. */
+  const forwarded = (g: Gesture): Gesture => {
+    const { shift, alt, ctrl, meta, ...rest } = g;
+    if (g.kind === 'wheel') return g;
+    return g.kind === 'down' ? rest : { ...rest, ...(shift ? { shift } : {}) };
+  };
+  /** The gesture to hand the editor, or null when it is refused. */
+  function gestureFor(g: Gesture): Gesture | null {
     if (pressed && now() - pressed.at > GESTURE_MAX_MS) {
       stale = pressed.pointerId;
       pressed = null;
@@ -202,18 +239,21 @@ export function createFrameHost(deps: FrameHostDeps): FrameHost {
     // The person's own release of a press that outlived its allowance still ends the drag in the editor.
     if (g.kind === 'up' && !pressed && stale === (g.pointerId ?? 0)) {
       stale = null;
-      return true;
+      return forwarded(g);
     }
-    if (g.kind === 'wheel') return !!g.ctrl && inside(g) && buckets.wheel.take();
+    // The zoom is a click's too: a wheel changes the board's camera for the member.
+    if (g.kind === 'wheel') return g.ctrl && deps.userActive() && inside(g) && buckets.wheel.take() ? forwarded(g) : null;
     if (g.kind === 'down') {
-      if (pressed || !deps.userActive() || !inside(g)) return false;
-      if (!buckets.gesture.take()) return false;
+      // The point must be on this card in the board, not on what lies over it (a card's box can be
+      // partly covered by another shape, which a press there would select and drag instead).
+      if (pressed || !deps.userActive() || !inside(g) || !deps.pressHitsCard({ x: g.x, y: g.y })) return null;
+      if (!buckets.gesture.take()) return null;
       pressed = { pointerId: g.pointerId ?? 0, at: now() };
-      return true;
+      return forwarded(g);
     }
-    if (!pressed || pressed.pointerId !== (g.pointerId ?? 0)) return false;
+    if (!pressed || pressed.pointerId !== (g.pointerId ?? 0)) return null;
     if (g.kind === 'up') pressed = null;
-    return buckets.gesture.take() || g.kind === 'up';
+    return buckets.gesture.take() || g.kind === 'up' ? forwarded(g) : null;
   }
 
   async function answerFetch(id: string, url: string): Promise<void> {
@@ -259,9 +299,11 @@ export function createFrameHost(deps: FrameHostDeps): FrameHost {
       case STATUS:
         if (buckets.small.take()) h.status(m.status);
         return;
-      case GESTURE:
-        if (gestureAllowed(m)) h.gesture(m);
+      case GESTURE: {
+        const g = gestureFor(m);
+        if (g) h.gesture(g);
         return;
+      }
       case OPEN_LINK: {
         const target = linkToOpen(m.url, deps.pageOrigin);
         if (target && deps.userActive() && buckets.link.take()) h.openLink(target);

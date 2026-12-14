@@ -30,6 +30,7 @@ const HANDLERS: Omit<ComponentFrameHandlers, 'held' | 'status'> = {
   place: nothing('canvas to place on'),
   listComponents: async () => [],
   gesture: () => {},
+  hitsCard: () => false, // no board: nothing to drag
 };
 
 export function ComponentPreview({ module, canvasId }: { module: string; canvasId: string }) {
