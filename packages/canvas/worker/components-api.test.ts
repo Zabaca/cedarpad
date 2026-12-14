@@ -57,7 +57,7 @@ describe('the edge component listing', () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { components: string[]; details: { name: string; description: string; tier: string }[] };
 
-    expect(body.details).toContainEqual({ name: 'SalesCard', description: 'Quarterly sales.', tier: 'own' });
+    expect(body.details).toContainEqual({ name: 'SalesCard', description: 'Quarterly sales.', tier: 'own', writtenBy: 'member' });
     // The platform tier, which lives only on the image, is in the answer too.
     expect(body.details.find((d) => d.name === 'MarkdownCard')?.tier).toBe('base');
     // `components` is the bare-name list existing callers already read.
@@ -81,7 +81,7 @@ describe('the edge component listing', () => {
     const res = await handleComponentsApi(db, MEMBER, ws.id, 'default');
     expect(res.status).toBe(200);
     const { details } = (await res.json()) as { details: { name: string; tier: string }[] };
-    expect(details).toContainEqual({ name: 'SharedCard', description: 'The workspace copy.', tier: 'shared' });
+    expect(details).toContainEqual({ name: 'SharedCard', description: 'The workspace copy.', tier: 'shared', writtenBy: 'member' });
     expect(details.find((d) => d.name === 'MarkdownCard')?.tier).toBe('base');
   });
 
