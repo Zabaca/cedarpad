@@ -3,7 +3,7 @@
 // answered the same 404 as a chat that does not exist, on every chat route.
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { broadcastChatEvent, chatHub, handleRequest, onSessionStart, setCanvasRoomOpener, setChatTurnDispatcher } from './bridge.ts';
+import { broadcastChatEvent, chatHub, handleRequest, onSessionStart, setCanvasRoomOpener, setChatMadeShapeIds, setChatTurnDispatcher } from './bridge.ts';
 import { createStore } from '../src/store.ts';
 import type { CanvasShape } from '../src/shapes.ts';
 import type { RemoteCanvasStore } from '../src/remote-store.ts';
@@ -34,6 +34,7 @@ beforeEach(() => {
 afterEach(() => {
   restore();
   setCanvasRoomOpener(null);
+  setChatMadeShapeIds(null);
   chatHub.resetForTests();
 });
 
@@ -213,6 +214,84 @@ describe('a chat with a conversation and no recorded canvas', () => {
     onSessionStart(c, 'sess_old12');
     const res = await as(`/api/chat/${c}/transcript`, { headers: { 'x-canvas-id': 'cv_mine', 'x-canvas-hidden': 'not json' } });
     expect(res.status).toBe(404);
+  });
+
+  // A card is only a claim, so what the chat made vouches for one: its room holds a shape the chat's own
+  // history says it made. The history here is the minimal producer shape, ids and nothing else.
+  const nameCanvas = (chatId: string, canvas: string, allowed: string[], hidden: string[]) =>
+    as(`/api/chat/${chatId}/interrupt`, { method: 'POST', body: '{}', headers: { 'x-canvas-id': canvas, 'x-canvas-hidden': JSON.stringify(hidden) } }, JSON.stringify(allowed));
+  const note = (id: string): CanvasShape => ({ id, type: 'note', x: 0, y: 0, text: 'n', color: 'yellow' }) as CanvasShape;
+
+  test('a forged card on a canvas hidden from the caller does not hold the real chat off', async () => {
+    const c = id('chat_old13');
+    rooms({ cv_mine: [card(c), note('shape:agent_made1')], cv_forged: [card(c)] });
+    setChatMadeShapeIds(async () => new Set(['shape:agent_made1']));
+    onSessionStart(c, 'sess_old13');
+    expect((await nameCanvas(c, 'cv_mine', ['default', 'cv_mine'], ['cv_forged'])).status).toBe(200);
+    expect(chatHub.canvasOf(c)).toBe('cv_mine');
+  });
+
+  test('a forged card on a canvas of the forger\'s own cannot take the chat from the canvas that holds the real one', async () => {
+    const c = id('chat_old14');
+    rooms({ cv_mine: [card(c), note('shape:agent_made2')], cv_forged: [card(c)] });
+    setChatMadeShapeIds(async () => new Set(['shape:agent_made2']));
+    onSessionStart(c, 'sess_old14');
+    // The forger may open both canvases and names their own.
+    expect((await nameCanvas(c, 'cv_forged', ['default', 'cv_mine', 'cv_forged'], [])).status).toBe(404);
+    expect(chatHub.canvasOf(c)).toBeUndefined();
+    const send = await as(`/api/chat/${c}/send`, { method: 'POST', body: JSON.stringify({ message: 'hi' }), headers: { 'x-canvas-id': 'cv_forged', 'x-canvas-hidden': '[]' } }, JSON.stringify(['default', 'cv_mine', 'cv_forged']));
+    expect(send.status).toBe(404);
+    expect(dispatched).toEqual([]);
+    // The real one still binds, from the canvas that holds it.
+    expect((await nameCanvas(c, 'cv_mine', ['default', 'cv_mine', 'cv_forged'], [])).status).toBe(200);
+    expect(chatHub.canvasOf(c)).toBe('cv_mine');
+  });
+
+  test('a card whose canvas copies the chat\'s shapes cannot be told from the real one and binds nothing', async () => {
+    const c = id('chat_old15');
+    rooms({ cv_mine: [card(c), note('shape:agent_made3')], cv_forged: [card(c), note('shape:agent_made3')] });
+    setChatMadeShapeIds(async () => new Set(['shape:agent_made3']));
+    onSessionStart(c, 'sess_old15');
+    expect((await nameCanvas(c, 'cv_mine', ['default', 'cv_mine'], ['cv_forged'])).status).toBe(404);
+    expect(chatHub.canvasOf(c)).toBeUndefined();
+  });
+
+  test('a refused bind reads each canvas once, and the requests after it read none', async () => {
+    const c = id('chat_old16');
+    const opened: string[] = [];
+    setCanvasRoomOpener(async (canvasId) => {
+      opened.push(canvasId);
+      const inner = createStore(canvasId === 'cv_mine' || canvasId === 'cv_p1' ? [card(c)] : []);
+      return { getState: inner.getState, upsert: inner.upsert, remove: inner.remove, clear: inner.clear, flush: async () => {} } as RemoteCanvasStore;
+    });
+    onSessionStart(c, 'sess_old16');
+    const hidden = ['cv_p1', 'cv_p2', 'cv_p3'];
+    expect((await nameCanvas(c, 'cv_mine', ['default', 'cv_mine'], hidden)).status).toBe(404);
+    expect(opened.sort()).toEqual(['cv_mine', 'cv_p1', 'cv_p2', 'cv_p3', 'default']); // one read per canvas of the workspace, once
+    for (const route of ['interrupt', 'config']) {
+      const res = await as(`/api/chat/${c}/${route}`, { method: 'POST', body: '{}', headers: { 'x-canvas-id': 'cv_mine', 'x-canvas-hidden': JSON.stringify(hidden) } });
+      expect(res.status).toBe(404);
+    }
+    expect((await post(`/api/chat/${c}/send`, { message: 'hi' }, { 'x-canvas-id': 'cv_mine', 'x-canvas-hidden': JSON.stringify(hidden) })).status).toBe(404);
+    expect((await nameCanvas(c, 'default', ['default', 'cv_mine'], hidden)).status).toBe(404);
+    expect(opened).toHaveLength(5);
+    expect(dispatched).toEqual([]);
+  });
+
+  test('a bind that succeeds is kept with the chat, so the requests after it read no canvas', async () => {
+    const c = id('chat_old17');
+    const opened: string[] = [];
+    setCanvasRoomOpener(async (canvasId) => {
+      opened.push(canvasId);
+      const inner = createStore(canvasId === 'cv_mine' ? [card(c)] : []);
+      return { getState: inner.getState, upsert: inner.upsert, remove: inner.remove, clear: inner.clear, flush: async () => {} } as RemoteCanvasStore;
+    });
+    onSessionStart(c, 'sess_old17');
+    expect((await nameCanvas(c, 'cv_mine', ['default', 'cv_mine'], ['cv_p1'])).status).toBe(200);
+    expect(opened).toHaveLength(3);
+    expect((await nameCanvas(c, 'cv_mine', ['default', 'cv_mine'], ['cv_p1'])).status).toBe(200);
+    expect((await nameCanvas(c, 'cv_mine', ['default'], ['cv_p1', 'cv_mine'])).status).toBe(404);
+    expect(opened).toHaveLength(3);
   });
 
   test('a room that cannot be read refuses', async () => {

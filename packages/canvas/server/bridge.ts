@@ -16,6 +16,8 @@ import type { RemoteCanvasStore } from '../src/remote-store.ts';
 import { BlobStore, selectBackend } from './blob-store.ts';
 import { type CanvasSubscriber, type ScreenshotChannel, createScreenshotChannels } from './screenshot-channel.ts';
 import { createChatHub } from './chat-hub.ts';
+import { createChatHomeIndex, shapeIdsInHistory } from './chat-home.ts';
+import { findSessionJsonl } from './session-jsonl.ts';
 import { sseComment } from './sse.ts';
 import { ChatMetaStore } from './chat-meta.ts';
 import { PersistSink } from './persistable.ts';
@@ -322,28 +324,30 @@ function hiddenCanvasesOf(req: Request): string[] | null {
   return null;
 }
 
-/** Does this canvas's room hold a card for this chat (the card's shape id, or an attached card's
- *  `chatId`)? A room that cannot be read answers `whenUnreadable`. */
-async function canvasHoldsChat(canvasId: string, chatId: string, whenUnreadable: boolean): Promise<boolean> {
-  try {
-    const { shapes } = (await openCanvasRoom(canvasId)).getState();
-    return shapes.some((s) => s.type === 'chat' && (s.id === chatId || s.chatId === chatId));
-  } catch {
-    return whenUnreadable;
-  }
+/** The shape ids a chat's own recorded turns say it made (what vouches for its card, see
+ *  `chat-home.ts`). A history that cannot be read says none. */
+async function madeShapeIdsOf(chatId: string): Promise<ReadonlySet<string>> {
+  const sessionId = chatMeta.get(chatId).sessionId;
+  if (!sessionId) return new Set();
+  let text = '';
+  for (const path of await findSessionJsonl(SESSIONS_DIR, sessionId)) text += `\n${await Bun.file(path).text()}`;
+  return shapeIdsInHistory(text);
+}
+let chatMadeShapeIds = madeShapeIdsOf;
+
+/** Test seam, as `setCanvasRoomOpener` is: pass null to restore production. */
+export function setChatMadeShapeIds(fn: ((chatId: string) => Promise<ReadonlySet<string>>) | null): void {
+  chatMadeShapeIds = fn ?? madeShapeIdsOf;
 }
 
-/** May a chat that kept no canvas bind to `canvasId` for this caller? Its room holds the chat's
- *  card, and no canvas the caller may not open does: a card is only a claim (anyone who knows a
- *  chat's id can put one on their own canvas), so the claim stands only when nobody out of the
- *  caller's sight has the real one. A hidden room that cannot be read counts as holding it. */
-async function mayBindTo(req: Request, canvasId: string, chatId: string): Promise<boolean> {
-  const hidden = hiddenCanvasesOf(req);
-  if (!hidden) return false;
-  if (!(await canvasHoldsChat(canvasId, chatId, false))) return false;
-  const heldHidden = await Promise.all(hidden.map((id) => canvasHoldsChat(id, chatId, true)));
-  return !heldHidden.some(Boolean);
-}
+/** The home of a chat that kept no canvas (`chat-home.ts`): decided once, for every caller, from
+ *  every canvas of the workspace, and kept for a while so a refused bind rereads nothing. */
+const BIND_ANSWER_MS = 30_000;
+const chatHomes = createChatHomeIndex({
+  openRoom: (canvasId) => openCanvasRoom(canvasId),
+  madeShapeIds: (chatId) => chatMadeShapeIds(chatId),
+  ttlMs: BIND_ANSWER_MS,
+});
 
 /** Keep the canvas a chat is on with the chat, so the binding survives a recycle. */
 function rememberCanvas(chatId: string, canvasId: string): void {
@@ -356,8 +360,9 @@ function rememberCanvas(chatId: string, canvasId: string): void {
 
 /** Is this chat on a canvas the caller may not open? A chat with a conversation but no recorded
  *  canvas (one from before chats kept theirs) is not the default canvas's: it binds to the canvas
- *  the request names only when that canvas allows the caller and holds the chat's card and no
- *  canvas hidden from the caller does (see `mayBindTo`), and is refused otherwise. A chat with no conversation yet has nothing to read and binds on its send.
+ *  the request names only when that canvas allows the caller and is the chat's home, the one
+ *  canvas its card (vouched for by the chat's own history) is on (see `chat-home.ts`), and is
+ *  refused otherwise. A chat with no conversation yet has nothing to read and binds on its send.
  *  The answer to the caller is the same 404 an unknown chat gets. */
 async function chatRefused(req: Request, ...chatIds: string[]): Promise<Response | null> {
   const allowed = allowedCanvasesOf(req);
@@ -368,7 +373,10 @@ async function chatRefused(req: Request, ...chatIds: string[]): Promise<Response
       if (!allowed.has(canvas)) return json({ error: 'not found' }, 404);
     } else if (chatMeta.get(id).sessionId) {
       const named = req.headers.get(CANVAS_ID_HEADER) ?? new URL(req.url).searchParams.get('canvas');
-      if (!named || !allowed.has(named) || !(await mayBindTo(req, named, id))) return json({ error: 'not found' }, 404);
+      const hidden = hiddenCanvasesOf(req);
+      if (!named || !allowed.has(named) || !hidden) return json({ error: 'not found' }, 404);
+      // Every canvas of the workspace: the ones this caller may open and the ones they may not.
+      if ((await chatHomes.homeOf(id, [...new Set([...allowed, ...hidden])])) !== named) return json({ error: 'not found' }, 404);
       rememberCanvas(id, named);
     }
   }

@@ -32,9 +32,9 @@ export const CANVAS_ALLOWED_HEADER = 'x-canvas-allowed';
 /**
  * The workspace's canvases this member may NOT open (private to someone else), a JSON array of
  * canvas ids, stamped by the edge next to `x-canvas-allowed` and stripped from a client's copy the
- * same way. It never reaches a client. The bridge reads those rooms before it binds a chat that
- * kept no canvas, so a card forged on a canvas the member can open cannot claim a chat whose real
- * card sits on one they cannot. Absent next to an allowed list means no bind.
+ * same way. It never reaches a client. With the allowed list it names every canvas of the
+ * workspace, which the bridge reads (once per chat, `server/chat-home.ts`) to find where a chat
+ * that kept no canvas has its card, whoever asks. Absent next to an allowed list means no bind.
  */
 export const CANVAS_HIDDEN_HEADER = 'x-canvas-hidden';
 /** Stamped by the edge on a guest-session proxy: confines the chat SSE fan-out to this canvas. */
