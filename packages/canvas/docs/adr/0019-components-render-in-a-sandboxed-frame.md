@@ -43,7 +43,9 @@ session. The page is the only thing between a card's code and the app, through t
   address (`viewerOf`), and `localStorage` inside it is an in-memory stand-in.
 - **The gesture channel is gated the same way.** A `gesture` drives tldraw's tools as the member,
   so the page takes a `down` only while a person's click is live, the point is inside the card's
-  own box and the board's topmost shape there is this card (not another shape lying over it); a
+  own box and the board's select tool would take the press for this card (`cardIsAt` asks what
+  tldraw asks, with its options and in its order: not a selection or shape handle, another shape
+  over the card, the edge of a hollow outline or a stroke within the hit margin); a
   `move` or `up` only for the pointer of an accepted `down` (at most 30 seconds); and a `wheel`
   only with ctrl, a live click and the point inside the box, each under a rate limit. What is
   handed to the editor drops modifier keys: none on a press (shift, alt, ctrl and meta would
@@ -80,7 +82,9 @@ session. The page is the only thing between a card's code and the app, through t
   `import`, with plain-token values); a dependency or core file is fetched under none, and one
   path is fetched under at most 200 spellings within one reuse window (3 seconds; a spelling
   ages out of the count after it), so a card cannot make the shared dev server compile endless
-  variants of one path and a long editing session is not cut off.
+  variants of one path and a long editing session is not cut off. A spelling not seen before is
+  also held to a page-wide rate (a burst of 300, then 40 a second), since the per-path count
+  barely binds once spellings age out.
 
 The guest gate answers vite module paths from the same list (`guestMayFetchModule`): before, a
 guest could GET any `/src/` or `/@fs/` path, which included another canvas's private component

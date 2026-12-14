@@ -76,8 +76,8 @@ export interface FrameHostDeps {
   /** The frame's own box in its own CSS pixels (what a gesture's point is measured in), or null
    *  when it has none. A press must land inside it. */
   frameSize: () => { w: number; h: number } | null;
-  /** The topmost shape of the board at a point of the frame (in the frame's own CSS pixels) is
-   *  this card. A press elsewhere would be a drag of something else, synced to everyone. */
+  /** The board's select tool would take a press at a point of the frame (in the frame's own CSS pixels) for
+   *  this card (see `cardIsAt`). A press elsewhere would be a drag of something else, synced to everyone. */
   pressHitsCard: (point: { x: number; y: number }) => boolean;
   now?: () => number;
 }
