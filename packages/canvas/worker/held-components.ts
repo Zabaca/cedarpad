@@ -27,6 +27,7 @@ import { getWorkspace } from '../web-poc/lib/db/queries/workspaces.ts';
 import { resolveCanvas } from './access.ts';
 import { componentStore } from './component-store.ts';
 import { d1RecordStore, type RecordStore } from './record-store.ts';
+import { fromThisSite, fromThisSiteAsJson } from './same-site.ts';
 import { DEFAULT_CANVAS_ID } from './shell-routing.ts';
 
 /** Any path that ends in a canvas's own component directory and one file name, whatever
@@ -117,15 +118,6 @@ export function parseHeldSourcePath(pathname: string): string | null {
   }
 }
 
-/** This site's own page is asking: the request says it is same-origin. */
-function fromThisSite(request: Request): boolean {
-  const origin = request.headers.get('origin');
-  const site = request.headers.get('sec-fetch-site');
-  if (origin === null && site === null) return false;
-  if (origin !== null && origin !== new URL(request.url).origin) return false;
-  return site === null || site === 'same-origin';
-}
-
 const canOpen = async (db: Database, user: { id: string }, workspaceId: string, canvasId: string): Promise<boolean> =>
   canvasId === DEFAULT_CANVAS_ID ? (await getWorkspace(db, workspaceId, user.id)) !== null : (await resolveCanvas(db, workspaceId, canvasId, user.id)) !== null;
 
@@ -187,12 +179,6 @@ export async function handleHeldSource(
 }
 
 const ApproveBody = z.object({ rev: z.number().int().positive() });
-
-/** This site's own page asking, with a JSON body: the two things a form or a script on another
- *  site cannot both do with a member's cookie. The cookie is SameSite=Lax, which already
- *  keeps it off another site's POST; this does not rest on that alone. */
-const fromThisSiteAsJson = (request: Request): boolean =>
-  fromThisSite(request) && (request.headers.get('content-type') ?? '').split(';')[0]?.trim().toLowerCase() === 'application/json';
 
 /**
  * A member approves ONE version of a held Component on a canvas they can open. Members only,

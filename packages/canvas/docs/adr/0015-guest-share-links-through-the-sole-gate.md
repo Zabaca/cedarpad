@@ -112,3 +112,5 @@ approves it or restores a version a member wrote.
   approval remain, for what a card can still show and do on a click, until the later steps
   remove them; a guest's browser is also no longer served another canvas's component source by
   the gate's vite-path allowance.
+
+- **A member's turn on a shared canvas asks before it reaches outward** (ADR-0018). What a guest wrote on the canvas is read by a member's agent, so such a turn is tainted and confirms `write_skill`, `promote_component`, component writes, deleting shapes, web fetch and search and outside MCP tools with the member who started it. A guest's own turn is not offered the web tools.

@@ -478,6 +478,87 @@
   word-break: break-word;
 }
 
+/* A tainted turn asking before an outward tool runs (`confirm` event). Warning-edged, not a
+   chip: it is the one item in the log that waits for the person, so it has to read as a
+   question and not as something that already happened. */
+.confirm-card {
+  margin: 4px 8px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--warning) 7%, transparent);
+  color: var(--text);
+  min-width: 0;
+}
+.confirm-card.allow,
+.confirm-card.deny,
+.confirm-card.timeout {
+  border-color: var(--line);
+  background: transparent;
+  color: var(--muted);
+}
+.confirm-summary {
+  font-weight: 600;
+  word-break: break-word;
+}
+.confirm-glyph {
+  color: var(--warning);
+  margin-right: 6px;
+}
+.confirm-why {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.confirm-detail summary {
+  margin-top: 4px;
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 11px;
+}
+.confirm-detail pre {
+  margin: 3px 0 0;
+  padding: 6px 8px;
+  max-height: 200px;
+  overflow: auto;
+  background: var(--void);
+  color: var(--muted);
+  font: inherit;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.confirm-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+.confirm-actions button {
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+}
+.confirm-actions .confirm-allow {
+  color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning) 45%, transparent);
+}
+.confirm-actions button:hover {
+  background: var(--raised);
+}
+.confirm-result,
+.confirm-note {
+  margin-top: 6px;
+  font-size: 11px;
+}
+.confirm-note {
+  color: var(--danger);
+}
+
 /* Subagent items nest under their Task chip: indented with a left rule. */
 .bubble.nested,
 .tool-chip.nested {

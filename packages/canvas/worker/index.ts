@@ -32,9 +32,10 @@ import { evictGuestSockets, handleSyncUpgrade, parseSyncPath } from './sync-api.
 import { handleCanvasAsset, parseAssetPath } from './canvas-assets.ts';
 import { isWorkspaceBlobPath, parseWorkspaceBlobPath } from '../shared/workspace-blob.ts';
 import { handleWorkspaceBlob } from './workspace-blobs-api.ts';
-import { getActiveShareLink } from '../web-poc/lib/db/queries/share-links.ts';
+import { canvasIsExposed, getActiveShareLink } from '../web-poc/lib/db/queries/share-links.ts';
 import { ensureHuddleWorker, handleGuestHuddleJoin, handleHuddleJoin } from './huddle.ts';
 import { IS_CHAT_SEND, effectiveMcpTokens, withMcpTokensHeader } from './mcp-tokens-proxy.ts';
+import { IS_CHAT_CONFIRM, fromThisSiteAsJson } from './same-site.ts';
 import { proxiedRequestEvent, track } from './analytics.ts';
 import {
   DEFAULT_CANVAS_ID,
@@ -51,6 +52,7 @@ import {
   BRIDGE_ROUTES,
   CANVAS_AUTHOR_HEADER,
   CANVAS_ALLOWED_HEADER,
+  CANVAS_EXPOSED_HEADER,
   CANVAS_HIDDEN_HEADER,
   CANVAS_ID_HEADER,
   CANVAS_VIEWER_HEADER,
@@ -372,6 +374,7 @@ export default {
             guestProxied.headers.delete(CANVAS_VIEWER_HEADER);
             guestProxied.headers.delete(CANVAS_ALLOWED_HEADER);
             guestProxied.headers.delete(CANVAS_HIDDEN_HEADER);
+            guestProxied.headers.delete(CANVAS_EXPOSED_HEADER);
             // Nor a member as author: a guest's writes carry the LINK's mark, written here over
             // anything the client sent, never a forged member's. The mark is what holds a
             // Component a guest wrote back from a member's browser (worker/held-components.ts).
@@ -736,6 +739,13 @@ export default {
       return serveCanvasContainer(request, env, coords);
     }
 
+    // A member's answer to a confirm card (server/confirm-broker.ts) is a decision about what their
+    // agent may do as them, so it must come from this site's own page with a JSON body, like the
+    // approval of a held Component. The bridge still decides who may answer.
+    if (request.method === 'POST' && IS_CHAT_CONFIRM.test(url.pathname) && !fromThisSiteAsJson(request)) {
+      return Response.json({ error: 'forbidden' }, { status: 403 });
+    }
+
     // ADR-0013 train 2 (#176): the chat send path (the pad's <ChatView>) gets the workspace's
     // connected external-MCP tokens — "no tokens ⇒ untouched".
     const isChatSend = request.method === 'POST' && IS_CHAT_SEND.test(url.pathname);
@@ -745,7 +755,7 @@ export default {
     // The edge-owned headers below are answers the edge alone writes, so a client-sent copy of
     // any of them must never survive into the container — on ANY request, not only a send.
     // Cloning is skipped entirely when the client sent none (the overwhelmingly common case).
-    const forged = [CANVAS_VIEWER_HEADER, CANVAS_AUTHOR_HEADER, CANVAS_ALLOWED_HEADER, CANVAS_HIDDEN_HEADER];
+    const forged = [CANVAS_VIEWER_HEADER, CANVAS_AUTHOR_HEADER, CANVAS_ALLOWED_HEADER, CANVAS_HIDDEN_HEADER, CANVAS_EXPOSED_HEADER];
     // Chats follow canvas access: the container is told which canvases this session may open, and
     // holds a chat on any other back from it (server/bridge.ts `chatRefused`, chat-hub's stream).
     const isChatRequest = url.pathname.startsWith('/api/chat/');
@@ -766,6 +776,12 @@ export default {
       const { visible, hidden } = await canvasAccessOf(createDbForWorker(env as unknown as Bindings), workspaceId, user.id);
       proxied.headers.set(CANVAS_ALLOWED_HEADER, JSON.stringify([DEFAULT_CANVAS_ID, ...visible.map((c) => c.id)]));
       proxied.headers.set(CANVAS_HIDDEN_HEADER, JSON.stringify(hidden.map((c) => c.id)));
+    }
+    // A turn on a canvas that has, or has had, a link letting a guest write text an agent reads
+    // is tainted at the bridge (CANVAS_EXPOSED_HEADER). Only a send starts a turn, so only a send
+    // carries it, and the lookup is the edge's: the container is told, never asked.
+    if (isChatSend && (await canvasIsExposed(createDbForWorker(env as unknown as Bindings), namedCanvas ?? DEFAULT_CANVAS_ID))) {
+      proxied.headers.set(CANVAS_EXPOSED_HEADER, '1');
     }
     if (isChatSend) {
       proxied = await withMcpTokensHeader(proxied, env, workspaceId);

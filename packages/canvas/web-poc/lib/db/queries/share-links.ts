@@ -1,4 +1,4 @@
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, isNull, or } from "drizzle-orm";
 import type { Database } from "../client.js";
 import { type ShareLinkRow, shareLinks } from "../schema.js";
 
@@ -49,6 +49,30 @@ export async function listShareLinks(db: Database, canvasId: string): Promise<Sh
     .from(shareLinks)
     .where(eq(shareLinks.canvasId, canvasId))
     .orderBy(desc(shareLinks.createdAt));
+}
+
+/**
+ * Has this canvas ever had a link that lets a guest put text in front of an agent: one that
+ * grants interact, edit, edit-source, chat or a huddle? Revoked links count. Revoking stops the
+ * guest writing from then on and takes back nothing already written, so a canvas that once had
+ * such a link is still one whose text a guest could have authored. A huddle counts too: the
+ * voice agent in it writes notes from what a guest says (`huddleGuestMayWrite`, server/bridge.ts),
+ * so a huddle-only link is a way for a guest's words to reach the canvas. Read from the columns,
+ * not from `guestCapabilities`, because a component-scoped link's chat grant (denied at the door)
+ * is still a grant on the row.
+ */
+export async function canvasIsExposed(db: Database, canvasId: string): Promise<boolean> {
+  const rows = await db
+    .select({ id: shareLinks.id })
+    .from(shareLinks)
+    .where(
+      and(
+        eq(shareLinks.canvasId, canvasId),
+        or(eq(shareLinks.guestInteract, true), eq(shareLinks.guestEdit, true), eq(shareLinks.guestEditSource, true), eq(shareLinks.guestChat, true), eq(shareLinks.guestHuddle, true)),
+      ),
+    )
+    .limit(1);
+  return rows.length > 0;
 }
 
 /** Tombstone a link. Idempotent: revoking twice keeps the first timestamp. */
