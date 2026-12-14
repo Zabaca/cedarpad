@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { clearBundleCache } from './command-bundle.ts';
-import { COMMAND_UID, CommandProcessError, openRemoteCommands, privilegePrefix } from './command-runner.ts';
+import { checkCommandProcess, COMMAND_UID, CommandProcessError, liveCommandUids, openRemoteCommands, privilegePrefix, SETPRIV } from './command-runner.ts';
 import { CommandSlots } from './command-slots.ts';
 import { componentTierDirs } from './components.ts';
 
@@ -39,7 +39,7 @@ describe('the command process', () => {
     }
     expect(seen).toHaveLength(1);
     expect(seen[0]!.options.env).toEqual({});
-    expect(seen[0]!.options).toMatchObject({ stdin: 'ignore', stdout: 'ignore', stderr: 'ignore', serialization: 'json' });
+    expect(seen[0]!.options).toMatchObject({ stdin: 'ignore', stdout: 'ignore', stderr: 'pipe', serialization: 'json' });
     expect(seen[0]!.command).toContain('--no-env-file');
   });
 
@@ -67,21 +67,122 @@ describe('the command process', () => {
 });
 
 describe('what the command process runs as', () => {
-  const setpriv = (name: string) => (name === 'setpriv' ? '/usr/bin/setpriv' : null);
+  const there = (path: string) => path === SETPRIV;
 
-  test('as root on Linux it is started through setpriv as nobody, with no groups and no new privileges', () => {
-    expect(privilegePrefix('linux', 0, setpriv)).toEqual(['/usr/bin/setpriv', `--reuid=${COMMAND_UID}`, `--regid=${COMMAND_UID}`, '--clear-groups', '--no-new-privs']);
+  test('as root on Linux it is started through /usr/bin/setpriv as the given user, with no groups and no new privileges', () => {
+    expect(privilegePrefix('linux', 0, COMMAND_UID, there)).toEqual(['/usr/bin/setpriv', `--reuid=${COMMAND_UID}`, `--regid=${COMMAND_UID}`, '--clear-groups', '--no-new-privs']);
+    expect(privilegePrefix('linux', 0, 65533, there)[1]).toBe('--reuid=65533');
     expect(COMMAND_UID).toBe(65534);
+    expect(SETPRIV).toBe('/usr/bin/setpriv');
   });
 
-  test('as root on Linux without setpriv it is refused, never run as root', () => {
-    expect(() => privilegePrefix('linux', 0, () => null)).toThrow(CommandProcessError);
+  test('as root on Linux without /usr/bin/setpriv it is refused, never run as root, and no PATH is searched', () => {
+    expect(() => privilegePrefix('linux', 0, COMMAND_UID, () => false)).toThrow(CommandProcessError);
+    expect(() => privilegePrefix('linux', 0, COMMAND_UID, (path) => path === 'setpriv' || path === '/tmp/setpriv')).toThrow(CommandProcessError);
   });
 
   test('for a user that is not root, or off Linux, nothing is added: it is already only the bridge user', () => {
-    expect(privilegePrefix('linux', 1000, setpriv)).toEqual([]);
-    expect(privilegePrefix('linux', undefined, setpriv)).toEqual([]);
-    expect(privilegePrefix('darwin', 0, setpriv)).toEqual([]);
+    expect(privilegePrefix('linux', 1000, COMMAND_UID, there)).toEqual([]);
+    expect(privilegePrefix('linux', undefined, COMMAND_UID, there)).toEqual([]);
+    expect(privilegePrefix('darwin', 0, COMMAND_UID, there)).toEqual([]);
+  });
+
+  test('each command process alive at once has a user of its own, and gives it back when it is gone', async () => {
+    const a = await openRemoteCommands(file, 'cv', roots);
+    const b = await openRemoteCommands(file, 'cv', roots);
+    const c = await openRemoteCommands(file, 'cv', roots);
+    expect(liveCommandUids()).toEqual([COMMAND_UID - 2, COMMAND_UID - 1, COMMAND_UID]);
+    a.dispose();
+    b.dispose();
+    c.dispose();
+    await Bun.sleep(300);
+    expect(liveCommandUids()).toEqual([]);
+  });
+
+  test('the start-up check logs, once, which user the process runs as', async () => {
+    const lines: string[] = [];
+    const log = console.log;
+    console.log = (...a: unknown[]) => void lines.push(a.join(' '));
+    try {
+      await checkCommandProcess();
+      await checkCommandProcess();
+    } finally {
+      console.log = log;
+    }
+    expect(lines.filter((l) => l.includes('command process check: runs as uid'))).toHaveLength(1);
+  });
+});
+
+// A process that cannot start, or that ends badly, says why in the log; and the one message a
+// process may send besides an answer is accepted once, while it opens.
+describe('a command process that misbehaves', () => {
+  const realSpawn = Bun.spawn;
+  afterEach(() => {
+    Bun.spawn = realSpawn;
+  });
+  /** Run this script (`sh -c` text, or a bun file) in place of the command process. */
+  const instead = (...replacement: string[]) => {
+    Bun.spawn = ((command: string[], options: Record<string, unknown>) => realSpawn([...replacement], options as never)) as typeof Bun.spawn;
+  };
+
+  test('that exits with an error has its stderr logged and the call fails', async () => {
+    instead('sh', '-c', 'echo "setpriv: cannot set uid: Operation not permitted" 1>&2; exit 3');
+    const errors: string[] = [];
+    const log = console.error;
+    console.error = (...a: unknown[]) => void errors.push(a.join(' '));
+    let error: unknown;
+    try {
+      error = await openRemoteCommands(file, 'cv', roots).catch((e: Error) => e);
+      await Bun.sleep(100);
+    } finally {
+      console.error = log;
+    }
+    expect((error as Error).message).toMatch(/ended unexpectedly \(exit 3\)/);
+    expect(errors.some((l) => l.includes('ended unexpectedly (exit 3)') && l.includes('setpriv: cannot set uid: Operation not permitted'))).toBe(true);
+  });
+
+  test('that says "sandboxing" twice is stopped', async () => {
+    const script = join(dir, 'twice.ts');
+    writeFileSync(script, "process.on('message', (m: { id: number }) => { process.send!({ id: m.id, sandboxing: true }); process.send!({ id: m.id, sandboxing: true }); });\nsetInterval(() => {}, 1000);");
+    instead(process.execPath, script);
+    await expect(openRemoteCommands(file, 'cv', roots)).rejects.toThrow(/out of turn/);
+  });
+
+  test('that says "sandboxing" in answer to a check is stopped', async () => {
+    const script = join(dir, 'late.ts');
+    writeFileSync(
+      script,
+      "process.on('message', (m: { id: number; op: string }) => { if (m.op === 'open') process.send!({ id: m.id, sandboxing: true }); if (m.op === 'open') process.send!({ id: m.id, list: { names: ['x'], problems: [] } }); else process.send!({ id: m.id, sandboxing: true }); });\nsetInterval(() => {}, 1000);",
+    );
+    instead(process.execPath, script);
+    const remote = await openRemoteCommands(file, 'cv', roots);
+    await expect(remote.check('x', {})).rejects.toThrow(/out of turn/);
+    remote.dispose();
+  });
+});
+
+describe('a call that fails before its process exists', () => {
+  test('gives back its slot: a file deleted while the call queued does not leak it', async () => {
+    const slots = new CommandSlots(1);
+    const doomed = join(dir, 'Doomed.tsx');
+    writeFileSync(doomed, 'export const commands = {};');
+    const holder = await openRemoteCommands(file, 'cv', roots, { slots });
+    // The second call queues for the only slot; its file is deleted (as promoting a component does)
+    // before it gets one.
+    const queued = openRemoteCommands(doomed, 'cv', roots, { slots, queueMs: 5000 }).catch((e: Error) => e);
+    await Bun.sleep(50);
+    expect(slots.waiting).toBe(1);
+    rmSync(doomed);
+    holder.dispose();
+    expect(await queued).toBeInstanceOf(Error);
+    await Bun.sleep(300);
+    expect([slots.held, slots.waiting]).toEqual([0, 0]);
+    // And the slot works: the next call opens.
+    const next = await openRemoteCommands(file, 'cv', roots, { slots, queueMs: 500 });
+    next.dispose();
+    expect(next.list.names).toEqual([]);
+    await Bun.sleep(300);
+    expect(liveCommandUids()).toEqual([]);
   });
 });
 

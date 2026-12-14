@@ -34,8 +34,13 @@ no way out, inside a process the bridge starts for the call and stops.
   wait is a promise. The process is stopped from outside, with SIGKILL, when the call is over, when
   it has not got to opening the sandbox within 10 seconds of the call asking (the wait for a slot
   and the bundle), when the file's top level, a check or a run is more than 750 ms past the
-  sandbox's own deadline (which runs from the moment the process says it is opening the sandbox),
-  and when it ends on its own. Why a process and
+  sandbox's own deadline (which runs from the moment the process says it is opening the sandbox,
+  which it may say once, while it opens: a second time, or in answer to anything else, ends it),
+  with the whole call never longer than the 10 seconds plus the deadline plus the 750 ms, and when
+  it ends on its own. A process that ends with an error without being stopped has the first 2,000
+  characters of its standard error written to the bridge's log, so a failed start (a `setpriv`
+  that the sandbox's kernel refuses, say) says why; the bridge also starts one process at start-up
+  that only says which user it runs as and logs that once, or the reason it could not start. Why a process and
   not a thread: the interrupt handler inside the sandbox is looked at between bytecode steps, so one
   built-in operation that never returns to the interpreter is not stopped by it (a search with a
   10,000-character needle through a million characters ran for 5 seconds before this, and a larger one
@@ -52,20 +57,25 @@ no way out, inside a process the bridge starts for the call and stops.
   not when it was asked to, so the count is of live processes. In the worst case a hostile
   component that hangs holds a slot for about 1.75 seconds, so three of them keep every other
   call waiting that long, and a burst of them can make other calls on that bridge fail with the
-  queue error until they stop; the bound is on memory, not a defence against that annoyance (a
-  limit per canvas or per author would be, and is not built).
+  queue error until they stop; the bound is on memory, not a defence against that annoyance. A share of
+  the slots per canvas (so that one canvas cannot hold all three) would be, and is a later follow-up,
+  not built.
 - **Fewer privileges than the bridge, where the bridge has them to give up.** The workspace image
   (container and sandbox forms) runs the bridge as root: the container is the boundary, and in the
   sandbox the walls are gVisor and the network policy. Bun's `spawn` ignores a `uid` option (it
   was tried: the process still ran as the bridge's user, with no error), so when the bridge is root
-  on Linux the command process is started through `setpriv`, which the image has (util-linux), as
-  `nobody` (65534:65534) with no supplementary groups and `no_new_privs` set
-  (`privilegePrefix` in `server/command-runner.ts`). Checked in the last container image built (its bun 1.3.12, util-linux and
+  on Linux the command process is started through `/usr/bin/setpriv` (a fixed path; util-linux, which
+  the image has) as `nobody` (65534:65534) with no supplementary groups and `no_new_privs` set
+  (`privilegePrefix` in `server/command-runner.ts`). Each process alive at once gets a user of its
+  own (65534, 65533, 65532, counting down from the first free one), so that one guest's process is
+  never the same user as another's: processes of one user can read each other's `/proc` entries and
+  memory, and a process is not marked non-dumpable, because `setpriv` has no option for it and Bun
+  cannot call `prctl`. Different users make that unreachable instead of closing it. Checked in the last container image built (its bun 1.3.12, util-linux and
   user table) with this code mounted, the command process alive and `/proc/<pid>/status` read: `Uid`/`Gid` 65534, `Groups` empty, `CapEff`
   0, `NoNewPrivs` 1; the process's descriptors are `/dev/null` for 0 to 2, its own channel to the
   bridge, `/dev/urandom` and the loader's own (the `bun` and `setpriv` binaries and the event
   loop's), no file or socket of the bridge's; its environment holds only the channel's two
-  variables. If the bridge is root and `setpriv` is missing, commands are refused, not run as root.
+  variables. If the bridge is root and `/usr/bin/setpriv` is missing, commands are refused, not run as root.
   What this changes: the process cannot read a file the bridge keeps private (a root-only file, a
   mode 700 folder, `/proc/<bridge>/environ`), write anything the bridge owns, signal the bridge
   or its other children, or gain anything from a setuid file. What it does not: it still reads
@@ -137,9 +147,11 @@ no way out, inside a process the bridge starts for the call and stops.
 - **The reducer is run against the data it was given.** The sandbox answers later than an in-process
   reducer did, so `callComponentOp` (now async) compares the instance's data after the run with what
   the reducer was given, and runs it again on the new data when it changed, up to three times, so a
-  write is never made from a read that is older than the instance. If the instance became a different
-  component while it ran, the result is not written onto it and the call says so. A reducer that
-  answers at once never meets this.
+  write is never made from a read that is older than the instance. `callComponent` reads the
+  instance's module before it loads the commands (which can queue, bundle and open for seconds) and
+  passes it in as the module the commands belong to; if the instance has become a different component
+  at any point after that, whether during the load or during the run, the result is not written onto
+  it and the call says so. A reducer that answers at once never meets this.
 - **The hold stays.** `loadCommands` still refuses before it bundles anything while the canvas's own
   library holds a Component no member approved (canvas ADR-0015, `describeOutsideAuthor`). The sandbox
   makes an approved Component safe to run; it is not what decides a guest's code runs for a member at

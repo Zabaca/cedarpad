@@ -57,6 +57,7 @@ import {
   WriteDataBody,
   wireError,
 } from '../shared/bridge-wire.ts';
+import { checkCommandProcess } from './command-runner.ts';
 import { callComponent } from './component-commands.ts';
 import { TranscriptStore } from './transcript-store.ts';
 import { type CanvasImage, type ChatEvent, createCanvasTools, parseCanvasImages, runChat } from './agent.ts';
@@ -1336,4 +1337,6 @@ if (import.meta.main) {
     },
   });
   console.log(`[bridge] canvas + agent on http://localhost:${server.port}`);
+  // Says once, in the log, which user a component's command process runs as, or why it cannot start.
+  void checkCommandProcess();
 }

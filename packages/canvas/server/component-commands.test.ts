@@ -159,6 +159,21 @@ describe('callComponent', () => {
     expect(s.type === 'component' && s.data).toEqual({ n: 1, last: 'ping' });
   });
 
+  test('an instance that became another component while its commands loaded is not written to', async () => {
+    const store = createStore();
+    store.upsert([{ id: 'cmp_1', type: 'component', color: 'black', x: 0, y: 0, w: 1, h: 1, module: 'Thing', data: { n: 1 }, rev: 1 }]);
+    const r = await callComponent(store, 'cv', 'cmp_1', 'ping', {}, async (module, canvasId) => {
+      // Between the call asking for Thing's commands and getting them (a queue, a bundle, an open),
+      // the instance is replaced by another component's.
+      store.upsert([{ id: 'cmp_1', type: 'component', color: 'black', x: 0, y: 0, w: 1, h: 1, module: 'Invoice', data: { total: 5 }, rev: 2 }]);
+      return loadCommands(module, canvasId, fixture('Thing', commandsSource('ping')));
+    });
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain('became a different component while it ran');
+    const s = store.getState().shapes[0]!;
+    expect(s.type === 'component' && [s.module, s.data]).toEqual(['Invoice', { total: 5 }]);
+  });
+
   test('a missing instance errors without loading anything', async () => {
     const r = await callComponent(createStore(), 'cv', 'ghost', 'ping', {}, async () => {
       throw new Error('should not load');

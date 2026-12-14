@@ -10,6 +10,7 @@
 // bridge. A process that crashes or hangs is a failed call. The bridge's event loop is never held:
 // every wait here is a promise.
 
+import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { type CommandCheckResult, CommandReply, type CommandList, type CommandRequest, type CommandRoots } from '../shared/command-wire.ts';
@@ -23,43 +24,104 @@ const CHILD = fileURLToPath(new URL('./command-child.ts', import.meta.url));
 /** The one set of slots of this bridge: every call to a component's commands takes one. */
 export const commandSlots = new CommandSlots(RUNNER_LIMITS.maxProcesses);
 
-/** The user and group the command process runs as when the bridge is root: `nobody`, which owns
- *  nothing, has no home and no shell, and is in no other group. */
+/** The first user and group a command process runs as when the bridge is root: `nobody`, which
+ *  owns nothing, has no home and no shell, and is in no other group. The next ones count down from
+ *  it (see `takeUid`). */
 export const COMMAND_UID = 65534;
+
+/** Where `setpriv` is, fixed: a name looked up on a PATH is one more thing that can be moved. */
+export const SETPRIV = '/usr/bin/setpriv';
 
 /**
  * What starts the command process, ahead of `bun`. As root on Linux (the workspace image's
- * bridge), the process is started through `setpriv`, as `nobody` with no supplementary group and
- * `no_new_privs` set, so it can read only what is world-readable, write nothing the bridge owns,
- * signal none of the bridge's processes and gain nothing from a setuid file. Anywhere else (a
+ * bridge), the process is started through `setpriv`, as the user `uid` with no supplementary group
+ * and `no_new_privs` set, so it can read only what is world-readable, write nothing the bridge
+ * owns, signal none of the bridge's processes and gain nothing from a setuid file. Anywhere else (a
  * development machine, a CI runner, a bridge that is not root) it is already no more than the
  * bridge's own user, and nothing is added. THROWS when it should drop privileges and cannot: a
  * command process is never run as root.
  */
-export function privilegePrefix(platform: string, uid: number | undefined, which: (name: string) => string | null): string[] {
-  if (platform !== 'linux' || uid !== 0) return [];
-  const setpriv = which('setpriv');
-  if (!setpriv) throw new CommandProcessError('commands cannot run: the bridge is root and setpriv, which gives the command process up its privileges, is not installed');
-  return [setpriv, `--reuid=${COMMAND_UID}`, `--regid=${COMMAND_UID}`, '--clear-groups', '--no-new-privs'];
+export function privilegePrefix(platform: string, bridgeUid: number | undefined, uid: number, exists: (path: string) => boolean): string[] {
+  if (platform !== 'linux' || bridgeUid !== 0) return [];
+  if (!exists(SETPRIV)) throw new CommandProcessError(`commands cannot run: the bridge is root and ${SETPRIV}, which gives the command process up its privileges, is not there`);
+  return [SETPRIV, `--reuid=${uid}`, `--regid=${uid}`, '--clear-groups', '--no-new-privs'];
+}
+
+/** The users the command processes now alive run as (for the tests to look at). */
+export const liveCommandUids = (): number[] => [...uidsInUse].sort();
+
+/** The users command processes now alive run as. Each gets its own, so that one guest's process
+ *  is never the same user as another's: two processes of one user may read each other's memory and
+ *  `/proc` entries (`setpriv` cannot mark a process non-dumpable, and Bun cannot call `prctl`). */
+const uidsInUse = new Set<number>();
+function takeUid(): number {
+  let uid = COMMAND_UID;
+  while (uidsInUse.has(uid)) uid--;
+  uidsInUse.add(uid);
+  return uid;
 }
 
 /** A request waiting for its answer, and how to move the time it has left. */
 interface Waiting {
+  op: CommandRequest['op'];
   resolve: (r: CommandReply) => void;
   reject: (e: Error) => void;
   arm: (ms: number) => void;
 }
 
-function startProcess(ipc: (message: unknown) => void): ReturnType<typeof Bun.spawn> {
-  return Bun.spawn([...privilegePrefix(process.platform, process.getuid?.(), Bun.which), process.execPath, '--no-env-file', '--no-install', CHILD], {
+/** The first `cap` characters of what a stream carries, read to its end so the process never
+ *  blocks writing it. */
+async function drain(stream: unknown, cap: number): Promise<string> {
+  let text = '';
+  try {
+    for await (const chunk of stream as AsyncIterable<Uint8Array>) if (text.length < cap) text += new TextDecoder().decode(chunk);
+  } catch {
+    // The stream ended badly; what was read is what there is.
+  }
+  return text.slice(0, cap).replace(/\s+/g, ' ').trim();
+}
+
+const COMMAND_ARGV = ['--no-env-file', '--no-install'];
+
+function startProcess(ipc: (message: unknown) => void, uid: number): ReturnType<typeof Bun.spawn> {
+  return Bun.spawn([...privilegePrefix(process.platform, process.getuid?.(), uid, existsSync), process.execPath, ...COMMAND_ARGV, CHILD], {
     cwd: PACKAGE_DIR,
     env: {},
     stdin: 'ignore',
     stdout: 'ignore',
-    stderr: 'ignore',
+    // Kept, so a process that cannot start (a failed `setpriv`, a crash) says why in the log.
+    stderr: 'pipe',
     serialization: 'json',
     ipc,
   });
+}
+
+let checked: Promise<void> | undefined;
+/**
+ * Start a command process that does nothing but say which user it runs as, and log the answer
+ * once: the user it runs as, or, when it cannot start (`setpriv` refused under the sandbox's own
+ * kernel, say), the reason it gave. Never throws. For the bridge's start-up.
+ */
+export function checkCommandProcess(): Promise<void> {
+  checked ??= (async () => {
+    const uid = takeUid();
+    try {
+      const child = Bun.spawn(
+        [...privilegePrefix(process.platform, process.getuid?.(), uid, existsSync), process.execPath, ...COMMAND_ARGV, '-e', 'process.stdout.write(String(process.getuid?.()))'],
+        { cwd: PACKAGE_DIR, env: {}, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+      );
+      const stop = setTimeout(() => child.kill('SIGKILL'), RUNNER_LIMITS.openMs);
+      const [out, err, code] = await Promise.all([drain(child.stdout, 100), drain(child.stderr, 2000), child.exited]);
+      clearTimeout(stop);
+      if (code === 0) console.log(`[commands] command process check: runs as uid ${out} (the bridge is uid ${process.getuid?.() ?? 'unknown'})`);
+      else console.error(`[commands] command process check FAILED, commands will fail: exit ${code}: ${err || '(no output)'}`);
+    } catch (e) {
+      console.error(`[commands] command process check FAILED, commands will fail: ${(e as Error).message}`);
+    } finally {
+      uidsInUse.delete(uid);
+    }
+  })();
+  return checked;
 }
 
 type Body<T> = T extends { id: number } ? Omit<T, 'id'> : never;
@@ -98,7 +160,6 @@ export async function openRemoteCommands(
   } catch (e) {
     throw e instanceof CommandQueueTimeout ? new CommandProcessError(e.message) : e;
   }
-  const cached = cachedBundle(file, canvasId);
   const pending = new Map<number, Waiting>();
   let ended: Error | undefined;
   let disposed = false;
@@ -106,13 +167,19 @@ export async function openRemoteCommands(
   /** When the process was about to open the sandbox, whose deadline runs from there. */
   let sandboxAt: number | undefined;
 
+  // Until the process exists, anything that throws gives the slot back.
+  let cached: ReturnType<typeof cachedBundle>;
   let child: ReturnType<typeof Bun.spawn>;
+  const uid = takeUid();
   try {
-    child = startProcess((m) => onMessage(m));
+    cached = cachedBundle(file, canvasId);
+    child = startProcess((m) => onMessage(m), uid);
   } catch (e) {
+    uidsInUse.delete(uid);
     release();
     throw e;
   }
+  const stderr = drain(child.stderr, 2000);
   /** The process is over for this call: everything waiting on it fails with `why`. */
   function end(why: CommandProcessError): void {
     if (ended) return;
@@ -122,9 +189,14 @@ export async function openRemoteCommands(
     pending.clear();
   }
   // The slot is given back when the process is really gone, not when it was asked to go.
-  void child.exited.then((code) => {
+  void child.exited.then(async (code) => {
     release();
-    if (!disposed) end(new CommandProcessError(`the command process ended unexpectedly (exit ${code}${child.signalCode ? `, ${child.signalCode}` : ''})`));
+    uidsInUse.delete(uid);
+    // A process that was not stopped by the bridge and did not exit cleanly says why in the log.
+    const stoppedByUs = disposed || ended !== undefined;
+    const how = `exit ${code}${child.signalCode ? `, ${child.signalCode}` : ''}`;
+    if (!stoppedByUs && code !== 0) console.error(`[commands] a command process ended unexpectedly (${how}): ${(await stderr) || '(no output)'}`);
+    if (!disposed) end(new CommandProcessError(`the command process ended unexpectedly (${how})`));
   });
 
   function onMessage(message: unknown): void {
@@ -132,16 +204,22 @@ export async function openRemoteCommands(
     if (!reply.success) return end(new CommandProcessError('the command process answered with something that is not a reply'));
     const waiting = pending.get(reply.data.id);
     if (reply.data.sandboxing) {
+      // Said once, while the process is opening, and nowhere else: a process that says it again
+      // (or in answer to a check or a run) is not the one that was started.
+      if (sandboxAt !== undefined || waiting?.op !== 'open') return end(new CommandProcessError('the command process answered out of turn'));
       // The bundle is in hand: from here the sandbox's own deadline (plus the grace) is the
       // time left, however long the wait for a slot and the build took.
       sandboxAt = Date.now();
-      waiting?.arm(sandboxLeft());
+      waiting.arm(sandboxLeft());
       return;
     }
     pending.delete(reply.data.id);
     waiting?.resolve(reply.data);
   }
-  const sandboxLeft = (): number => (sandboxAt ?? Date.now()) + SANDBOX_LIMITS.deadlineMs + RUNNER_LIMITS.graceMs - Date.now();
+  // The whole call, from asking to the last answer, is at most the open budget plus the sandbox's
+  // deadline plus the grace, whenever the process says it is opening the sandbox.
+  const sandboxLeft = (): number =>
+    Math.min((sandboxAt ?? Date.now()) + SANDBOX_LIMITS.deadlineMs + RUNNER_LIMITS.graceMs, asked + RUNNER_LIMITS.openMs + SANDBOX_LIMITS.deadlineMs + RUNNER_LIMITS.graceMs) - Date.now();
 
   /** One request, one answer, and the process stopped if the answer is not there by `budgetMs`. */
   const ask = (request: Body<CommandRequest>, budgetMs: number): Promise<CommandReply> => {
@@ -155,6 +233,7 @@ export async function openRemoteCommands(
       };
       arm(budgetMs);
       pending.set(id, {
+        op: request.op,
         resolve: (reply) => (clearTimeout(timer), resolve(reply)),
         reject: (error) => (clearTimeout(timer), reject(error)),
         arm,

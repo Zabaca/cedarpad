@@ -105,7 +105,9 @@ export async function callComponent(
   if (!shape || shape.type !== 'component') return await callComponentOp(store, id, {}, command, args);
   const loaded = await load(shape.module, canvasId);
   try {
-    return await callComponentOp(store, id, loaded.commands, command, args);
+    // The commands are `shape.module`'s, read before anything was loaded: a change of the instance's
+    // module during the load (queueing, bundling, opening) is then seen and nothing is written.
+    return await callComponentOp(store, id, loaded.commands, command, args, shape.module);
   } finally {
     loaded.dispose();
   }
