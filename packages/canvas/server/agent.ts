@@ -834,7 +834,7 @@ export async function* runChat(
         model: resolveModelForSdk(model ?? MODEL),
         ...(effort ? { effort: effort as 'low' | 'medium' | 'high' | 'xhigh' | 'max' } : {}), // guide thinking depth; omitted = adaptive default
         mcpServers: { canvas, ...buildExternalMcpServers(mcpTokens) },
-        ...turnPermissions(permissions),
+        ...turnPermissions({ ...permissions, ...(guest ? { guestDenied: GUEST_DENIED_TOOLS } : {}), sharedData: permissions.sharedData ?? isSharedDataFile }),
         env: turnEnv(process.env),
         includePartialMessages: true, // stream text deltas + tool starts for live feedback
         forwardSubagentText: true, // stream Task-subagent text/thinking inline (parent_tool_use_id-tagged) so the UI can nest it

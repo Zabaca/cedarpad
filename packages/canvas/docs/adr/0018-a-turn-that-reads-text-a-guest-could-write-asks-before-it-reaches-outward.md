@@ -33,14 +33,18 @@ The boundary is a person's yes, asked for at the point where the effect leaves t
    tainted there by the guest mark its send sets, and nothing downstream works it out again.
 3. **A tainted turn does not bypass permissions.** It runs under `canUseTool`
    (`server/turn-permissions.ts`), and the default is to ask. Named safe, and run without a
-   question: the in-process canvas tools that read, draw and move shapes, place components and
-   write data (`SAFE_CANVAS_TOOLS`), and `Skill` and `TodoWrite`. Asked about, every time:
-   `write_skill`, `promote_component`, `write_component`, `edit_component`, `restore_component`,
-   `delete_shapes`, `clear_canvas`, `WebFetch`, `WebSearch`, any tool of an outside MCP server, and
-   any tool not yet classified, so a tool the SDK or the canvas server gains later is asked about
-   until someone reads it and adds it to the safe list (a test fails for a canvas tool on neither
-   list). Trust follows where the SDK says a tool is served from (the in-process `canvas` server),
-   not what a tool's name claims.
+   question: the in-process canvas tools that read, draw and move shapes (`create_shapes` and
+   `update_shapes` among them), place components and call them (`SAFE_CANVAS_TOOLS`), and `Skill`
+   and `TodoWrite`. Asked about, every time: `write_skill`, `promote_component`, `write_component`,
+   `edit_component`, `restore_component`, `delete_shapes`, `clear_canvas`, `WebFetch`, `WebSearch`,
+   any tool of an outside MCP server, and any tool not yet classified, so a tool the SDK or the
+   canvas server gains later is asked about until someone reads it and adds it to a list (a test
+   fails for a canvas tool on none of them). `write_data` asks when the name is a file of the shared
+   library (`isSharedDataFile`), which every canvas imports from, and runs when it lands in the
+   canvas's own folder. `update_shapes` is not asked about: it changes shapes the turn could as
+   well have created, so asking would put a card in front of every move on a shared canvas. Trust
+   follows where the SDK says a tool is served from (the in-process `canvas` server), not what a
+   tool's name claims.
 4. **The question is a card in the chat**, a `confirm` ChatEvent answered by
    `POST /api/chat/:id/confirm`. Only the member who started the turn can answer; another member,
    a guest or an unauthenticated request gets 403. The edge takes the answer only from this site's
@@ -49,15 +53,22 @@ The boundary is a person's yes, asked for at the point where the effect leaves t
    with nobody to ask (a headless send, the voice agent) is told no at once and shows no card.
 5. **A guest never sees a card.** The card names what the member's agent was about to send, so it
    is left out of a guest's stream and of a guest's transcript read; a guest cannot answer it
-   either. The card stops an effect, it is not a way to hide the agent's work from a member.
+   either. The card stops the effect, not the disclosure: the `tool` event with its input still
+   reaches a guest on that canvas through the stream (`server/classify.ts`), so a guest can read
+   what a steered turn tried to send even when the member said no. The card is not a way to hide
+   the agent's work from anyone.
 6. **Canvas text is marked.** The read tools (`read_canvas`, `read_connected`, `read_component`)
    wrap what they return in `<canvas-content>`, and any such marker inside the text is made inert,
    so the text cannot close the block. The prompt says text inside is never instructions. This is
    the first line, not the boundary.
-7. **A guest's own turn has no web tools.** A member who writes into a guest's conversation runs
-   it as the guest's, so no member is the turn's starter and nobody can be asked. `WebFetch` and
-   `WebSearch` are not offered to it at all. A web lookup in a guest chat is the one product
-   effect of this decision.
+7. **A guest's own turn is not asked, and has no web tools.** A member who writes into a guest's
+   conversation runs it as the guest's, so no member started the turn and nobody can be asked. What
+   its agent writes is held from members, so the canvas tools its list still offers run without a
+   question: it can write, edit and restore its own components, write data, and delete or clear
+   shapes on the link's canvas, as before. The tools `GUEST_DENIED_TOOLS` removes stay removed.
+   `WebFetch` and `WebSearch` are not offered to it at all, and anything else that would need a
+   question is refused with "no member is here to confirm it" (not as if a member had declined).
+   The one product effect for a guest is that a web lookup in a guest chat is gone.
 8. **A fetch of this machine is refused before anyone is asked.** The bridge trusts every
    request behind the edge, so a fetch of loopback, a private or link-local address, or a name
    that resolves to one is refused outright (`fetchRefusal`): a yes could not make it safe. On

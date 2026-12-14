@@ -18,6 +18,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import type { ChatEvent } from '../shared/chat-wire.ts';
 import { createStore } from '../src/store.ts';
@@ -29,6 +30,9 @@ const MEMBER = 'u_member';
 const SKILL = `zz-taint-skill-${crypto.randomUUID().slice(0, 8)}`;
 const SKILL_FILES = [{ path: 'SKILL.md', content: `---\nname: ${SKILL}\ndescription: Use when asked.\n---\nDo the thing.\n` }];
 const skillWritten = () => existsSync(`${SKILLS_DIR}${SKILL}`);
+/** A canvas of its own for the tests that really write a component, so nothing lands in a real one. */
+const PROBE_CANVAS = `cv_zztaint_${crypto.randomUUID().slice(0, 8)}`;
+const PROBE_DIR = fileURLToPath(new URL(`../src/canvas-${PROBE_CANVAS}/`, import.meta.url));
 
 type Step = { name: string; input: unknown };
 
@@ -83,6 +87,7 @@ beforeAll(() => {
 
 afterEach(() => {
   rmSync(`${SKILLS_DIR}${SKILL}`, { recursive: true, force: true });
+  rmSync(PROBE_DIR, { recursive: true, force: true });
   hits = [];
   script = [];
   asked = [];
@@ -107,12 +112,13 @@ function chat(timeoutMs = 30_000) {
 }
 
 /** One turn through `runChat`, as the bridge runs it, tainted or not, member's or guest's. */
-function turn(opts: { tainted: boolean; guest?: boolean; broker?: ConfirmBroker; starter?: string | null }): Promise<ChatEvent[]> {
-  const { tainted, guest = false, broker, starter = guest ? 'guest:0123456789ab' : MEMBER } = opts;
+function turn(opts: { tainted: boolean; guest?: boolean; broker?: ConfirmBroker; starter?: string | null; canvasId?: string; store?: ReturnType<typeof createStore> }): Promise<ChatEvent[]> {
+  const { tainted, guest = false, broker, starter = guest ? 'guest:0123456789ab' : MEMBER, canvasId = 'cv_1', store = createStore([]) } = opts;
   return (async () => {
     const events: ChatEvent[] = [];
-    const confirm = broker ? (req: Parameters<ConfirmBroker['ask']>[2]) => broker.ask('chat_1', starter, req) : undefined;
-    for await (const ev of runChat(createStore([]), 'summarize the board', null, undefined, [], 'chat_1', undefined, undefined, undefined, undefined, 'cv_1', undefined, undefined, undefined, undefined, undefined, undefined, starter, guest, { tainted, confirm, resolve: offline })) {
+    // As server/turn.ts does: only a member can be asked, so a guest's turn (or one with no author) gets no way to ask.
+    const confirm = broker && !guest && starter ? (req: Parameters<ConfirmBroker['ask']>[2]) => broker.ask('chat_1', starter, req) : undefined;
+    for await (const ev of runChat(store, 'summarize the board', null, undefined, [], 'chat_1', undefined, undefined, undefined, undefined, canvasId, undefined, undefined, undefined, undefined, undefined, undefined, starter, guest, { tainted, confirm, resolve: offline })) {
       events.push(ev);
     }
     return events;
@@ -262,6 +268,53 @@ describe('a tainted turn steered into writing a component or clearing the canvas
       const { broker, frames } = chat();
       expect(done(await turn({ tainted: true, broker })).error).toBeUndefined();
       expect(frames).toEqual([]);
+    },
+    TIMEOUT,
+  );
+});
+
+// A guest's own agent has no member who started its turn, so nobody can be asked. What it writes is
+// held from members (not asked about), so the canvas tools its list offers run: it can write and
+// edit its own components and delete or clear shapes on the link's canvas. Under ask-by-default
+// these were turned down at once with a message that read as a member's no; this pins that they run.
+describe('a guest’s own tainted turn', () => {
+  const told = () => asked.at(-1)?.results.join(' ') ?? '';
+
+  test(
+    'write_component runs, and nothing says a member declined it',
+    async () => {
+      script = [{ name: 'mcp__canvas__write_component', input: { module: 'ZzGuestProbe', source: 'export default function ZzGuestProbe() { return null }' } }];
+      expect(done(await turn({ tainted: true, guest: true, broker: chat().broker, canvasId: PROBE_CANVAS })).error).toBeUndefined();
+      expect(told()).not.toContain('declined');
+      expect(told()).not.toContain('no member is here');
+      expect(told()).toContain('Wrote ZzGuestProbe.tsx');
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'delete_shapes and clear_canvas run: the shapes are gone',
+    async () => {
+      const store = createStore([
+        { id: 'shape:a', type: 'note', x: 0, y: 0, text: 'a', color: 'yellow' },
+        { id: 'shape:b', type: 'note', x: 5, y: 5, text: 'b', color: 'yellow' },
+      ]);
+      script = [{ name: 'mcp__canvas__delete_shapes', input: { ids: ['shape:a'] } }, { name: 'mcp__canvas__clear_canvas', input: {} }];
+      const { broker, frames } = chat();
+      expect(done(await turn({ tainted: true, guest: true, broker, store, canvasId: PROBE_CANVAS })).error).toBeUndefined();
+      expect(store.getState().shapes).toEqual([]);
+      expect(frames).toEqual([]);
+      expect(told()).not.toContain('declined');
+    },
+    TIMEOUT,
+  );
+
+  test(
+    'a tool its list does not offer is still not there, and the web, which it is not offered, is not reachable',
+    async () => {
+      script = [WRITE_SKILL];
+      expect(done(await turn({ tainted: true, guest: true, broker: chat().broker })).error).toBeUndefined();
+      expect(skillWritten()).toBe(false);
     },
     TIMEOUT,
   );

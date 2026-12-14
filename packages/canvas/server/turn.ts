@@ -11,6 +11,7 @@
 // room-backed canvas store (#310) is part of the phase order, not a collaborator that varies.
 
 import type { CanvasImage, CaptureView, ChatEvent, SendToChat, runChat } from './agent.ts';
+import { isOutsideAuthor } from '../shared/guest-author.ts';
 import type { FetchAsset } from '../src/canvas-ops.ts';
 import type { RemoteCanvasStore } from '../src/remote-store.ts';
 import type { ConfirmBroker } from './confirm-broker.ts';
@@ -173,7 +174,10 @@ export async function runTurnAsync(input: TurnInput, deps: TurnDeps): Promise<vo
       guest ?? false,
       // The member asked is whoever started the turn. A guest's turn has none (its author is a
       // guest's mark), and the broker denies at once rather than wait for an answer nobody may give.
-      { tainted: tainted ?? false, confirm: deps.confirms ? (req) => deps.confirms!.ask(chatId, author ?? null, req) : undefined },
+      // Only a member can be asked. A guest's turn, the voice agent's and a send with no author have
+      // none, so they are given no way to ask and the turn says so ("no member is here to confirm
+      // it") instead of the broker's refusal reading as a member's no.
+      { tainted: tainted ?? false, confirm: deps.confirms && !guest && author && !isOutsideAuthor(author) ? (req) => deps.confirms!.ask(chatId, author, req) : undefined },
     )) {
       if (ev.kind === 'done' && ev.sessionId) finalSessionId = ev.sessionId;
       if (ev.kind === 'init') {

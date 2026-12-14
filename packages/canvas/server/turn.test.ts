@@ -404,11 +404,18 @@ describe('a tainted turn', () => {
     expect(asked[0]?.[1]).toBe('u_member');
   });
 
-  test('a turn with no author asks for null: nobody can answer, and the broker says no', async () => {
-    const asked: unknown[][] = [];
-    const confirms = { ask: async (...a: unknown[]) => (asked.push(a), 'deny' as const), settle: () => {} };
-    await runTurnAsync(input({ tainted: true }), recordingDeps({ runChat: recording(true).runChat, confirms }).deps);
-    expect(asked[0]?.[1]).toBeNull();
+  // Only a member can be asked. A turn with no author, a guest's and the voice agent's are given no
+  // way to ask, so the agent is told "no member is here to confirm it" rather than that a member declined.
+  test('a turn nobody can be asked for is given no confirm seam: no author, a guest, a guest mark, the voice agent', async () => {
+    for (const over of [{}, { guest: true, author: 'guest:0123456789ab' }, { author: 'guest:0123456789ab' }, { author: 'huddle' }, { guest: true }] as Array<Partial<TurnInput>>) {
+      const confirms = { ask: async () => 'deny' as const, settle: () => {} };
+      const { seen, runChat } = recording();
+      await runTurnAsync(input({ tainted: true, ...over }), recordingDeps({ runChat, confirms }).deps);
+      expect((seen[0]?.[PERMISSIONS_ARG] as { confirm?: unknown }).confirm, JSON.stringify(over)).toBeUndefined();
+    }
+    const { seen, runChat } = recording();
+    await runTurnAsync(input({ tainted: true, author: 'u_member' }), recordingDeps({ runChat, confirms: { ask: async () => 'deny' as const, settle: () => {} } }).deps);
+    expect(typeof (seen[0]?.[PERMISSIONS_ARG] as { confirm?: unknown }).confirm).toBe('function');
   });
 
   test('the cards still open for the chat are closed when the turn ends, even when it fails', async () => {

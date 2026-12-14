@@ -25,10 +25,22 @@ import type { ConfirmDecision } from '../shared/chat-wire.ts';
 export type ConfirmRequest = { tool: string; summary: string; detail?: string; signal: AbortSignal };
 export type ConfirmTool = (req: ConfirmRequest) => Promise<ConfirmDecision>;
 
-/** What a turn is given to decide with. `tainted` decides bypass or ask; `confirm` is how the
- *  member who started the turn is asked (absent with `tainted` set: nobody can be asked, and
- *  everything that needs asking is refused); `resolve` names addresses without a network (tests). */
-export type TurnPermissionInput = { tainted: boolean; confirm?: ConfirmTool; resolve?: ResolveHost };
+/**
+ * What a turn is given to decide with. `tainted` decides bypass or ask; `confirm` is how the
+ * member who started the turn is asked (absent with `tainted` set: nobody can be asked, and
+ * everything that needs asking is refused); `resolve` names addresses without a network (tests).
+ * `guestDenied` is present exactly for a guest's own turn: the canvas tools it names are refused,
+ * and every other in-process canvas tool is allowed, because what a guest's agent writes is held
+ * from members rather than asked about (nobody could be asked: no member started that turn).
+ * `sharedData` says whether a data file is one of the shared library's (`write_data` asks for those).
+ */
+export type TurnPermissionInput = {
+  tainted: boolean;
+  confirm?: ConfirmTool;
+  resolve?: ResolveHost;
+  guestDenied?: ReadonlySet<string>;
+  sharedData?: (name: string) => boolean;
+};
 
 /** The in-process server the canvas tools are registered under (`createCanvasMcpServer`). */
 const CANVAS_SERVER = 'canvas';
@@ -45,7 +57,7 @@ export const SAFE_CANVAS_TOOLS: ReadonlySet<string> = new Set([
   'read_canvas', 'read_connected', 'read_image', 'view_canvas', 'select_page',
   'create_shapes', 'update_shapes', 'align_shapes',
   'list_components', 'read_component', 'component_history',
-  'write_data', 'adopt_shared_component', 'place_component', 'set_component_data', 'call_component',
+  'adopt_shared_component', 'place_component', 'set_component_data', 'call_component',
   'send_message',
 ]);
 
@@ -55,6 +67,11 @@ export const SAFE_CANVAS_TOOLS: ReadonlySet<string> = new Set([
 export const ASKED_CANVAS_TOOLS: ReadonlySet<string> = new Set([
   'write_skill', 'promote_component', 'write_component', 'edit_component', 'restore_component', 'clear_canvas', 'delete_shapes',
 ]);
+
+/** The canvas tools that are safe or asked about by what they are given: `write_data` lands in
+ *  the canvas's own folder (safe) or, when the name is a file of the shared library, in the
+ *  library every canvas imports from (asked). */
+export const CONDITIONAL_CANVAS_TOOLS: ReadonlySet<string> = new Set(['write_data']);
 
 /** The built-in tools a tainted turn runs without asking (`CHAT_TOOLS` is Skill, WebSearch,
  *  WebFetch, TodoWrite): the two that send nothing anywhere. */
@@ -95,6 +112,8 @@ function canvasSummary(tool: string, input: Record<string, unknown>): string {
       return `Change the code of the component "${mod}"; it runs on the screen of everyone who opens this canvas`;
     case 'restore_component':
       return `Put the component "${mod}" back to version ${typeof input.version === 'number' ? input.version : '?'}; it runs on the screen of everyone who opens this canvas`;
+    case 'write_data':
+      return `Overwrite the shared data file "${clip(str(input.name), 80)}"; every canvas that imports it sees the change`;
     case 'delete_shapes':
       return `Delete ${count(Array.isArray(input.ids) ? input.ids.length : 0, 'shape')} from the canvas`;
     case 'clear_canvas':
@@ -114,19 +133,49 @@ function canvasSummary(tool: string, input: Record<string, unknown>): string {
  * in-process server this process registered, and trust follows that, never the name in the
  * tool's prefix. An SDK too old to say falls back to the prefix.
  */
-export function askAbout(toolName: string, input: Record<string, unknown>, mcpServer?: { name: string; source: string }): Asked | null {
+export function askAbout(
+  toolName: string,
+  input: Record<string, unknown>,
+  mcpServer?: { name: string; source: string },
+  sharedData?: (name: string) => boolean,
+): Asked | null {
   if (SAFE_BUILTINS.has(toolName)) return null;
   if (toolName === 'WebFetch') return { tool: toolName, summary: `Fetch ${clip(str(input.url), 200)} and read what is there`, detail: detailOf(input) };
   if (toolName === 'WebSearch') return { tool: toolName, summary: `Search the web for "${clip(str(input.query), 200)}"`, detail: detailOf(input) };
   if (!toolName.startsWith('mcp__')) return { tool: toolName, summary: `Use the tool "${clip(toolName, 80)}"`, detail: detailOf(input) };
+  const tool = canvasToolOf(toolName, mcpServer);
+  if (tool === null) {
+    const rest = toolName.slice('mcp__'.length);
+    const cut = rest.indexOf('__');
+    const server = cut < 0 ? rest : rest.slice(0, cut);
+    const name = cut < 0 ? '' : rest.slice(cut + 2);
+    return { tool: toolName, summary: `Use ${name || 'a tool'} on the connected server "${clip(mcpServer?.name ?? server, 80)}"`, detail: detailOf(input) };
+  }
+  if (SAFE_CANVAS_TOOLS.has(tool)) return null;
+  if (tool === 'write_data' && !isShared(sharedData, str(input.name))) return null;
+  return { tool: toolName, summary: canvasSummary(tool, input), detail: detailOf(input) };
+}
+
+/** Is this data file one of the shared library's? Unknown (no way to look, or a name that is not a
+ *  valid one) counts as yes: the question is asked rather than the write let through. */
+function isShared(sharedData: ((name: string) => boolean) | undefined, name: string): boolean {
+  try {
+    return sharedData ? sharedData(name) : true;
+  } catch {
+    return true;
+  }
+}
+
+/** The name of the in-process canvas tool a call is for (`write_component`), or null for any
+ *  other tool: an outside server's, or a `mcp__canvas__` name the SDK says is not served by the
+ *  in-process server. Trust follows where the SDK says a tool is served from. */
+export function canvasToolOf(toolName: string, mcpServer?: { name: string; source: string }): string | null {
+  if (!toolName.startsWith('mcp__')) return null;
   const rest = toolName.slice('mcp__'.length);
   const cut = rest.indexOf('__');
   const server = cut < 0 ? rest : rest.slice(0, cut);
-  const tool = cut < 0 ? '' : rest.slice(cut + 2);
   const inProcess = mcpServer ? mcpServer.source === 'sdk' && mcpServer.name === CANVAS_SERVER : server === CANVAS_SERVER;
-  if (!inProcess) return { tool: toolName, summary: `Use ${tool || 'a tool'} on the connected server "${clip(mcpServer?.name ?? server, 80)}"`, detail: detailOf(input) };
-  if (SAFE_CANVAS_TOOLS.has(tool)) return null;
-  return { tool: toolName, summary: canvasSummary(tool, input), detail: detailOf(input) };
+  return inProcess ? (cut < 0 ? '' : rest.slice(cut + 2)) : null;
 }
 
 // --- where a fetch may go ----------------------------------------------------------------------
@@ -215,22 +264,28 @@ const DECLINED: Record<ConfirmDecision, string> = {
  * The permission decision of a tainted turn. A tool named safe is allowed as it is under bypass;
  * every other tool is asked about, and a fetch to an address that is not on the public internet is
  * refused before anyone is asked. With no one to ask (`confirm` absent: a turn nobody started) it
- * is a no, never a yes.
+ * is a no, never a yes ("no member is here to confirm it": said plainly, not as a decline).
  *
  * The address check is best effort: the name is resolved here and fetched later by the tool, so a
  * name that answers differently the second time (DNS rebinding) or a redirect to a private address
  * gets past it. The member's yes is what stops a steered fetch; an egress policy on the container
  * that blocks private ranges is the real fix for the machine's own addresses (see the ADR on turns that read guest text).
  */
-export function taintedCanUseTool(confirm: ConfirmTool | undefined, resolve?: ResolveHost): CanUseTool {
+export function taintedCanUseTool({ confirm, resolve, guestDenied, sharedData }: Omit<TurnPermissionInput, 'tainted'>): CanUseTool {
   return async (toolName, input, options) => {
-    const asked = askAbout(toolName, input, options.mcpServer);
+    // A guest's own turn: nobody can be asked, and what its agent writes is held from members, so
+    // the in-process canvas tools its list still offers run (and one `guestDenied` removes does not).
+    const canvasTool = guestDenied ? canvasToolOf(toolName, options.mcpServer) : null;
+    if (canvasTool !== null) {
+      return guestDenied?.has(canvasTool) ? deny('Not available in a guest conversation.') : { behavior: 'allow', updatedInput: input };
+    }
+    const asked = askAbout(toolName, input, options.mcpServer, sharedData);
     if (!asked) return { behavior: 'allow', updatedInput: input };
     if (toolName === 'WebFetch') {
       const why = await fetchRefusal(str(input.url), resolve);
       if (why) return deny(`Refused: ${why}.`);
     }
-    if (!confirm) return deny('Refused: no member is here to allow it.');
+    if (!confirm) return deny('Refused: no member is here to confirm it.');
     const decision = await confirm({ ...asked, signal: options.signal });
     return decision === 'allow' ? { behavior: 'allow', updatedInput: input } : deny(DECLINED[decision]);
   };
@@ -241,8 +296,8 @@ export function taintedCanUseTool(confirm: ConfirmTool | undefined, resolve?: Re
  * the `default` mode with `canUseTool` and no bypass at all, so no tool runs that this callback
  * did not let through.
  */
-export function turnPermissions({ tainted, confirm, resolve }: TurnPermissionInput) {
+export function turnPermissions({ tainted, ...rest }: TurnPermissionInput) {
   return tainted
-    ? ({ permissionMode: 'default' as const, canUseTool: taintedCanUseTool(confirm, resolve) })
+    ? ({ permissionMode: 'default' as const, canUseTool: taintedCanUseTool(rest) })
     : ({ permissionMode: 'bypassPermissions' as const });
 }

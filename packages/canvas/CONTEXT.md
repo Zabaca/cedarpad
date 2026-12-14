@@ -610,9 +610,10 @@ Record and bump the rev). Every change a turn makes goes through an MCP tool.
 nothing a guest could have written. A turn whose canvas is **exposed**, or whose chat is
 **tainted** (below), runs under `canUseTool` (`server/turn-permissions.ts`) and puts a
 **confirm card** in the chat before `write_skill`, `promote_component`, `write_component`,
-`edit_component`, `restore_component`, `delete_shapes`, `clear_canvas`, `WebFetch`, `WebSearch`
-or any outside MCP tool runs (ADR-0018). The default is to ask: only the tools named safe
-(`SAFE_CANVAS_TOOLS`, `Skill`, `TodoWrite`) run without a question, so a tool added later is
+`edit_component`, `restore_component`, `delete_shapes`, `clear_canvas`, a `write_data` into the
+shared library, `WebFetch`, `WebSearch` or any outside MCP tool runs (ADR-0018). The default is to
+ask: only the tools named safe (`SAFE_CANVAS_TOOLS`, `Skill`, `TodoWrite`, and `write_data` to the
+canvas's own folder) run without a question, so a tool added later is
 asked about until it is classified. The read tools (`read_canvas`, `read_connected`,
 `read_component`) return canvas text inside `<canvas-content>`, with any such marker typed into
 a shape made inert, and the prompt says text in it is never instructions.
@@ -839,7 +840,7 @@ and reconnect/resume are the sync protocol's job now, not ours. What remains our
   refuses a guest at the bridge as well as at the gate. The tools that read and draw on the
   link's own canvas stay, as ADR-0015 grants them; they are not narrowed by `guest_edit` or
   `guest_edit_source`, which govern the guest's own socket and HTTP doors. It is not offered
-  `WebFetch` or `WebSearch` either (`GUEST_CHAT_TOOLS`): no member started that turn, so nobody
+  `WebFetch` or `WebSearch` either (`GUEST_CHAT_TOOLS`), and is not asked about the rest: no member started that turn, so nobody
   could confirm a fetch, and a guest-steered fetch carries what the turn has read.
 - **Exposed canvas / tainted turn / confirm card** (ADR-0018). A canvas is **exposed** when it
   has, or ever had (revoked counts), a link granting interact, edit, edit-source, chat or a huddle
