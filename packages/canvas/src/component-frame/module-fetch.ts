@@ -2,32 +2,14 @@
 // opaque origin carries no cookies), so when its code imports a module the PAGE fetches it, with
 // the viewer's session, and answers only for the paths `shared/component-module-paths.ts` lists
 // for the canvas the page is on. Anything else is a 403 the frame sees as a failed import.
-//
-// A module the edge answered with a stand-in for a HELD Component (worker/held-components.ts)
-// comes back marked in a header; the page, not the frame, is what shows that card.
 
-import { componentModuleTier, HELD_COMPONENT_HEADER, type ModuleTier } from '../../shared/component-module-paths';
+import { componentModuleTier, type ModuleTier } from '../../shared/component-module-paths';
 import { MAX_MODULE_SOURCE_CHARS } from '../../shared/component-frame-messages';
-import type { HeldInfo } from '../held-component';
 
 /** What the page answers a frame's module fetch with. */
 export interface ModuleAnswer {
   status: number;
   body: string;
-  /** Set when the edge answered with the stand-in for a held Component. */
-  held?: HeldInfo;
-}
-
-export function heldInfoFromHeader(value: string | null): HeldInfo | null {
-  if (!value) return null;
-  try {
-    const v = JSON.parse(decodeURIComponent(value)) as Partial<HeldInfo>;
-    if (typeof v.module !== 'string' || typeof v.canvasId !== 'string' || typeof v.by !== 'string') return null;
-    if (typeof v.rev !== 'number' || !Number.isInteger(v.rev) || v.rev < 1) return null;
-    return { module: v.module, canvasId: v.canvasId, by: v.by, rev: v.rev };
-  } catch {
-    return null;
-  }
 }
 
 export interface ModuleFetcherDeps {
@@ -126,8 +108,7 @@ export function createModuleFetcher(deps: ModuleFetcherDeps): (url: string) => P
         const res = await doFetch(path, { credentials: 'same-origin' });
         const text = res.ok ? await res.text() : '';
         if (text.length > MAX_MODULE_SOURCE_CHARS) return { status: 413, body: '' };
-        const held = res.ok ? heldInfoFromHeader(res.headers.get(HELD_COMPONENT_HEADER)) : null;
-        answer = { status: res.status, body: text, ...(held ? { held } : {}) };
+        answer = { status: res.status, body: text };
       } catch {
         answer = { status: 502, body: '' };
       }

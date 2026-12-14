@@ -64,8 +64,7 @@ const emptyQuery: Record<string, unknown> = {};
 for (const m of ['select', 'from', 'where', 'limit', 'orderBy', 'insert', 'values', 'returning', 'update', 'set']) {
   emptyQuery[m] = () => emptyQuery;
 }
-// Empty unless a test sets it: the rows every query of the next request answers with (the
-// held-Component tests name the one Record their request looks up).
+// Empty unless a test sets it: the rows every query of the next request answers with.
 let queryRows: unknown[] = [];
 (emptyQuery as { then: (resolve: (rows: unknown[]) => void) => void }).then = (resolve) => resolve(queryRows);
 mock.module('../web-poc/worker/runtime.ts', () => ({ createDbForWorker: () => emptyQuery }));
@@ -157,171 +156,40 @@ const env = {
 } as unknown as Parameters<typeof worker.fetch>[1];
 const GET = (path: string) => worker.fetch(new Request(`https://app.cedarpad.com${path}`), env);
 
-/** The Record row of a Component whose current version a guest wrote. */
-const heldRecord = (workspaceId: string, canvasId: string, updatedBy: string | null = 'guest:0123456789ab') => ({
-  workspaceId,
-  canvasId,
-  name: 'Card',
-  kind: 'component',
-  source: 'export default function Card() { return "written by a guest" }',
-  rev: 1,
-  updatedAt: new Date(0),
-  updatedBy,
-  deletedAt: null,
-});
-
-// A member's browser never imports a Component a guest wrote: the pad that would import it
-// carries the member's session. The edge answers with a stand-in and the request stops here.
-describe("a held Component and a member's browser", () => {
-  const moduleUrl = '/src/canvas-cv_1/components/Card.tsx?r=3&n=7';
+// A Component a guest wrote is served to a member like any other (canvas ADR-0021): the pad runs
+// it in the card's sandboxed frame, which has no session, so the edge asks the store nothing and
+// puts nothing in its place.
+describe("a Component a guest wrote and a member's browser", () => {
   const asMember = (path: string, init?: RequestInit) =>
     worker.fetch(new Request(`https://app.cedarpad.com${path}`, { ...init, headers: { cookie: 'cs_workspace=ws_1', ...(init?.headers as Record<string, string>) } }), env);
 
-  // The store is asked after the container has answered (a write reaches the store before
-  // the container's disk), and what the container answered is dropped: none of it is in what
-  // the member receives.
-  test("the module is answered with the stand-in, and nothing of the container's answer reaches the member", async () => {
+  test('the module goes to the container as it is, with no mark, whoever wrote it', async () => {
     session = { user: { id: 'u_1' } };
     workspaceRecord = { id: 'ws_1' };
-    queryRows = [heldRecord('ws_1', 'cv_1')];
+    // Every lookup would answer "written by a guest": the edge must not ask.
+    queryRows = [{ workspaceId: 'ws_1', canvasId: 'cv_1', name: 'Card', kind: 'component', source: 'export default () => null', rev: 1, updatedAt: new Date(0), updatedBy: 'guest:0123456789ab', deletedAt: null }];
     served = [];
-    const res = await asMember(moduleUrl);
-    queryRows = [];
-    expect(res.headers.get('content-type')).toContain('text/javascript');
-    const body = await res.text();
-    expect(body).toContain('heldStub(');
-    expect(body).not.toContain('written by a guest');
-    expect(body).not.toContain('pad-html');
-    expect(served).toHaveLength(1);
-  });
-
-  test('a data file beside it, a shared module and a platform module are proxied without a lookup', async () => {
-    session = { user: { id: 'u_1' } };
-    workspaceRecord = { id: 'ws_1' };
-    queryRows = [heldRecord('ws_1', 'cv_1')]; // every lookup would answer "held"
-    for (const path of ['/src/canvas-cv_1/components/Card.json', '/shared/components/Card.tsx', '/src/canvas-components/Card.tsx']) {
-      expect(await (await asMember(path)).text()).toBe('pad-html');
-    }
-    queryRows = [];
-  });
-
-  test("a member's own Component is proxied to the container as before", async () => {
-    session = { user: { id: 'u_1' } };
-    workspaceRecord = { id: 'ws_1' };
-    queryRows = [heldRecord('ws_1', 'cv_1', 'u_2')];
-    served = [];
-    const res = await asMember(moduleUrl);
+    const res = await asMember('/src/canvas-cv_1/components/Card.tsx?r=3&n=7');
     queryRows = [];
     expect(await res.text()).toBe('pad-html');
+    expect(res.headers.get('x-held-component')).toBeNull();
     expect(served).toHaveLength(1);
   });
 
-  // The held check and the approval sit BEHIND the workspace check, not beside it: a signed-in
-  // account that names a workspace it does not belong to is told the workspace does not
-  // exist, and neither the store nor the container is asked anything about the Component.
-  test('an account that is not in the workspace gets a 404 for the module and for the approval, and nothing is looked up', async () => {
-    session = { user: { id: 'u_stranger' } };
-    workspaceRecord = null;
-    queryRows = [heldRecord('ws_1', 'cv_1')];
+  test("the removed approval and held-source paths are not the edge's: they are proxied like any other path", async () => {
+    session = { user: { id: 'u_1' } };
+    workspaceRecord = { id: 'ws_1' };
+    canvasRecord = { workspaceId: 'ws_1' };
     served = [];
-    const module = await asMember(moduleUrl);
-    const approval = await asMember('/api/components/Card/approve', {
+    servedReqs = [];
+    const approve = await asMember('/api/components/Card/approve', {
       method: 'POST',
       headers: { 'x-canvas-id': 'cv_1', origin: 'https://app.cedarpad.com', 'content-type': 'application/json' },
       body: JSON.stringify({ rev: 1 }),
     });
     const source = await asMember('/api/components/Card/held-source?rev=1', { headers: { 'x-canvas-id': 'cv_1', 'sec-fetch-site': 'same-origin' } });
-    queryRows = [];
-    expect([module.status, approval.status, source.status]).toEqual([404, 404, 404]);
-    expect(await module.text()).not.toContain('heldStub(');
-    expect(await source.text()).not.toContain('written by a guest');
-    expect(served).toEqual([]);
-  });
-
-  // Reading the held version before approving it (worker/held-components.ts): answered at the
-  // edge from the store, to a member, as plain text. The container is never asked, so nothing
-  // that calls the container (a turn's tools, a connected agent) is on the way to this text.
-  test('a member reads the held version as plain text, answered at the edge with no container involved', async () => {
-    session = { user: { id: 'u_1' } };
-    workspaceRecord = { id: 'ws_1' };
-    canvasRecord = { workspaceId: 'ws_1' };
-    queryRows = [{ ...heldRecord('ws_1', 'cv_1'), version: 1, createdBy: 'guest:0123456789ab' }];
-    served = [];
-    const res = await asMember('/api/components/Card/held-source?rev=1', { headers: { 'x-canvas-id': 'cv_1', 'sec-fetch-site': 'same-origin' } });
-    queryRows = [];
-    expect(res.status).toBe(200);
-    expect(res.headers.get('content-type')).toBe('text/plain; charset=utf-8');
-    expect(res.headers.get('x-content-type-options')).toBe('nosniff');
-    expect(await res.text()).toBe('export default function Card() { return "written by a guest" }');
-    expect(served).toEqual([]);
-  });
-
-  test('with no session at all the same request gets the login page', async () => {
-    session = null;
-    queryRows = [{ ...heldRecord('ws_1', 'cv_1'), version: 1, createdBy: 'guest:0123456789ab' }];
-    served = [];
-    const res = await asMember('/api/components/Card/held-source?rev=1', { headers: { 'x-canvas-id': 'cv_1', 'sec-fetch-site': 'same-origin' } });
-    queryRows = [];
-    expect(await res.text()).not.toContain('written by a guest');
-    expect(served).toEqual([]);
-  });
-
-  test('a member approves it: answered at the edge, attributed to that member', async () => {
-    session = { user: { id: 'u_1' } };
-    workspaceRecord = { id: 'ws_1' };
-    canvasRecord = { workspaceId: 'ws_1' };
-    queryRows = [heldRecord('ws_1', 'cv_1')];
-    served = [];
-    const res = await asMember('/api/components/Card/approve', { method: 'POST', headers: { 'x-canvas-id': 'cv_1', origin: 'https://app.cedarpad.com', 'content-type': 'application/json' }, body: JSON.stringify({ rev: 1 }) });
-    queryRows = [];
-    expect(res.status).toBe(200);
-    // The stub database answers every statement with the one row above, so the new rev is not
-    // judged here: worker/held-components.test.ts does that against a real one.
-    expect(await res.json()).toMatchObject({ ok: true });
-    // The one thing the container is asked: to write that module's file from the store.
-    expect(servedReqs.slice(-1)).toEqual([{ path: '/api/components/Card/render', method: 'POST' }]);
-    expect(served).toHaveLength(1);
-  });
-
-  test('an approval another site sends with the member\'s cookie is refused, and the container is not asked', async () => {
-    session = { user: { id: 'u_1' } };
-    workspaceRecord = { id: 'ws_1' };
-    canvasRecord = { workspaceId: 'ws_1' };
-    queryRows = [heldRecord('ws_1', 'cv_1')];
-    served = [];
-    for (const headers of [
-      { 'x-canvas-id': 'cv_1', origin: 'https://example.com', 'content-type': 'application/json' },
-      { 'x-canvas-id': 'cv_1', origin: 'https://app.cedarpad.com', 'content-type': 'text/plain' },
-      { 'x-canvas-id': 'cv_1', 'content-type': 'application/json' },
-    ]) {
-      const res = await asMember('/api/components/Card/approve', { method: 'POST', headers, body: JSON.stringify({ rev: 1 }) });
-      expect(res.status).toBe(403);
-    }
-    queryRows = [];
-    expect(served).toEqual([]);
-  });
-
-  // Who may approve is the gate's answer, not the button's: with no member session the
-  // request never reaches the approval, whatever it carries.
-  test('with no session the approval is never reached', async () => {
-    session = null;
-    queryRows = [heldRecord('ws_1', 'cv_1')];
-    served = [];
-    const res = await asMember('/api/components/Card/approve', { method: 'POST', headers: { 'x-canvas-id': 'cv_1', origin: 'https://app.cedarpad.com', 'content-type': 'application/json' }, body: JSON.stringify({ rev: 1 }) });
-    queryRows = [];
-    expect(res.status).not.toBe(200);
-    expect(await res.text()).not.toContain('"ok":true');
-    expect(served).toEqual([]);
-  });
-
-  test('approving on a canvas the member cannot open is a 404', async () => {
-    session = { user: { id: 'u_1' } };
-    workspaceRecord = { id: 'ws_1' };
-    canvasRecord = null;
-    queryRows = [heldRecord('ws_1', 'cv_1')];
-    const res = await asMember('/api/components/Card/approve', { method: 'POST', headers: { 'x-canvas-id': 'cv_1', origin: 'https://app.cedarpad.com', 'content-type': 'application/json' }, body: JSON.stringify({ rev: 1 }) });
-    queryRows = [];
-    expect(res.status).toBe(404);
+    expect([await approve.text(), await source.text()]).toEqual(['pad-html', 'pad-html']);
+    expect(servedReqs.map((r) => r.path)).toEqual(['/api/components/Card/approve', '/api/components/Card/held-source?rev=1']);
   });
 });
 
@@ -516,40 +384,19 @@ describe('guest session gate (#220)', () => {
     expect(wrong.headers.get('content-type') ?? '').toContain('text/html'); // login page
   });
 
-  // A Component a guest wrote is held from members (worker/held-components.ts), not from the
-  // guests the link invited: their session reaches that canvas and nothing else.
-  test('a guest is served the module a guest wrote; no guest reaches the approve door', async () => {
+  // A module a guest wrote is the guests' to use as any: their session reaches that canvas and
+  // nothing else. Any component route past the one-segment module name stays the gate's to
+  // deny, whatever the link grants (the removed approval was one such route).
+  test('a guest is served a module of its canvas; a deeper component route is denied even to the widest link', async () => {
     session = null;
-    shareLinkRow = { id: 'sl_live', canvasId: 'cv_g' };
-    queryRows = [heldRecord('ws_g', 'cv_g')];
+    shareLinkRow = { id: 'sl_live', canvasId: 'cv_g', guestChat: true, guestHuddle: true, guestEditCanvas: true, guestEditSource: true } as never;
     served = [];
     const module = await guestFetch('/src/canvas-cv_g/components/Card.tsx?r=1&n=1');
     expect(await module.text()).toBe('pad-html');
-    const approve = await guestFetch('/api/components/Card/approve', { method: 'POST', headers: { 'x-canvas-id': 'cv_g', origin: 'https://app.cedarpad.com', 'content-type': 'application/json' }, body: JSON.stringify({ rev: 1 }) });
-    expect(approve.headers.get('content-type') ?? '').toContain('text/html'); // login page
     expect(served).toHaveLength(1);
-    queryRows = [];
-  });
-
-  // The widest link there is (every capability on) still does not reach it: the refusal is
-  // the gate's, for every guest, and does not depend on what the link was given.
-  test('a link with every capability still cannot approve', async () => {
-    session = null;
-    shareLinkRow = { id: 'sl_live', canvasId: 'cv_g', guestChat: true, guestHuddle: true, guestEditCanvas: true, guestEditSource: true } as never;
-    queryRows = [heldRecord('ws_g', 'cv_g')];
-    served = [];
-    const approve = await guestFetch('/api/components/Card/approve', { method: 'POST', headers: { 'x-canvas-id': 'cv_g', origin: 'https://app.cedarpad.com', 'content-type': 'application/json' }, body: JSON.stringify({ rev: 1 }) });
-    expect(approve.headers.get('content-type') ?? '').toContain('text/html'); // login page
-    expect(await approve.text()).not.toContain('"ok":true');
-    expect(served).toEqual([]);
-    // Nor read the held text through the door the approval card uses. (A guest reads their
-    // own component through the route their link grants; this one is a member's.)
-    queryRows = [{ ...heldRecord('ws_g', 'cv_g'), version: 1, createdBy: 'guest:0123456789ab' }] as never;
-    const source = await guestFetch('/api/components/Card/held-source?rev=1', { headers: { 'x-canvas-id': 'cv_g', 'sec-fetch-site': 'same-origin' } });
-    expect(source.headers.get('content-type') ?? '').toContain('text/html'); // login page
-    expect(await source.text()).not.toContain('written by a guest');
-    expect(served).toEqual([]);
-    queryRows = [];
+    const deeper = await guestFetch('/api/components/Card/approve', { method: 'POST', headers: { 'x-canvas-id': 'cv_g', origin: 'https://app.cedarpad.com', 'content-type': 'application/json' }, body: JSON.stringify({ rev: 1 }) });
+    expect(deeper.headers.get('content-type') ?? '').toContain('text/html'); // login page
+    expect(served).toHaveLength(1);
     shareLinkRow = { id: 'sl_live', canvasId: 'cv_g' };
   });
 
@@ -926,7 +773,7 @@ describe('the edge owns x-canvas-author', () => {
 });
 
 // A member's answer to a confirm card decides what their agent may do as them, so the edge takes it
-// only from this site's own page, with a JSON body, as the approval of a held Component does. What
+// only from this site's own page, with a JSON body. What
 // the bridge does with an answer (who may give it) is tested in server/tainted-chat.test.ts.
 describe('the confirm answer comes from this site’s own page', () => {
   beforeEach(() => {

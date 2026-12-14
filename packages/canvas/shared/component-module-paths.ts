@@ -33,8 +33,7 @@ const DEPS_FILE = /^\/node_modules\/\.vite\/deps\/[A-Za-z0-9_.@+-]+\.js$/;
 /**
  * Pad files a Component's code may import, and nothing wider. Platform components import
  * `chart-fit` and `outline-tree`; VariantBoard loads library components through the loader; the
- * stand-in for a held Component imports `held-component`; the frame's own runtime is what the
- * page starts the card with. `component-module-paths.test.ts` walks the imports of the platform
+ * frame's own runtime is what the page starts the card with. `component-module-paths.test.ts` walks the imports of the platform
  * tier and of every file listed here and fails when one leaves this list, so it cannot rot.
  */
 export const CORE_MODULES: ReadonlySet<string> = new Set([
@@ -44,18 +43,9 @@ export const CORE_MODULES: ReadonlySet<string> = new Set([
   '/src/chart-fit.ts',
   '/src/outline-tree.ts',
   '/src/predicates.ts',
-  '/src/held-component.tsx',
-  '/src/line-diff.ts',
   '/shared/bridge-wire.ts',
-  '/shared/guest-author.ts',
   '/shared/component-frame-messages.ts',
 ]);
-
-/** The header the edge marks a held-Component stand-in with (`worker/held-components.ts`): the
- *  stand-in's own `{module, canvasId, by, rev}` as URL-encoded JSON. The page's module fetcher
- *  reads it (`src/component-frame/module-fetch.ts`), so the PAGE can show the placeholder for
- *  a card's own module and hand the frame nothing to run. */
-export const HELD_COMPONENT_HEADER = 'x-held-component';
 
 export type ModuleTier = 'own' | 'shared' | 'platform' | 'deps' | 'core';
 

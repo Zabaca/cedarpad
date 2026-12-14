@@ -276,8 +276,8 @@ tools write as it, and a turn one chat card starts in another keeps it. Two writ
 members and say so (`shared/guest-author.ts`): a guest's request is stamped with its link's
 mark, `guest:<tag>` (a digest of the link id, never the id, which is the capability), and a
 call the voice agent makes once a guest has been in its room (`x-huddle-guest`, the one marking
-of such a call) is written as `huddle`. Those marks are what make a Component **held** (see Guest
-share links). Unknown is **null**, never a fixed id or a `'default'` placeholder: a version row
+of such a call) is written as `huddle`. Those marks bound what such a writer may write (see
+**A guest's Component** under Guest share links). Unknown is **null**, never a fixed id or a `'default'` placeholder: a version row
 is the permanent answer to "who changed this", and a name no user query will ever match is a
 history that *looks* attributed and is not. The container is handed no user identity at all.
 The **backfill** (#365) writes with **no** author for the
@@ -681,8 +681,7 @@ The round-trip:
   only on a click, inside the card's box and where the board's select tool would take it for the card, with
   no modifier keys; a ctrl+wheel only on a click) and the snapshot reply. A page reads a message only from
   that card's own frame window (`event.source`), and unknown or oversized ones are dropped.
-  _Avoid_: calling it a "sandbox" for the held-Component hold (that is a different, older
-  mechanism) or expecting a card to read the page (`window.parent.document`, cookies and
+  _Avoid_: expecting a card to read the page (`window.parent.document`, cookies and
   `localStorage` are the frame's own and empty).
 - **Command** (a Component's `commands` export): a named, zod-typed pure reducer
   `{ args, run(data, args) => nextData }` that the card's buttons and the agent's `call_component`
@@ -704,14 +703,13 @@ The round-trip:
   Only JSON text crosses in and out, and each reply is validated. A fresh process and module per
   call, so nothing a command left is there for the next. _Avoid_: expecting a command to touch
   `window`, `document`, `process`, `Bun`, the network or any import but zod and components, at
-  the top level of the file or inside `run`; "sandbox" for the held-Component hold or the
-  Component frame (the frame is where the CARD runs, in a browser; the command sandbox is where
+  the top level of the file or inside `run`; "sandbox" for the Component frame (the frame is where the CARD runs, in a browser; the command sandbox is where
   `run` runs, on the server).
 - **Core files** (`CORE_MODULES`, `shared/component-module-paths.ts`): the pad files a component
   may import besides components, for the frame's module allowlist and for the command bundler
   alike: `src/component-frame/frame-runtime.tsx`, `component-loader.ts`, `active-canvas.ts`,
-  `chart-fit.ts`, `outline-tree.ts`, `predicates.ts`, `held-component.tsx`, `line-diff.ts`, and
-  `shared/bridge-wire.ts`, `guest-author.ts`, `component-frame-messages.ts`. In a command bundle
+  `chart-fit.ts`, `outline-tree.ts`, `predicates.ts`, and
+  `shared/bridge-wire.ts`, `component-frame-messages.ts`. In a command bundle
   they are real code, and a core file may itself import from `src/` and `shared/`.
 - **Module allowlist** (`shared/component-module-paths.ts`), the one list of what a frame's
   `import` is answered: the canvas's own folder, the shared library named for it, the
@@ -918,49 +916,26 @@ and reconnect/resume are the sync protocol's job now, not ours. What remains our
   because capabilities ride the handshake: the tombstone alone leaves the guest who is
   connected right now writing with what they had. Contributions stay — removing them is a
   merge conflict, not a delete; the per-session identity is what tells you what to remove.
-- **Held Component**: a Component whose CURRENT version was written by someone who is not a
-  member: a guest (through `guest_edit_source`, or through the agent of their own conversation)
-  or the voice agent once a guest has been in its huddle. A Component is code that runs in a
-  member's browser; since ADR-0019 it runs in a sandboxed frame with no session, but a held
-  Component is still kept out of it until a member approves it (what a card can still show, and
-  do on a click, is the remaining risk): the edge answers a member's request for the module with
-  a stand-in (`worker/held-components.ts`, marked in an `x-held-component` header the page's
-  module fetcher reads, so the PAGE shows the placeholder card and the frame is never given the
-  stand-in) and the member sees a placeholder that says who wrote it, with one button. The edge asks the store AFTER the container has answered, because a
-  write reaches the store before the container's disk. The server keeps out of it too:
-  `call_component` bundles and runs nothing from a canvas's own library while that library
-  holds one (`server/component-commands.ts`; the command sandbox, ADR-0020, is what keeps an
-  approved Component's commands from the bridge, the hold is what keeps an unapproved one from
-  running at all), and a held Component cannot be promoted. Guests are served
-  the real module, so the people a link invited still see what they built, with a session that
-  reaches that canvas only. The hold lifts in two ways: a member approves it
-  (`POST /api/components/:module/approve`, members only, same-site JSON only, no agent tool
-  and no platform RPC verb: that version's source put again as that member, so the history
-  shows who wrote it and who let it run), or a version a member wrote is restored. No WRITE
-  lifts it, whoever it is by and whichever door it comes through: a turn's `write_component`
-  and `edit_component`, the MCP door, the voice agent and a member's own save are all refused
-  over a held Component (`componentStore.write`), and no agent but a guest's own is shown its
-  source or its leading comment, because a writer that has read the text can write it back. A MEMBER reads it before
-  approving, in the placeholder card: `GET /api/components/:module/held-source?rev=` is
-  answered at the edge from the store, to a member's own page only, as `text/plain` with
-  `nosniff`, and the card shows it as text in a read-only block (never rendered or imported),
-  with its size and the lines changed since the newest earlier version that ran for members.
-  **What approving gives, and the card says so:** an approved Component runs for every member in
-  its sandboxed frame, exactly like one a member wrote: no access to the member's account, but it
-  can show anything and, on a click in the card, send a message into the chat or place a
-  component as that member. So an approval is of the author as much as of the text. (Before
-  ADR-0019 it ran in the pad's own page with the member's whole session and could approve its
-  later versions itself.) An approval is of ONE version,
-  the one the member's page was shown the placeholder for (the stand-in carries its `rev` and
-  the approval names it back): if the Component has changed since, nothing is approved, and a
-  guest's edit after an approval is held again. Before the approval is recorded the container
-  writes the module's file again from the store, so the file it serves is that version.
-  Restoring a version a non-member wrote brings it back as that non-member's. **A conversation
-  a guest has spoken in stays a guest's** (`ChatMeta.guest`): a member's send into it, a fork
-  of it, or an agent's message to it starts a guest's turn, whose Components are held. A
-  version from before authors carried these marks has no author and is not held. _Avoid_:
-  "sandboxed" for the hold (a held Component is not run at all for members; the frame is what an
-  approved one, and every other, runs in).
+- **A guest's Component** (ADR-0021; replaces the held Component of ADR-0015's amendment): a
+  Component whose CURRENT version was written by someone who is not a member, a guest (through
+  `guest_edit_source`, or through the agent of their own conversation) or the voice agent once a
+  guest has been in its huddle. It is **not held**: it renders for every member in its sandboxed
+  frame (ADR-0019) and its commands run in the command sandbox (ADR-0020), exactly like one a
+  member wrote. There is no placeholder, no approval and no held-source read. What the mark still
+  decides is what its writer may write, enforced in the store (`componentStore`,
+  `GuestWriteRefused`, a 409 at the platform RPC): an outside author's write, restore or adopt
+  is refused over a live Component whose current version is a member's (or has no recorded
+  author), and over the shared library; an outside author cannot promote; and a Component whose
+  current version is an outside author's cannot be promoted until a member has changed it. A
+  guest writes a new name instead. A member's write over a guest's Component makes it the
+  member's, and the guest is then out of that name. **A conversation a guest has spoken in stays
+  a guest's** (`ChatMeta.guest`): a member's send into it, a fork of it, or an agent's message to
+  it starts a guest's turn, whose writes carry the guest's mark. A version from before authors
+  carried these marks has no author and counts as a member's. A guest's Component shadowing a
+  platform one by name shows on that one canvas only: a known, accepted residual (the frame is
+  the boundary). _Avoid_: "held" and "approved" for a Component (neither exists any more), and
+  "sandboxed" for the store's rule (the frame and the command sandbox are what make a guest's
+  code safe to run; the rule only keeps a guest's text off a member's).
 - **The gate's vite-path allowance** is the PAD's source, not Components': a guest's browser is
   sent another canvas's component files under no spelling (`/src/` or `/@fs/`, with or without
   an extension, escaped or in another case), only through `shared/component-module-paths.ts`.

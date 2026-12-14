@@ -5,12 +5,11 @@
 import { describe, expect, test } from 'bun:test';
 
 import { FETCH_MODULE, GESTURE, LIST_COMPONENTS, OPEN_LINK, MODULE_RESULT, PLACE, READY, REPLY, SEND_TO_AGENT, SET_DATA, SET_DISPLAY_NAME, STATUS } from '../../shared/component-frame-messages';
-import type { HeldInfo } from '../held-component';
 import { createFrameHost, type FrameHandlers, GESTURE_MAX_MS, linkToOpen, MIN_ACTION_GAP_MS, registrableDomain } from './frame-host';
 
 const flush = () => new Promise<void>((r) => setTimeout(r, 0));
 
-function setup(opts: { userActive?: () => boolean; fetchModule?: (url: string) => Promise<{ status: number; body: string; held?: HeldInfo }> } = {}) {
+function setup(opts: { userActive?: () => boolean; fetchModule?: (url: string) => Promise<{ status: number; body: string }> } = {}) {
   const mine = { posted: [] as unknown[], postMessage(m: unknown) { this.posted.push(m); } };
   const theirs = { posted: [] as unknown[], postMessage(m: unknown) { this.posted.push(m); } };
   const calls: Array<[string, unknown]> = [];
@@ -23,7 +22,6 @@ function setup(opts: { userActive?: () => boolean; fetchModule?: (url: string) =
     place: async (b) => void calls.push(['place', b]),
     listComponents: async () => ['A', 'B'],
     gesture: (g) => void calls.push(['gesture', g]),
-    held: (i) => void calls.push(['held', i]),
     ready: () => void calls.push(['ready', null]),
     openLink: (u) => void calls.push(['openLink', u]),
   };
@@ -31,7 +29,6 @@ function setup(opts: { userActive?: () => boolean; fetchModule?: (url: string) =
   const host = createFrameHost({
     frameWindow: () => mine as unknown as Window,
     module: 'Card',
-    canvasId: 'cv_1',
     frameSize: () => ({ w: 400, h: 300 }),
     pageOrigin: 'https://pad.example',
     pressHitsCard: () => state.hitsCard,
@@ -88,7 +85,6 @@ describe('whose messages are read', () => {
     const host = createFrameHost({
       frameWindow: () => null,
       module: 'Card',
-      canvasId: 'cv_1',
       frameSize: () => ({ w: 400, h: 300 }),
       pageOrigin: 'https://pad.example',
       pressHitsCard: () => true,
@@ -200,7 +196,6 @@ describe('sendToAgent and place need a person', () => {
     const failing = createFrameHost({
       frameWindow: () => t.mine as unknown as Window,
       module: 'Card',
-      canvasId: 'cv_1',
       frameSize: () => ({ w: 400, h: 300 }),
       pageOrigin: 'https://pad.example',
       pressHitsCard: () => true,
@@ -259,24 +254,6 @@ describe('module fetches', () => {
     await flush();
     expect(t.mine.posted).toEqual([{ type: MODULE_RESULT, id: 'm1', status: 403, body: '' }]);
   });
-
-  test('the card\'s own module answered as held tells the page and gives the frame nothing to run', async () => {
-    const held: HeldInfo = { module: 'Card', canvasId: 'cv_1', by: 'guest:0123456789ab', rev: 4 };
-    const t = setup({ fetchModule: async () => ({ status: 200, body: 'export default heldStub()', held }) });
-    t.send({ type: FETCH_MODULE, id: 'm1', url: '/src/canvas-cv_1/components/Card.tsx?r=1&n=1' });
-    await flush();
-    expect(t.calls).toEqual([['held', held]]);
-    expect(t.mine.posted).toEqual([{ type: MODULE_RESULT, id: 'm1', status: 403, body: '' }]);
-  });
-
-  test('a held module the card IMPORTS is handed on: it renders as a notice there', async () => {
-    const held: HeldInfo = { module: 'Sibling', canvasId: 'cv_1', by: 'guest:0123456789ab', rev: 2 };
-    const t = setup({ fetchModule: async () => ({ status: 200, body: 'stand-in', held }) });
-    t.send({ type: FETCH_MODULE, id: 'm1', url: '/src/canvas-cv_1/components/Sibling.tsx' });
-    await flush();
-    expect(t.calls).toEqual([]);
-    expect(t.mine.posted).toEqual([{ type: MODULE_RESULT, id: 'm1', status: 200, body: 'stand-in' }]);
-  });
 });
 
 describe('snapshots (the board export draws a card from a picture its frame made)', () => {
@@ -321,7 +298,6 @@ describe('snapshots (the board export draws a card from a picture its frame made
     const none = createFrameHost({
       frameWindow: () => null,
       module: 'Card',
-      canvasId: 'cv_1',
       frameSize: () => ({ w: 400, h: 300 }),
       pageOrigin: 'https://pad.example',
       pressHitsCard: () => true,
@@ -426,7 +402,6 @@ describe('gestures need a person and stay in the card', () => {
     const host = createFrameHost({
       frameWindow: () => mine as unknown as Window,
       module: 'Card',
-      canvasId: 'cv_1',
       frameSize: () => ({ w: 400, h: 300 }),
       pageOrigin: 'https://pad.example',
       pressHitsCard: (p) => (asked.push(p), true),

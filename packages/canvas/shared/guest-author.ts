@@ -5,11 +5,12 @@
  * id when a member wrote it. Two writers are not members: a guest (a share link, by its own
  * door or through its conversation's agent) and the huddle's voice agent once a guest has been
  * in its room, because it cannot tell a member's voice from a guest's
- * (`server/voice-agent/guests.ts`). Their versions carry one of the marks below, and
- * a Component whose CURRENT version carries one is **held**: a member's browser is served a
- * placeholder in its place and the server does not run its commands, until a member approves it or
- * replaces it (`worker/held-components.ts`). A Better Auth id never contains a colon and is
- * never the bare word, so neither mark can collide with a person.
+ * (`server/voice-agent/guests.ts`). Their versions carry one of the marks below. The mark
+ * bounds what the writer may write (`worker/component-store.ts`, canvas ADR-0021): not the
+ * shared library, and not over a Component whose current version a member wrote. It does not
+ * hide or hold the Component: a guest's Component renders and runs for members in the
+ * sandbox like any other. A Better Auth id never contains a colon and is never the bare word,
+ * so neither mark can collide with a person.
  *
  * The edge writes the mark; this module is only the vocabulary, shared so the edge, the bridge
  * and the pad read it the same way.
@@ -39,12 +40,13 @@ export async function guestAuthor(linkId: string): Promise<string> {
 
 export const isGuestAuthor = (author: string | null | undefined): author is string => !!author && author.startsWith(GUEST_PREFIX);
 
-/** True when the author is not a member: the test for "held". Null (unknown, or from before
- *  authors were recorded) is NOT outside: holding those would blank every older Component. */
+/** True when the author is not a member: the test for who is bound by the store's rules for a
+ *  guest. Null (unknown, or from before authors were recorded) is NOT outside: those are
+ *  older Components, and a guest does not get to write over them. */
 export const isOutsideAuthor = (author: string | null | undefined): author is string =>
   !!author && (author.startsWith(GUEST_PREFIX) || author === HUDDLE_AUTHOR);
 
-/** Who wrote it, in words a member reads on the placeholder. */
+/** Who wrote it, in words a member reads in a refusal. */
 export function describeOutsideAuthor(author: string): string {
   if (author === HUDDLE_AUTHOR) return 'the voice agent, in a huddle a guest had joined';
   // Only a tag of the shape the edge mints is shown. Anything else in that column is not

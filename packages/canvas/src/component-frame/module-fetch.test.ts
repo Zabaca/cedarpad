@@ -1,10 +1,9 @@
 // The page's module fetcher: answers a frame's `import` only for the allowlist, only on this
-// page's own origin, and reads the edge's held-Component mark.
+// page's own origin.
 
 import { describe, expect, test } from 'bun:test';
 
-import { HELD_COMPONENT_HEADER } from '../../shared/component-module-paths';
-import { canonicalQuery, createModuleFetcher, heldInfoFromHeader, MAX_VARIANTS_PER_PATH, NEW_SPELLINGS_BURST, NEW_SPELLINGS_PER_SECOND } from './module-fetch';
+import { canonicalQuery, createModuleFetcher, MAX_VARIANTS_PER_PATH, NEW_SPELLINGS_BURST, NEW_SPELLINGS_PER_SECOND } from './module-fetch';
 
 const ORIGIN = 'https://pad.example';
 const CV = 'cv_1';
@@ -237,22 +236,5 @@ describe('queries', () => {
     expect(canonicalQuery(new URLSearchParams('?v=x'), 'deps')).toBe('');
     expect(canonicalQuery(new URLSearchParams('?q=1'), 'deps')).toBeNull();
     expect(canonicalQuery(new URLSearchParams('?t=5&r=2'), 'platform')).toBe('?r=2&t=5');
-  });
-});
-
-describe('the held mark', () => {
-  const info = { module: 'Card', canvasId: CV, by: 'guest:0123456789ab', rev: 4 };
-  const marked = () => new Response('stand-in', { headers: { [HELD_COMPONENT_HEADER]: encodeURIComponent(JSON.stringify(info)) } });
-
-  test('an answer the edge marked as a stand-in carries who held it and at which version', async () => {
-    const t = setup(marked);
-    expect(await t.fetcher(`/src/canvas-${CV}/components/Card.tsx?r=1&n=1`)).toEqual({ status: 200, body: 'stand-in', held: info });
-  });
-
-  test('a malformed mark is no mark', () => {
-    for (const value of [null, '', 'not json', encodeURIComponent('{}'), encodeURIComponent(JSON.stringify({ ...info, rev: 0 })), encodeURIComponent(JSON.stringify({ ...info, module: 3 })), '%E0%A4%A']) {
-      expect(heldInfoFromHeader(value)).toBeNull();
-    }
-    expect(heldInfoFromHeader(encodeURIComponent(JSON.stringify({ ...info, extra: 'x' })))).toEqual(info);
   });
 });

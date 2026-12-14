@@ -30,7 +30,6 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameS
 import { assertComponentSourceSize, assertDataFileName, assertDataFileSource, COMPONENT_NAME_RE, COMPONENT_SOURCE_MAX_BYTES, utf8Bytes } from '../shared/bridge-wire.ts';
 import { leadingComment } from '../shared/component-description.ts';
 import { CANVAS_ID_RE } from '../shared/component-module-paths.ts';
-import { describeOutsideAuthor } from '../shared/guest-author.ts';
 import type { ComponentCatalogEntry, ComponentTier, ComponentVersion } from '../shared/platform-rpc.ts';
 import { PLATFORM_COMPONENTS_DIR, SHARED_COMPONENTS_DIR, SRC_DIR } from './package-paths.ts';
 import type { PlatformRpc } from './platform-rpc-client.ts';
@@ -51,9 +50,6 @@ function ownDir(canvasId: string = DEFAULT_CANVAS_ID): string {
   if (!CANVAS_ID.test(canvasId)) throw new Error(`invalid canvas id "${canvasId}"`);
   return `${SRC}canvas-${canvasId}/components/`;
 }
-/** The same directory, for the one caller outside this module that must tell an own-tier file
- *  from a shared or platform one by its path (`component-commands.ts`). */
-export const ownComponentDir = ownDir;
 /** The three folders a canvas's component source lives in: what the command bundler
  *  (`command-bundle.ts`) lets one component import from another. */
 export const componentTierDirs = (canvasId: string): { own: string; shared: string; platform: string } => ({
@@ -150,9 +146,8 @@ export function componentRecordsFor(author: string | null): ComponentRecords | n
  * One writer at a time per module name, in this process. A write is two steps (the Record,
  * then the file), and two of them interleaved can leave the file a version behind the Record:
  * the second save's Record lands last while the first save's file does. The file is what the
- * pad is served and what `call_component` imports, and who wrote the Record is what decides
- * whether a member is served it at all, so the two must not disagree. Everything in this
- * process that writes a component file goes through here.
+ * pad is served and what `call_component` bundles, so the two must not disagree. Everything in
+ * this process that writes a component file goes through here.
  */
 const componentLocks = new Map<string, Promise<unknown>>();
 function withComponentLock<T>(module: string, run: () => Promise<T>): Promise<T> {
@@ -164,21 +159,6 @@ function withComponentLock<T>(module: string, run: () => Promise<T>): Promise<T>
     if (componentLocks.get(module) === settled) componentLocks.delete(module);
   });
   return mine;
-}
-
-/**
- * Write the own-tier file of `module` again from its Record, whatever is on disk now. Asked by
- * the edge before a member's approval takes effect (`worker/held-components.ts`), so the file
- * a member is then served is the text of the version they approved. True when there was a
- * Record to render. With no store in front of this process there is nothing to render from.
- */
-export async function renderComponent(
-  module: string,
-  canvasId: string = DEFAULT_CANVAS_ID,
-  records: ComponentRecords | null = componentRecordStore,
-): Promise<boolean> {
-  fileIn(ownDir(canvasId), module); // validates the name before anything is asked
-  return withComponentLock(module, async () => (await materializeComponent(module, canvasId, records)) !== null);
 }
 
 /** The store reads and materialization go through. Null = no edge in front of this process.
@@ -243,25 +223,6 @@ export async function listComponentDetails(
     return { name, description, tier: dir === own ? 'own' : dir === SHARED_DIR ? 'shared' : 'base' };
   });
 }
-
-/**
- * The mark of the non-member whose version of `module` no member has approved yet
- * (shared/guest-author.ts), when it is this canvas's own Component; else null. The store's
- * answer: with no edge in front of this process there are no guests and nothing is held.
- */
-export async function heldAuthorOf(
-  module: string,
-  canvasId: string = DEFAULT_CANVAS_ID,
-  records: ComponentRecords | null = componentRecordStore,
-): Promise<string | null> {
-  if (!records) return null;
-  return (await records.list(canvasId)).find((c) => c.name === module && c.tier === 'own')?.heldBy ?? null;
-}
-
-/** What an agent is told when it asks for the source of a held Component. An agent that has
- *  read the text can write it back under another name, and that copy would be a member's. */
-export const heldReadRefusal = (module: string, by: string): string =>
-  `${module} was written by ${describeOutsideAuthor(by)} and is waiting for a member's approval. Its source is not shown to an agent until a member approves it with the Approve button on its card on the canvas.`;
 
 /**
  * True when the module IS the workspace's shared source — which the Record decides, not the

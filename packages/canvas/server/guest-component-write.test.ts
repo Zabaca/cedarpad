@@ -128,9 +128,6 @@ describe('the writes NO capability re-opens on this door', () => {
       ['/api/canvas/shapes/update', { shapes: [] }],
       ['/api/canvas/delete', { ids: [] }],
       ['/api/components/place', { module: OWN, x: 0, y: 0 }],
-      // Writing a module's file again from the store is asked by the edge, for a member's
-      // approval; no link reaches it.
-      [`/api/components/${OWN}/render`, {}],
     ] as const) {
       expect((await handleRequest(guestReq(p, 'POST', everything, body))).status).toBe(403);
     }
@@ -143,7 +140,7 @@ describe('the writes NO capability re-opens on this door', () => {
 });
 
 // What a guest writes is written AS a guest: the Record carries the link's mark, which is what
-// holds the Component back from members until one approves it (worker/held-components.ts).
+// bounds what it may write (it writes over nothing a member wrote, worker/component-store.ts).
 describe("a guest's write is attributed to the guest, never to a member or to nobody", () => {
   const authors: Array<string | null> = [];
   const restore = setAuthoredStores({

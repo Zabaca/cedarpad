@@ -249,7 +249,7 @@ describe('every shipped component', () => {
     for (const file of readdirSync(join(PACKAGE_DIR, folder)).filter((f) => f.endsWith('.tsx'))) {
       const name = file.replace(/\.tsx$/, '');
       test(`${label} ${name} loads in the command sandbox`, async () => {
-        const loaded = await loadCommands(name, 'default', async () => join(PACKAGE_DIR, folder, file), async () => []);
+        const loaded = await loadCommands(name, 'default', async () => join(PACKAGE_DIR, folder, file));
         const names = Object.keys(loaded.commands);
         loaded.dispose();
         expect(names).toEqual(name === 'Kanban' ? ['addCard', 'moveCard', 'editCard', 'removeCard', 'renameBoard'] : []);

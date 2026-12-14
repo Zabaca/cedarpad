@@ -19,7 +19,6 @@ import {
   promoteComponent,
   readComponent,
   componentRecordsOver,
-  renderComponent,
   restoreComponent,
   writeComponent,
   writeDataFile,
@@ -669,8 +668,7 @@ describe('with no edge in front of the container, the filesystem is all there is
 });
 
 // A save is two steps: the Record, then the file. The pad is served the file and
-// `call_component` imports it, while WHO wrote the Record decides whether a member is served
-// it at all (worker/held-components.ts), so the two must not end up a version apart.
+// `call_component` bundles it, so the two must not end up a version apart.
 describe('saves to one component do not overlap', () => {
   /**
    * A store whose answers come back out of order: every write is committed when it is asked,
@@ -730,29 +728,5 @@ describe('saves to one component do not overlap', () => {
     expect(readFileSync(filePath('Free'), 'utf8')).toBe('export const v = 1;');
     release();
     await held;
-  });
-});
-
-describe('renderComponent writes the file again from the Record', () => {
-  test('whatever is on disk ends as the text the store holds', async () => {
-    const { records } = fakeRecords();
-    await writeComponent('Card', 'export const v = 1;', CANVAS, records);
-    writeFileSync(filePath('Card'), 'export const v = "a version behind";');
-
-    expect(await renderComponent('Card', CANVAS, records)).toBe(true);
-    expect(readFileSync(filePath('Card'), 'utf8')).toBe('export const v = 1;');
-  });
-
-  test('no Record: nothing is written and the answer says so; no store: the same', async () => {
-    const { records } = fakeRecords();
-    expect(await renderComponent('Nothing', CANVAS, records)).toBe(false);
-    expect(await renderComponent('Nothing', CANVAS, null)).toBe(false);
-    expect(existsSync(filePath('Nothing'))).toBe(false);
-  });
-
-  test('a name that is not a module name is refused before the store is asked', async () => {
-    const { records, calls } = fakeRecords();
-    await expect(renderComponent('../escape', CANVAS, records)).rejects.toThrow();
-    expect(calls).toEqual([]);
   });
 });

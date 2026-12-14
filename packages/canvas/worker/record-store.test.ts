@@ -140,8 +140,8 @@ describe.each(implementations)('RecordStore (%s)', (_name, make) => {
     });
   });
 
-  // Who wrote the live Record and at which rev, without its source: the question asked on
-  // every module a member's page loads and before every write over a Component.
+  // Who wrote the live Record and at which rev, without its source: the question asked before
+  // every write a guest makes over a Component.
   describe('the head of a Record', () => {
     const key = (w: string) => ({ workspaceId: w, canvasId: 'cv_1', name: 'Card' });
 
@@ -162,45 +162,6 @@ describe.each(implementations)('RecordStore (%s)', (_name, make) => {
       expect(await store.head({ ...key(w), canvasId: null })).toBeNull();
       await store.softDelete(key(w));
       expect(await store.head(key(w))).toBeNull();
-    });
-  });
-
-  // What approving a held Component is made of: the author changes only while the Record is
-  // still the version named, in one step, and the source that changes hands is that version's.
-  describe('putting the current source again under another author, at a named rev', () => {
-    const key = (w: string) => ({ workspaceId: w, canvasId: 'cv_1', name: 'Card' });
-
-    test('at the current rev: same source, next rev, the new author, and a version for it', async () => {
-      const store = make();
-      const w = ws();
-      await store.put({ ...key(w), kind: 'component', source: 'v1', updatedBy: 'guest:0123456789ab' });
-      const row = await store.reattribute(key(w), 1, 'u_1');
-      expect(row).toMatchObject({ rev: 2, source: 'v1', updatedBy: 'u_1' });
-      expect(await store.get(key(w))).toMatchObject({ rev: 2, source: 'v1', updatedBy: 'u_1', kind: 'component' });
-      expect((await store.listVersions(key(w))).map((v) => [v.version, v.source, v.createdBy])).toEqual([
-        [2, 'v1', 'u_1'],
-        [1, 'v1', 'guest:0123456789ab'],
-      ]);
-    });
-
-    test('at an earlier rev: nothing changes, so a write that landed first is not carried along', async () => {
-      const store = make();
-      const w = ws();
-      await store.put({ ...key(w), kind: 'component', source: 'v1', updatedBy: 'guest:0123456789ab' });
-      await store.put({ ...key(w), kind: 'component', source: 'v2', updatedBy: 'guest:0123456789ab' });
-      expect(await store.reattribute(key(w), 1, 'u_1')).toBeNull();
-      expect(await store.get(key(w))).toMatchObject({ rev: 2, source: 'v2', updatedBy: 'guest:0123456789ab' });
-      expect(await store.listVersions(key(w))).toHaveLength(2);
-    });
-
-    test('an absent or deleted Record: nothing', async () => {
-      const store = make();
-      const w = ws();
-      expect(await store.reattribute(key(w), 1, 'u_1')).toBeNull();
-      await store.put({ ...key(w), kind: 'component', source: 'v1', updatedBy: 'guest:0123456789ab' });
-      await store.softDelete(key(w));
-      expect(await store.reattribute(key(w), 1, 'u_1')).toBeNull();
-      expect(await store.get(key(w))).toBeNull();
     });
   });
 

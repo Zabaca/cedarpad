@@ -20,11 +20,12 @@ import { serviceToken, verifyServiceToken } from './service-token.ts';
 export const PLATFORM_RPC_PATH = '/api/platform-rpc';
 
 /**
- * Sent on every call by a container that marks what a guest writes and holds it back from its
- * own imports (`shared/guest-author.ts`). A container from before that sends nothing, and
- * until it is replaced the edge refuses it the writes a guest could be behind
- * (`worker/platform-rpc.ts`): a release replaces the edge first, and a held Component in a
- * container that does not know the word would still be imported there.
+ * Sent on every call by a container that marks what a guest writes (`shared/guest-author.ts`).
+ * A container from before that sends nothing, and until it is replaced the edge refuses it the
+ * writes a guest could be behind (`worker/platform-rpc.ts`): a release replaces the edge first,
+ * and a write that arrives unmarked could not be told from a member's. The name is the first
+ * thing the mark was for (holding a guest's Component back from members, removed by canvas
+ * ADR-0021); containers already running send it, so it is not renamed.
  */
 export const HOLDS_GUEST_WRITES_HEADER = 'x-holds-guest-writes';
 
@@ -109,7 +110,11 @@ export const ComponentCatalogEntry = z.object({
   description: z.string(),
   tier: ComponentTierLabel,
   /** Set when the current version was written by someone who is not a member
-   *  (`shared/guest-author.ts`): the Component is held until a member approves it. */
+   *  (`shared/guest-author.ts`). LEGACY, for containers released before canvas ADR-0021: they
+   *  keep such a Component out of their own imports (a command run in the bridge) and the edge
+   *  is replaced before them, so without this a guest's code would be imported unsandboxed
+   *  in the window between. Nothing since reads it. Delete the field, and its one line in
+   *  `worker/component-catalog.ts`, in the release after the one that ships ADR-0021. */
   heldBy: z.string().min(1).optional(),
 });
 export type ComponentCatalogEntry = z.infer<typeof ComponentCatalogEntry>;

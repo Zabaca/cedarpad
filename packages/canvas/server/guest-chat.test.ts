@@ -102,7 +102,7 @@ describe('a guest send is dispatched as a guest turn', () => {
     expect(args[GUEST_ARG]).toBe(true);
     expect(args.slice(8, 11)).toEqual([undefined, undefined, undefined]); // mcpTokens, opt-outs, viewer
     // The author is a guest's mark even when the edge stamped none: what the turn's agent
-    // writes is then held from members (shared/guest-author.ts), never a member's or nobody's.
+    // writes is then bounded as a guest's (shared/guest-author.ts), never a member's or nobody's.
     expect(args[11]).toBe(UNKNOWN_GUEST_AUTHOR);
   });
 

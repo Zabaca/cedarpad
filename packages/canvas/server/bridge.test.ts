@@ -14,7 +14,6 @@ import { readFileSync, rmSync } from 'node:fs';
 import { type CanvasImage, parseCanvasImages, runChat } from './agent.ts';
 import { chatHub, handleRequest, onSessionStart, setAuthoredStores, setCanvasRoomOpener, setChatTurnDispatcher } from './bridge.ts';
 import { createStore } from '../src/store.ts';
-import { agentCallHeaders } from '../shared/bridge-wire.ts';
 import { HUDDLE_AUTHOR } from '../shared/guest-author.ts';
 import type { RemoteCanvasStore } from '../src/remote-store.ts';
 
@@ -717,7 +716,7 @@ describe('writer routes attribute to the edge-stamped author', () => {
   });
 
   // Once a guest has been in its room the voice agent marks its calls (x-huddle-guest): that
-  // one marking is also who the write is by, so what it writes then is held from members
+  // one marking is also who the write is by, so what it writes then is bounded like a guest's
   // (shared/guest-author.ts). A members-only huddle is unmarked and unattributed, as before.
   test("a marked call by the voice agent is written as the huddle's, whatever author it sends", async () => {
     const marked = (author?: string) =>
@@ -731,17 +730,6 @@ describe('writer routes attribute to the edge-stamped author', () => {
     expect((await marked()).status).toBe(200);
     expect((await marked('u_member')).status).toBe(200);
     expect(authors).toEqual([HUDDLE_AUTHOR, HUDDLE_AUTHOR]);
-  });
-});
-
-// The text of a held version is answered to a member at the edge (worker/held-components.ts).
-// This door, where every agent's calls land, has no such route under any caller's headers.
-describe('reading a held version for the approval card', () => {
-  test('the bridge has no route that returns it', async () => {
-    for (const headers of [{}, { 'x-canvas-author': 'u_ada' }, agentCallHeaders('u_ada')]) {
-      const res = await handleRequest(new Request('http://localhost/api/components/Card/held-source?rev=1', { headers }));
-      expect(res.status).toBe(404);
-    }
   });
 });
 

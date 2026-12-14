@@ -274,7 +274,7 @@ describe('a tainted turn steered into writing a component or clearing the canvas
 });
 
 // A guest's own agent has no member who started its turn, so nobody can be asked. What it writes is
-// held from members (not asked about), so the canvas tools its list offers run: it can write and
+// bounded by the store (not asked about), so the canvas tools its list offers run: it can write and
 // edit its own components and delete or clear shapes on the link's canvas. Under ask-by-default
 // these were turned down at once with a message that read as a member's no; this pins that they run.
 describe('a guest’s own tainted turn', () => {

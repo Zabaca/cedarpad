@@ -253,7 +253,7 @@ describe('write_data asks only when it lands in the shared library', () => {
   });
 });
 
-// A guest's own agent has no member to ask, and what it writes is held from members, so the canvas
+// A guest's own agent has no member to ask, and what it writes is bounded by the store, so the canvas
 // tools its list still offers run; the ones GUEST_DENIED_TOOLS removes stay refused. Anything else
 // that would need a question (the web, an outside server) is refused, and says why truthfully.
 describe('a guest’s own turn', () => {

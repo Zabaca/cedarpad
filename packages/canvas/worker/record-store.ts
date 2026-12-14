@@ -56,19 +56,11 @@ export type RecordScope = { workspaceId: string; canvasId: string | null };
 export interface RecordStore {
   /** Create or overwrite a Record, bumping `rev` and appending a version. Undeletes. */
   put(input: RecordPut): Promise<RecordRow>;
-  /**
-   * Put a live Record's CURRENT source again under another author, only while it is still at
-   * `rev`. The check and the change are one step, so the text that changes hands is the text
-   * of that version: a write that landed first makes this a no-op (null), and one that lands
-   * after is a later version with its own author. Null too when the Record is absent or
-   * soft-deleted. What approving a held Component is made of (`component-store.ts`).
-   */
-  reattribute(key: RecordKey, rev: number, updatedBy: string): Promise<RecordRow | null>;
   /** The live Record, or null when it never existed or is soft-deleted. */
   get(key: RecordKey): Promise<RecordRow | null>;
   /** The live Record WITHOUT its source: what kind it is, its rev and who wrote that rev. For
-   *  a question about who wrote it, asked on every request for a Component's module, the
-   *  source (up to megabytes) is the one column that must not come along. */
+   *  a question about who wrote it, asked before a guest's write, the source (up to
+   *  megabytes) is the one column that must not come along. */
   head(key: RecordKey): Promise<RecordHead | null>;
   /** Every live Record in one tier of one workspace, by name. */
   list(scope: RecordScope): Promise<RecordRow[]>;
@@ -129,19 +121,6 @@ export const memRecordStore = (): RecordStore => {
         { workspaceId: input.workspaceId, canvasId: input.canvasId, name: input.name, version: rev, source: input.source, createdAt: now, createdBy: input.updatedBy },
       ]);
       return row;
-    },
-    reattribute: async (key, rev, updatedBy) => {
-      const id = keyOf(key);
-      const row = rows.get(id);
-      if (!row || row.deletedAt !== null || row.rev !== rev) return null;
-      const now = new Date();
-      const next: RecordRow = { ...row, rev: rev + 1, updatedAt: now, updatedBy };
-      rows.set(id, next);
-      versions.set(id, [
-        ...(versions.get(id) ?? []),
-        { workspaceId: key.workspaceId, canvasId: key.canvasId, name: key.name, version: next.rev, source: next.source, createdAt: now, createdBy: updatedBy },
-      ]);
-      return next;
     },
     get: async (key) => {
       const row = rows.get(keyOf(key));
@@ -241,22 +220,6 @@ export const d1RecordStore = (db: Database): RecordStore => {
       await db
         .insert(componentRecordVersions)
         .values({ ...key, version: rev, source, createdAt: updatedAt, createdBy: updatedBy });
-      return row;
-    },
-
-    reattribute: async (key, rev, updatedBy) => {
-      const updatedAt = new Date();
-      // ONE conditional statement: the row changes author only if it is still the version
-      // named, and the source that comes back is the source that statement left in place.
-      const [row] = await db
-        .update(componentRecords)
-        .set({ rev: rev + 1, updatedAt, updatedBy })
-        .where(and(keyWhere(key), eq(componentRecords.rev, rev), isNull(componentRecords.deletedAt)))
-        .returning();
-      if (!row) return null;
-      await db
-        .insert(componentRecordVersions)
-        .values({ ...key, version: row.rev, source: row.source, createdAt: updatedAt, createdBy: updatedBy });
       return row;
     },
 

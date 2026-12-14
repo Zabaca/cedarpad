@@ -3,8 +3,8 @@
 Status: accepted (2026-12-14). Part B of the isolation that canvas ADR-0015's amendment names as the
 intended end state ("what a guest writes is held for members"); part A is canvas ADR-0019 (the card
 renders in a sandboxed frame) and part C is canvas ADR-0018 (a tainted turn asks before it reaches
-outward). The hold and the approval stay until a later part removes them. This ADR changes what an
-approved or member-written Component's commands can reach, and it is built to the target "every
+outward). The hold and the approval stayed until ADR-0021 removed them (part D). This ADR changes what a
+Component's commands can reach, and it is built to the target "every
 guest is hostile", not to the stage the product is at. ADR numbers here are this package's own
 (`packages/canvas/docs/adr/`), except "root ADR-0028", which is `docs/adr/0028` at the repository
 root.
@@ -152,10 +152,11 @@ no way out, inside a process the bridge starts for the call and stops.
   passes it in as the module the commands belong to; if the instance has become a different component
   at any point after that, whether during the load or during the run, the result is not written onto
   it and the call says so. A reducer that answers at once never meets this.
-- **The hold stays.** `loadCommands` still refuses before it bundles anything while the canvas's own
-  library holds a Component no member approved (canvas ADR-0015, `describeOutsideAuthor`). The sandbox
-  makes an approved Component safe to run; it is not what decides a guest's code runs for a member at
-  all, until the hold is removed.
+- **The hold stayed until part D, and is gone (canvas ADR-0021).** `loadCommands` used to refuse before
+  it bundled anything while the canvas's own library held a Component no member approved. The sandbox
+  is what makes a guest's Component safe to run, so a guest's commands now run in it like any other's.
+  The edge still sends `heldBy` in the catalog until the release after ADR-0021's, for containers that
+  do the in-bridge `import()` and refuse by it (see that ADR's release window).
 
 ## What breaks, and what an author changes
 

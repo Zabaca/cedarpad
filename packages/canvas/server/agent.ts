@@ -27,7 +27,7 @@ import {
   setComponentDataOp,
   updateShapesOp,
 } from '../src/canvas-ops.ts';
-import { componentHistory, componentRecordsFor, editComponent, heldAuthorOf, heldReadRefusal, isShared, isSharedDataFile, listComponents, readComponent, restoreComponent, writeComponent, writeDataFile } from './components.ts';
+import { componentHistory, componentRecordsFor, editComponent, isShared, isSharedDataFile, listComponents, readComponent, restoreComponent, writeComponent, writeDataFile } from './components.ts';
 import { adoptFromShared, promoteToShared } from './component-share-ops.ts';
 import { callComponent } from './component-commands.ts';
 import { UNKNOWN_GUEST_AUTHOR, isGuestAuthor } from '../shared/guest-author.ts';
@@ -310,13 +310,11 @@ export function createCanvasMcpServer(store: CanvasStore, captureView?: CaptureV
 // Exported for the test that calls a refused handler directly.
 export function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureView, originChatId?: string, canvasId: string = 'default', bumpShared?: BumpShared, sendToChat?: SendToChat, fetchAsset?: FetchAsset, selectPage?: SelectPage, author: string | null = null, guest = false) {
   // A guest's turn never writes as a member or as nobody: with no mark handed in, its Records
-  // still carry a guest's, so a Component it writes is held from members either way.
+  // still carry a guest's, so the store holds what it writes to a guest's rules (it does not
+  // write over what a member wrote, canvas ADR-0021) either way.
   const writer = guest && !isGuestAuthor(author) ? UNKNOWN_GUEST_AUTHOR : author;
   const records = componentRecordsFor(writer);
   const skills = skillRecordsFor(writer);
-  // What a guest's agent says after it authors code, so the guest is not left wondering why a
-  // member does not see what they see.
-  const heldNote = guest ? ' Members of this workspace see a placeholder in its place until one of them approves it on the canvas.' : '';
   // A shared module is the workspace's one source, imported by canvases a guest was never
   // invited to: the same rule, and the same check, as the bridge's PUT /api/components/:module.
   const sharedRefusedToGuest = async (module: string) =>
@@ -424,13 +422,8 @@ export function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureVi
         { module: z.string().describe('Component name, e.g. "MarkdownCard" (no extension).') },
         async ({ module }) => {
           try {
-            // A guest's turn reads what the guest's side wrote. No other turn is shown the
-            // source of a held Component: what an agent has read it can write again, under
-            // this name (the store refuses that) or under a new one (nothing could).
-            const heldBy = guest ? null : await heldAuthorOf(module, canvasId);
-            if (heldBy) return result({ text: `Error: ${heldReadRefusal(module, heldBy)}`, isError: true });
             // Source a guest wrote reaches the agent too (their own conversation's, or a module of
-            // a canvas they can edit): it is canvas text like a shape's.
+            // a canvas they can edit): it is canvas text like a shape's, wrapped as such.
             return result({ text: wrapCanvasContent(await readComponent(module, canvasId)) });
           } catch (e) {
             return result({ text: `Error: ${(e as Error).message}`, isError: true });
@@ -462,7 +455,7 @@ export function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureVi
             if (refused) return refused;
             const rev = await restoreComponent(module, version, canvasId, records);
             reloadAfterAuthor(module);
-            return result({ text: `${formatComponentRestore(module, version, rev)}${heldNote}` });
+            return result({ text: formatComponentRestore(module, version, rev) });
           } catch (e) {
             return result({ text: `Error: ${(e as Error).message}`, isError: true });
           }
@@ -484,7 +477,7 @@ export function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureVi
             if (refused) return refused;
             await writeComponent(module, source, canvasId, records);
             const reloaded = await reloadAfterAuthor(module);
-            return result({ text: `Wrote ${module}.tsx${reloaded ? ` (reloaded ${reloaded} placed instance(s)/canvas(es))` : ''}.${heldNote}` });
+            return result({ text: `Wrote ${module}.tsx${reloaded ? ` (reloaded ${reloaded} placed instance(s)/canvas(es))` : ''}.` });
           } catch (e) {
             return result({ text: `Error: ${(e as Error).message}`, isError: true });
           }
@@ -505,7 +498,7 @@ export function createCanvasToolDefs(store: CanvasStore, captureView?: CaptureVi
             if (refused) return refused;
             await editComponent(module, old_string, new_string, canvasId, replace_all, records);
             const reloaded = await reloadAfterAuthor(module);
-            return result({ text: `Edited ${module}.tsx${reloaded ? ` (reloaded ${reloaded} placed instance(s)/canvas(es))` : ''}.${heldNote}` });
+            return result({ text: `Edited ${module}.tsx${reloaded ? ` (reloaded ${reloaded} placed instance(s)/canvas(es))` : ''}.` });
           } catch (e) {
             return result({ text: `Error: ${(e as Error).message}`, isError: true });
           }

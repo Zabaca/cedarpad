@@ -3,12 +3,10 @@
 // cookie is SameSite=Lax, which already keeps it off another site's POST; these routes do not rest
 // on that alone, and ask the request to say it is same-origin and to carry a JSON body, the two
 // things a form or a script on another site cannot both do with a member's cookie.
-//
-// `worker/held-components.ts` uses the same two checks for the approve route.
 
 /** The request says it is same-origin: an `Origin` that is this site, a `Sec-Fetch-Site` of
  *  `same-origin`, and at least one of the two present. */
-export function fromThisSite(request: Request): boolean {
+function fromThisSite(request: Request): boolean {
   const origin = request.headers.get('origin');
   const site = request.headers.get('sec-fetch-site');
   if (origin === null && site === null) return false;
