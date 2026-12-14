@@ -113,13 +113,15 @@ describe('a chat with a conversation and no recorded canvas', () => {
       return { getState: inner.getState, upsert: inner.upsert, remove: inner.remove, clear: inner.clear, flush: async () => {} } as RemoteCanvasStore;
     });
   const transcript = (chatId: string, canvas?: string) => as(`/api/chat/${chatId}/transcript`, { headers: canvas ? { 'x-canvas-id': canvas } : {} });
+  // Answered, not refused: an interrupt reads no session file, which a transcript read of a chat with a session does.
+  const interrupt = (chatId: string, canvas?: string) => post(`/api/chat/${chatId}/interrupt`, {}, canvas ? { 'x-canvas-id': canvas } : {});
 
   test('reached from the canvas that holds its card, it binds there and is answered', async () => {
     const c = id('chat_old1');
     rooms({ cv_mine: [card(c)] });
     onSessionStart(c, 'sess_old1');
     expect(chatHub.canvasOf(c)).toBeUndefined();
-    expect((await transcript(c, 'cv_mine')).status).toBe(200);
+    expect((await interrupt(c, 'cv_mine')).status).toBe(200);
     expect(chatHub.canvasOf(c)).toBe('cv_mine');
   });
 
@@ -127,7 +129,7 @@ describe('a chat with a conversation and no recorded canvas', () => {
     const c = id('chat_old2');
     rooms({ cv_mine: [card('shape:other', c)] });
     onSessionStart(c, 'sess_old2');
-    expect((await transcript(c, 'cv_mine')).status).toBe(200);
+    expect((await interrupt(c, 'cv_mine')).status).toBe(200);
   });
 
   test('reached from another canvas, it is refused and stays unbound', async () => {
