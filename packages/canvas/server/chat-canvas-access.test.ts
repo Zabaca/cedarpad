@@ -308,6 +308,74 @@ describe('a chat with a conversation and no recorded canvas', () => {
   });
 });
 
+// A chat's canvas is fixed once it has one. A member who may open two canvases cannot move a chat
+// (someone else's, say) onto the one of their choosing by sending into it from there.
+describe('a bound chat stays on its canvas', () => {
+  const BOTH = JSON.stringify(['default', 'cv_mine', 'cv_other']);
+  const send = (chatId: string, canvas: string, headers: Record<string, string> = {}) =>
+    as(`/api/chat/${chatId}/send`, { method: 'POST', body: JSON.stringify({ message: 'hi' }), headers: { 'x-canvas-id': canvas, ...headers } }, BOTH);
+  const card = (chatId: string): CanvasShape => ({ id: chatId, type: 'chat', x: 0, y: 0, w: 380, h: 460, title: 'chat' }) as CanvasShape;
+
+  test('a send naming another canvas the member can open is refused, and nothing is rebound or dispatched', async () => {
+    const c = id('chat_fixed1');
+    expect((await send(c, 'cv_mine')).status).toBe(202); // an unbound chat binds on its first send
+    expect(chatHub.canvasOf(c)).toBe('cv_mine');
+    dispatched = [];
+    const moved = await send(c, 'cv_other');
+    expect(moved.status).toBe(403);
+    expect(await moved.json()).toEqual({ error: 'chat_canvas_mismatch', chatId: c });
+    expect(chatHub.canvasOf(c)).toBe('cv_mine');
+    expect(dispatched).toEqual([]);
+    chatHub.resetForTests(); // the live binding is gone; what was kept with the chat answers
+    expect(chatHub.canvasOf(c)).toBe('cv_mine');
+  });
+
+  test('the chat\'s own canvas still gets its send', async () => {
+    const c = id('chat_fixed2');
+    expect((await send(c, 'cv_mine')).status).toBe(202);
+    dispatched = [];
+    expect((await send(c, 'cv_other')).status).toBe(403);
+    expect((await send(c, 'cv_mine')).status).toBe(202);
+    expect(dispatched).toEqual([c]);
+    expect(chatHub.canvasOf(c)).toBe('cv_mine');
+  });
+
+  test('an unbound chat still binds on its first send, to the canvas that send names', async () => {
+    const c = id('chat_fixed3');
+    expect(chatHub.canvasOf(c)).toBeUndefined();
+    expect((await send(c, 'cv_other')).status).toBe(202);
+    expect(chatHub.canvasOf(c)).toBe('cv_other');
+    expect(dispatched).toEqual([c]);
+  });
+
+  test('a chat bound from before chats kept their canvas (settled by its card) is fixed the same way', async () => {
+    const c = id('chat_fixed4');
+    setCanvasRoomOpener(async (canvasId) => {
+      const inner = createStore(canvasId === 'cv_mine' ? [card(c)] : []);
+      return { getState: inner.getState, upsert: inner.upsert, remove: inner.remove, clear: inner.clear, flush: async () => {} } as RemoteCanvasStore;
+    });
+    onSessionStart(c, 'sess_fixed4');
+    expect((await send(c, 'cv_other')).status).toBe(404); // not its home, so it never binds there
+    expect(chatHub.canvasOf(c)).toBeUndefined();
+    expect((await send(c, 'cv_mine')).status).toBe(202);
+    expect(chatHub.canvasOf(c)).toBe('cv_mine');
+    dispatched = [];
+    expect((await send(c, 'cv_other')).status).toBe(403);
+    expect(chatHub.canvasOf(c)).toBe('cv_mine');
+    expect(dispatched).toEqual([]);
+  });
+
+  test('a guest send naming a canvas other than the chat\'s is refused before the chat is marked a guest\'s', async () => {
+    const c = id('chat_fixed5');
+    expect((await send(c, 'cv_mine')).status).toBe(202);
+    dispatched = [];
+    expect((await send(c, 'cv_other', { 'x-guest-canvas': 'cv_other' })).status).toBe(403);
+    expect(chatHub.isGuestChat(c)).toBe(false);
+    expect(chatHub.canvasOf(c)).toBe('cv_mine');
+    expect(dispatched).toEqual([]);
+  });
+});
+
 describe('a fork', () => {
   test('lands on its parent canvas, so the rule holds for it after a recycle', async () => {
     const [parent, child] = [id('chat_parent'), id('chat_child')];

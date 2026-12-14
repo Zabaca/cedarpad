@@ -1129,6 +1129,12 @@ export async function handleRequest(req: Request): Promise<Response> {
       // view-only — a guest may address only the link's canvas, and only chats they started
       // themselves (an established chat that isn't guest-owned is somebody else's thread).
       const guestCanvas = req.headers.get(GUEST_CANVAS_HEADER) ?? undefined;
+      // A chat's canvas is fixed once it has one: a send naming another is refused, before
+      // anything (the guest mark, the canvas binding) is touched. `chatRefused` has settled the
+      // home of a chat that kept none (`chat-home.ts`) and bound it, so what is left unbound is a
+      // chat with no conversation yet, which binds on this send. The answer does not name the home.
+      const home = chatHub.canvasOf(chatId);
+      if (requestCanvasId && home !== undefined && home !== requestCanvasId) return json({ error: 'chat_canvas_mismatch', chatId }, 403);
       if (guestCanvas) {
         if (requestCanvasId !== guestCanvas) return json({ error: 'guest_canvas_mismatch', chatId }, 403);
         if (chatMeta.get(chatId).sessionId && !chatHub.isGuestChat(chatId)) {
