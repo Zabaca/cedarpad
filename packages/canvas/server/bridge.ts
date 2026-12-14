@@ -26,6 +26,7 @@ import {
   CANVAS_AUTHOR_HEADER,
   CANVAS_ID_HEADER,
   CANVAS_ALLOWED_HEADER,
+  CANVAS_HIDDEN_HEADER,
   CANVAS_VIEWER_HEADER,
   CreateShapesBody,
   DeleteShapesBody,
@@ -307,15 +308,41 @@ function allowedCanvasesOf(req: Request): ReadonlySet<string> | null {
   return new Set();
 }
 
+/** The canvases the edge says this member may not open (`CANVAS_HIDDEN_HEADER`); null when the
+ *  request carries none or it does not parse. */
+function hiddenCanvasesOf(req: Request): string[] | null {
+  const raw = req.headers.get(CANVAS_HIDDEN_HEADER);
+  if (raw === null) return null;
+  try {
+    const ids: unknown = JSON.parse(raw);
+    if (Array.isArray(ids) && ids.every((id) => typeof id === 'string')) return ids as string[];
+  } catch {
+    /* falls through to null */
+  }
+  return null;
+}
+
 /** Does this canvas's room hold a card for this chat (the card's shape id, or an attached card's
- *  `chatId`)? A room that cannot be read holds nothing. */
-async function canvasHoldsChat(canvasId: string, chatId: string): Promise<boolean> {
+ *  `chatId`)? A room that cannot be read answers `whenUnreadable`. */
+async function canvasHoldsChat(canvasId: string, chatId: string, whenUnreadable: boolean): Promise<boolean> {
   try {
     const { shapes } = (await openCanvasRoom(canvasId)).getState();
     return shapes.some((s) => s.type === 'chat' && (s.id === chatId || s.chatId === chatId));
   } catch {
-    return false;
+    return whenUnreadable;
   }
+}
+
+/** May a chat that kept no canvas bind to `canvasId` for this caller? Its room holds the chat's
+ *  card, and no canvas the caller may not open does: a card is only a claim (anyone who knows a
+ *  chat's id can put one on their own canvas), so the claim stands only when nobody out of the
+ *  caller's sight has the real one. A hidden room that cannot be read counts as holding it. */
+async function mayBindTo(req: Request, canvasId: string, chatId: string): Promise<boolean> {
+  const hidden = hiddenCanvasesOf(req);
+  if (!hidden) return false;
+  if (!(await canvasHoldsChat(canvasId, chatId, false))) return false;
+  const heldHidden = await Promise.all(hidden.map((id) => canvasHoldsChat(id, chatId, true)));
+  return !heldHidden.some(Boolean);
 }
 
 /** Keep the canvas a chat is on with the chat, so the binding survives a recycle. */
@@ -329,8 +356,8 @@ function rememberCanvas(chatId: string, canvasId: string): void {
 
 /** Is this chat on a canvas the caller may not open? A chat with a conversation but no recorded
  *  canvas (one from before chats kept theirs) is not the default canvas's: it binds to the canvas
- *  the request names only when that canvas allows the caller and holds the chat's card, and is
- *  refused otherwise. A chat with no conversation yet has nothing to read and binds on its send.
+ *  the request names only when that canvas allows the caller and holds the chat's card and no
+ *  canvas hidden from the caller does (see `mayBindTo`), and is refused otherwise. A chat with no conversation yet has nothing to read and binds on its send.
  *  The answer to the caller is the same 404 an unknown chat gets. */
 async function chatRefused(req: Request, ...chatIds: string[]): Promise<Response | null> {
   const allowed = allowedCanvasesOf(req);
@@ -341,7 +368,7 @@ async function chatRefused(req: Request, ...chatIds: string[]): Promise<Response
       if (!allowed.has(canvas)) return json({ error: 'not found' }, 404);
     } else if (chatMeta.get(id).sessionId) {
       const named = req.headers.get(CANVAS_ID_HEADER) ?? new URL(req.url).searchParams.get('canvas');
-      if (!named || !allowed.has(named) || !(await canvasHoldsChat(named, id))) return json({ error: 'not found' }, 404);
+      if (!named || !allowed.has(named) || !(await mayBindTo(req, named, id))) return json({ error: 'not found' }, 404);
       rememberCanvas(id, named);
     }
   }

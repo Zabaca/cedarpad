@@ -26,6 +26,7 @@ let servedGuestCanvasHeaders: Array<string | null> = [];
 let servedViewerHeaders: Array<string | null> = [];
 let servedAuthorHeaders: Array<string | null> = [];
 let servedAllowedHeaders: Array<string | null> = [];
+let servedHiddenHeaders: Array<string | null> = [];
 let servedPassive: boolean[] = [];
 let servedContainer: SandboxCoords[] = [];
 let assets: string[] = [];
@@ -42,6 +43,7 @@ mock.module('./sandbox-runtime.ts', () => ({
     servedViewerHeaders.push(req.headers.get('x-canvas-viewer'));
     servedAuthorHeaders.push(req.headers.get('x-canvas-author'));
     servedAllowedHeaders.push(req.headers.get('x-canvas-allowed'));
+    servedHiddenHeaders.push(req.headers.get('x-canvas-hidden'));
     return new Response('pad-html');
   },
   serveCanvasContainer: (_req: Request, _env: unknown, coords: SandboxCoords) => {
@@ -1025,16 +1027,21 @@ describe('the container proxy serves only a canvas the session may read', () => 
       { id: 'cv_own', workspaceId: 'ws_mine', visibility: 'private', createdBy: 'u_1' },
     ];
     servedAllowedHeaders = [];
-    await asMember('/api/chat/chat_1/transcript', { headers: { 'x-canvas-allowed': JSON.stringify(['cv_hidden']) } });
+    servedHiddenHeaders = [];
+    await asMember('/api/chat/chat_1/transcript', { headers: { 'x-canvas-allowed': JSON.stringify(['cv_hidden']), 'x-canvas-hidden': JSON.stringify(['cv_own']) } });
     queryRows = [];
     expect(servedAllowedHeaders).toHaveLength(1);
     expect(JSON.parse(servedAllowedHeaders[0] as string)).toEqual(['default', 'cv_shared', 'cv_own']);
+    // The ones private to someone else go to the container, over whatever the client sent.
+    expect(servedHiddenHeaders.map((h) => JSON.parse(h as string))).toEqual([['cv_hidden']]);
   });
 
   test('a request that is not a chat request carries no list, and a client-sent one is dropped', async () => {
     servedAllowedHeaders = [];
-    await asMember('/api/canvas', { headers: { 'x-canvas-allowed': JSON.stringify(['cv_hidden']) } });
+    servedHiddenHeaders = [];
+    await asMember('/api/canvas', { headers: { 'x-canvas-allowed': JSON.stringify(['cv_hidden']), 'x-canvas-hidden': '[]' } });
     expect(servedAllowedHeaders).toEqual([null]);
+    expect(servedHiddenHeaders).toEqual([null]);
   });
 
 });

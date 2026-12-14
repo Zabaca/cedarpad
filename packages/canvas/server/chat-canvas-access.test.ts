@@ -13,7 +13,7 @@ const as = (path: string, init: RequestInit = {}, allowed: string | null = ALLOW
   handleRequest(
     new Request(`http://localhost${path}`, {
       ...init,
-      headers: { 'content-type': 'application/json', ...(allowed === null ? {} : { 'x-canvas-allowed': allowed }), ...(init.headers as Record<string, string>) },
+      headers: { 'content-type': 'application/json', ...(allowed === null ? {} : { 'x-canvas-allowed': allowed, 'x-canvas-hidden': '[]' }), ...(init.headers as Record<string, string>) },
     }),
   );
 const post = (path: string, body: unknown = {}, headers: Record<string, string> = {}) =>
@@ -171,6 +171,48 @@ describe('a chat with a conversation and no recorded canvas', () => {
     expect((await post(`/api/chat/${c}/config`, { model: 'x' }, { 'x-canvas-id': 'default' })).status).toBe(404);
     expect((await post(`/api/chat/${c}/interrupt`, {}, { 'x-canvas-id': 'default' })).status).toBe(404);
     expect((await post(`/api/chat/${c}/interrupt`, {}, { 'x-canvas-id': 'cv_mine' })).status).toBe(200);
+  });
+
+  // Anyone who knows a chat's id can put a card for it on a canvas of their own, so a card on a canvas
+  // the caller may open is only a claim: it binds when no canvas hidden from the caller holds one.
+  const asAttacker = (chatId: string, hidden: string) =>
+    as(`/api/chat/${chatId}/transcript`, { headers: { 'x-canvas-id': 'cv_mine', 'x-canvas-hidden': hidden } });
+
+  test('a forged card on the caller\'s own canvas loses to the real card on a private canvas', async () => {
+    const c = id('chat_old9');
+    rooms({ cv_mine: [card(c)], cv_private: [card(c)] });
+    onSessionStart(c, 'sess_old9');
+    expect((await asAttacker(c, JSON.stringify(['cv_private']))).status).toBe(404);
+    expect(chatHub.canvasOf(c)).toBeUndefined();
+    expect((await post(`/api/chat/${c}/send`, { message: 'hi' }, { 'x-canvas-id': 'cv_mine', 'x-canvas-hidden': JSON.stringify(['cv_private']) })).status).toBe(404);
+    expect(dispatched).toEqual([]);
+  });
+
+  test('the same card binds when only canvases the caller may open hold it', async () => {
+    const c = id('chat_old10');
+    rooms({ cv_mine: [card(c)], cv_private: [card(id('someone_elses_chat'))] });
+    onSessionStart(c, 'sess_old10');
+    expect((await post(`/api/chat/${c}/interrupt`, {}, { 'x-canvas-id': 'cv_mine', 'x-canvas-hidden': JSON.stringify(['cv_private']) })).status).toBe(200);
+    expect(chatHub.canvasOf(c)).toBe('cv_mine');
+  });
+
+  test('a hidden room that cannot be read refuses', async () => {
+    const c = id('chat_old11');
+    setCanvasRoomOpener(async (canvasId) => {
+      if (canvasId === 'cv_private') throw new Error('down');
+      return { getState: createStore([card(c)]).getState, upsert: () => 0, remove: () => 0, clear: () => 0, flush: async () => {} } as RemoteCanvasStore;
+    });
+    onSessionStart(c, 'sess_old11');
+    expect((await asAttacker(c, JSON.stringify(['cv_private']))).status).toBe(404);
+    expect(chatHub.canvasOf(c)).toBeUndefined();
+  });
+
+  test('a request that carries no hidden list binds nothing', async () => {
+    const c = id('chat_old12');
+    rooms({ cv_mine: [card(c)] });
+    onSessionStart(c, 'sess_old12');
+    const res = await as(`/api/chat/${c}/transcript`, { headers: { 'x-canvas-id': 'cv_mine', 'x-canvas-hidden': 'not json' } });
+    expect(res.status).toBe(404);
   });
 
   test('a room that cannot be read refuses', async () => {

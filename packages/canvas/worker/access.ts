@@ -40,6 +40,17 @@ export async function listVisibleCanvases(db: Database, workspaceId: string, use
   return rows.filter((c) => !canvasHiddenFrom(c, userId));
 }
 
+/** The workspace's canvases split by what the user may read: the ones they may open, and the ones
+ *  private to someone else (which the user must never be told of, only the container is). */
+export async function canvasAccessOf(
+  db: Database,
+  workspaceId: string,
+  userId: string,
+): Promise<{ visible: CanvasRow[]; hidden: CanvasRow[] }> {
+  const rows = await canvasRegistry.list(db, workspaceId);
+  return { visible: rows.filter((c) => !canvasHiddenFrom(c, userId)), hidden: rows.filter((c) => canvasHiddenFrom(c, userId)) };
+}
+
 /** The workspace a canvas lives in, if the caller may reach it — the share-links / huddle
  *  shape: the canvas is addressed WITHOUT its workspace, so the workspace is derived from
  *  the row (and hardcoded for the legacy row-less `default` canvas). `private` governs
