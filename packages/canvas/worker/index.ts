@@ -3,7 +3,7 @@ import { get as getCanvas } from '../web-poc/lib/db/queries/canvases.ts';
 import type { Bindings } from '../web-poc/worker/context.ts';
 import { createDbForWorker } from '../web-poc/worker/runtime.ts';
 import { authenticate, decideGate, handleAuth, sendSignInLink } from './auth-gate.ts';
-import { resolveCanvas } from './access.ts';
+import { listVisibleCanvases, resolveCanvas } from './access.ts';
 import { handleInvitationsApi, handleInviteAccept } from './invitations.ts';
 import { handleAdminApi } from './admin.ts';
 import { handleComponentsApi } from './components-api.ts';
@@ -50,6 +50,7 @@ import {
 import {
   BRIDGE_ROUTES,
   CANVAS_AUTHOR_HEADER,
+  CANVAS_ALLOWED_HEADER,
   CANVAS_ID_HEADER,
   CANVAS_VIEWER_HEADER,
   GUEST_CANVAS_HEADER,
@@ -368,6 +369,7 @@ export default {
             // DELETED rather than left alone — this path returns before the strip block below,
             // and a guest must not be able to name a member as the target of a page switch.
             guestProxied.headers.delete(CANVAS_VIEWER_HEADER);
+            guestProxied.headers.delete(CANVAS_ALLOWED_HEADER);
             // Nor a member as author: a guest's writes carry the LINK's mark, written here over
             // anything the client sent, never a forged member's. The mark is what holds a
             // Component a guest wrote back from a member's browser (worker/held-components.ts).
@@ -651,6 +653,20 @@ export default {
     if (!workspaceId) return new Response('workspace not found', { status: 404 });
     const coords = coordsForWorkspace(workspaceId);
 
+    // The canvas the request names (`x-canvas-id`, else `?canvas=`: the bridge's own selection)
+    // has to be one this session may read. Membership of the workspace is not enough: the
+    // container is identity-blind, so a canvas it is asked for is answered whoever asks. The
+    // pad routes above ask the same question through `ownedCanvas`; the answer is the same 404
+    // for an unregistered id, another workspace's canvas and someone's private canvas.
+    const namedCanvas = request.headers.get(CANVAS_ID_HEADER) ?? url.searchParams.get('canvas');
+    if (
+      namedCanvas &&
+      namedCanvas !== DEFAULT_CANVAS_ID &&
+      !(await resolveCanvas(createDbForWorker(env as unknown as Bindings), workspaceId, namedCanvas, user.id))
+    ) {
+      return new Response('canvas not found', { status: 404 });
+    }
+
     // The component LIBRARY LISTING (ADR-0022, #363) — edge-served like the marts above, and
     // for the same reason: reading it must never wake (or bill) a container. Own and shared
     // are Records the edge owns; the platform tier comes from the manifest bundled with this
@@ -718,11 +734,14 @@ export default {
     // The edge-owned headers below are answers the edge alone writes, so a client-sent copy of
     // any of them must never survive into the container — on ANY request, not only a send.
     // Cloning is skipped entirely when the client sent none (the overwhelmingly common case).
-    const forged = [CANVAS_VIEWER_HEADER, CANVAS_AUTHOR_HEADER];
+    const forged = [CANVAS_VIEWER_HEADER, CANVAS_AUTHOR_HEADER, CANVAS_ALLOWED_HEADER];
+    // Chats follow canvas access: the container is told which canvases this session may open, and
+    // holds a chat on any other back from it (server/bridge.ts `chatRefused`, chat-hub's stream).
+    const isChatRequest = url.pathname.startsWith('/api/chat/');
     // A write's author (CANVAS_AUTHOR_HEADER): attribution for the Record it may land.
     const isWrite = request.method !== 'GET' && request.method !== 'HEAD';
     let proxied = request;
-    if (isChatSend || isCanvasStream || isWrite || forged.some((h) => request.headers.has(h))) {
+    if (isChatSend || isCanvasStream || isChatRequest || isWrite || forged.some((h) => request.headers.has(h))) {
       proxied = new Request(request);
       for (const h of forged) proxied.headers.delete(h);
     }
@@ -732,6 +751,10 @@ export default {
     // AFTER the strip above, so the client's own copy is always the one that loses.
     if (isChatSend || isCanvasStream) proxied.headers.set(CANVAS_VIEWER_HEADER, user.id);
     if (isWrite) proxied.headers.set(CANVAS_AUTHOR_HEADER, user.id);
+    if (isChatRequest) {
+      const visible = await listVisibleCanvases(createDbForWorker(env as unknown as Bindings), workspaceId, user.id);
+      proxied.headers.set(CANVAS_ALLOWED_HEADER, JSON.stringify([DEFAULT_CANVAS_ID, ...visible.map((c) => c.id)]));
+    }
     if (isChatSend) {
       proxied = await withMcpTokensHeader(proxied, env, workspaceId);
     }

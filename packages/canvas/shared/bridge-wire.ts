@@ -21,6 +21,14 @@ import { z } from 'zod';
 
 /** Which canvas a request addresses; absent → `?canvas=` → the default canvas. */
 export const CANVAS_ID_HEADER = 'x-canvas-id';
+/**
+ * The canvases a member may open in the workspace a chat request is proxied to, a JSON array of
+ * canvas ids, stamped by the edge from the session on every `/api/chat/*` request (a client's
+ * copy is stripped first). The bridge is identity-blind, so this is how chats follow canvas
+ * access: a chat bound to a canvas outside the list is not streamed, read, sent into, forked or
+ * stopped. Absent means the request did not come through the edge (dev, tests): no restriction.
+ */
+export const CANVAS_ALLOWED_HEADER = 'x-canvas-allowed';
 /** Stamped by the edge on a guest-session proxy: confines the chat SSE fan-out to this canvas. */
 export const GUEST_CANVAS_HEADER = 'x-guest-canvas';
 /** The guest's capabilities (#320), JSON per `shared/guest-capabilities.ts`, stamped by the

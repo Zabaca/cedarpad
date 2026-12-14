@@ -25,6 +25,7 @@ import {
   BRIDGE_ROUTES,
   CANVAS_AUTHOR_HEADER,
   CANVAS_ID_HEADER,
+  CANVAS_ALLOWED_HEADER,
   CANVAS_VIEWER_HEADER,
   CreateShapesBody,
   DeleteShapesBody,
@@ -290,7 +291,33 @@ function canvasStream(channel: ScreenshotChannel, viewer: string | null): Respon
  * chat→canvas binding + guest-chat ownership the #220 confinement guards consult, and the
  * turn abort plane. Exported so tests drive the seam through the hub instead of scrubbing
  * module singletons — the canvas plane's `canvasSessions`, for the chat side. */
-export const chatHub = createChatHub();
+export const chatHub = createChatHub({ persistedCanvas: (chatId) => chatMeta.get(chatId).canvas });
+
+/** The canvases the edge says this member may open (`CANVAS_ALLOWED_HEADER`); null when the
+ *  request carries none. A header that does not parse allows nothing. */
+function allowedCanvasesOf(req: Request): ReadonlySet<string> | null {
+  const raw = req.headers.get(CANVAS_ALLOWED_HEADER);
+  if (raw === null) return null;
+  try {
+    const ids: unknown = JSON.parse(raw);
+    if (Array.isArray(ids) && ids.every((id) => typeof id === 'string')) return new Set(ids as string[]);
+  } catch {
+    /* falls through to the empty set */
+  }
+  return new Set();
+}
+
+/** Is this chat on a canvas the caller may not open? A chat with no recorded canvas belongs to
+ *  the workspace's default store. The answer to the caller is the same 404 an unknown chat gets. */
+function chatRefused(req: Request, ...chatIds: string[]): Response | null {
+  const allowed = allowedCanvasesOf(req);
+  if (!allowed) return null;
+  const refused = chatIds.some((id) => {
+    const canvas = chatHub.canvasOf(id);
+    return canvas !== undefined && !allowed.has(canvas);
+  });
+  return refused ? json({ error: 'not found' }, 404) : null;
+}
 
 // --- idle liveness: why the CF container can sleep ---
 // A browser holds SSE streams open; the sandbox's per-forward inflight hold keeps the
@@ -345,13 +372,13 @@ export const broadcastChatEvent = broadcastChat;
 
 /** Subscribe to ALL chats' events (SSE), one stream per client. Subscribe BEFORE sending.
  * A guest subscription (#220) registers with its canvas so broadcastChat filters frames. */
-function chatStream(guestCanvas?: string): Response {
+function chatStream(guestCanvas?: string, allowedCanvases?: ReadonlySet<string>): Response {
   let self: ReadableStreamDefaultController;
   let ping: ReturnType<typeof setInterval>;
   const stream = new ReadableStream({
     start(controller) {
       self = controller;
-      chatHub.subscribe(controller, guestCanvas);
+      chatHub.subscribe(controller, guestCanvas, allowedCanvases);
       markAlive();
       ensureReaper();
       controller.enqueue(sseComment('subscribed')); // comment frame: opens + flushes the stream
@@ -978,7 +1005,7 @@ export async function handleRequest(req: Request): Promise<Response> {
     // GET  /api/chat/stream    — subscribe to ALL chats' events (one SSE per client)
     // POST /api/chat/:id/send  — run a turn in a chat; events broadcast (tagged) to subscribers
     if (path === '/api/chat/stream' && req.method === 'GET') {
-      return chatStream(req.headers.get(GUEST_CANVAS_HEADER) ?? undefined);
+      return chatStream(req.headers.get(GUEST_CANVAS_HEADER) ?? undefined, allowedCanvasesOf(req) ?? undefined);
     }
     // #177: the single writer of the workspace skills tree — the edge MCP `upload_skill`
     // proxies here. Content only (ADR-0013): plain files under .claude/skills/<name>/.
@@ -1002,6 +1029,8 @@ export async function handleRequest(req: Request): Promise<Response> {
     const chatRoute = /^\/api\/chat\/([^/]+)\/send$/.exec(path);
     if (chatRoute && req.method === 'POST') {
       const chatId = decodeURIComponent(chatRoute[1] as string);
+      const sendRefused = chatRefused(req, chatId);
+      if (sendRefused) return sendRefused;
       // Subscribe-before-send, enforced at the wire (not just the client's readiness
       // gate): the chat stream is shared — one SSE per client carries EVERY chat — so
       // "no subscriber for this chat" means no chat stream is open at all. With nobody
@@ -1050,7 +1079,15 @@ export async function handleRequest(req: Request): Promise<Response> {
         }
       }
       const as = asConversationOwner(chatId, authorOf(req) ?? undefined, !!guestCanvas);
-      if (requestCanvasId) chatHub.bindCanvas(chatId, requestCanvasId);
+      if (requestCanvasId) {
+        const allowed = allowedCanvasesOf(req);
+        if (allowed && !allowed.has(requestCanvasId)) return json({ error: 'not found' }, 404);
+        chatHub.bindCanvas(chatId, requestCanvasId);
+        if (chatMeta.get(chatId).canvas !== requestCanvasId) {
+          chatMeta.set(chatId, { canvas: requestCanvasId });
+          void sink.flush('chatMeta');
+        }
+      }
       // ADR-0013 train 2 (#176): the workspace's connected external-MCP tokens, set by the edge
       // (worker/index.ts) on this send only. The chat's own MCP selection
       // (ChatMeta, default all-on) then opts out: a disabled server's token is dropped here, so
@@ -1093,6 +1130,8 @@ export async function handleRequest(req: Request): Promise<Response> {
     const configRoute = /^\/api\/chat\/([^/]+)\/config$/.exec(path);
     if (configRoute && req.method === 'POST') {
       const chatId = decodeURIComponent(configRoute[1] as string);
+      const configRefused = chatRefused(req, chatId);
+      if (configRefused) return configRefused;
       const body = await readBody(req);
       const patch: { model?: string; effort?: string; forkNext?: boolean; mcp?: import('./mcp-registry.ts').McpSelection } = {};
       if (typeof body.model === 'string') patch.model = body.model;
@@ -1115,6 +1154,8 @@ export async function handleRequest(req: Request): Promise<Response> {
     if (forkRoute && req.method === 'POST') {
       const childId = decodeURIComponent(forkRoute[1] as string);
       const body = await readBody(req);
+      const forkRefused = chatRefused(req, childId, typeof body.from === 'string' ? body.from : '');
+      if (forkRefused) return forkRefused;
       const parent = chatMeta.get(typeof body.from === 'string' ? body.from : '');
       // A fork resumes its parent's session, so a guest's conversation forks into a guest's.
       chatMeta.set(childId, { sessionId: parent.sessionId, model: parent.model, effort: parent.effort, forkNext: !!parent.sessionId, ...(parent.guest ? { guest: parent.guest } : {}) });
@@ -1131,6 +1172,8 @@ export async function handleRequest(req: Request): Promise<Response> {
       // Unknown binding fails CLOSED (404 — don't confirm the chat exists).
       const guestCanvas = req.headers.get(GUEST_CANVAS_HEADER);
       if (guestCanvas && chatHub.canvasOf(chatId) !== guestCanvas) return json({ error: 'not found' }, 404);
+      const transcriptRefused = chatRefused(req, chatId);
+      if (transcriptRefused) return transcriptRefused;
       const meta = chatMeta.get(chatId);
       const events = meta.sessionId ? await loadSessionTranscript(SESSIONS_DIR, meta.sessionId) : [];
       // `busy`: is a turn in flight for this chat RIGHT NOW (ADR-0011)? A mid-run opener
@@ -1141,6 +1184,8 @@ export async function handleRequest(req: Request): Promise<Response> {
     const interruptRoute = /^\/api\/chat\/([^/]+)\/interrupt$/.exec(path);
     if (interruptRoute && req.method === 'POST') {
       const chatId = decodeURIComponent(interruptRoute[1] as string);
+      const interruptRefused = chatRefused(req, chatId);
+      if (interruptRefused) return interruptRefused;
       // #220: a guest may stop only turns of chats THEY started — never a member's.
       if (req.headers.get(GUEST_CANVAS_HEADER) && !chatHub.isGuestChat(chatId)) return json({ error: 'not found' }, 404);
       chatHub.abort(chatId);
