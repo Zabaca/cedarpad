@@ -24,6 +24,19 @@ export function frameToClient(frame: HTMLIFrameElement, x: number, y: number): {
   return { x: rect.left + x * sx, y: rect.top + y * sy };
 }
 
+/** The slice of the editor `cardIsAt` needs. */
+export type HitEditor = Pick<Editor, 'getShapeAtPoint' | 'screenToPage'>;
+
+/** Whether the topmost shape of the board at a point of the frame is the card `shapeId`: a press
+ *  where another shape lies over the card (a chat, a note, another card) would select and drag
+ *  that shape, which the card has no say over. Uses the board's own hit test, so it agrees with
+ *  what the select tool would pick. */
+export function cardIsAt(editor: HitEditor, shapeId: string, frame: HTMLIFrameElement, point: { x: number; y: number }): boolean {
+  const at = frameToClient(frame, point.x, point.y);
+  const hit = editor.getShapeAtPoint(editor.screenToPage(at), { hitInside: true, margin: 0 });
+  return hit?.id === shapeId;
+}
+
 export function dispatchGesture(editor: GestureEditor, frame: HTMLIFrameElement, g: Gesture): void {
   const at = frameToClient(frame, g.x, g.y);
   const keys = { shiftKey: !!g.shift, altKey: !!g.alt, ctrlKey: !!g.ctrl, metaKey: !!g.meta, accelKey: isMac() ? !!g.meta : !!g.ctrl };

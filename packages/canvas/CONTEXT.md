@@ -661,9 +661,10 @@ The round-trip:
   zod on both sides): the page sends `render {module, rev, canvasId, data, viewer,
   unguarded}`; the frame sends `setData` (its own card's data only, size-capped, no shape
   id to name), `sendToAgent`, `place` and `openLink` (only on a real click; a link opens in a new
-  tab only when it is a plain web link to another site, the frame having no `allow-popups`),
-  `setDisplayName`, `status`, `listComponents`, `gesture` (a press only on a click and inside the
-  card's box) and the snapshot reply. A page reads a message only from
+  tab only when it is a plain web link to a site outside the app's registrable domain, the frame
+  having no `allow-popups`), `setDisplayName`, `status`, `listComponents`, `gesture` (a press
+  only on a click, inside the card's box and where the card is the board's topmost shape, with
+  no modifier keys; a ctrl+wheel only on a click) and the snapshot reply. A page reads a message only from
   that card's own frame window (`event.source`), and unknown or oversized ones are dropped.
   _Avoid_: calling it a "sandbox" for the held-Component hold (that is a different, older
   mechanism) or expecting a card to read the page (`window.parent.document`, cookies and

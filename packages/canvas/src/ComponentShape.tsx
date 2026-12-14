@@ -12,7 +12,7 @@ import { activeCanvasId, withCanvasHeader } from './active-canvas';
 import { getActiveChat, postMessageToChat } from './agent-link';
 import { requestExpand } from './component-expand';
 import { ComponentFrame, type ComponentFrameHandlers, type Snapshotter } from './component-frame/ComponentFrame';
-import { dispatchGesture } from './component-frame/gestures';
+import { cardIsAt, dispatchGesture } from './component-frame/gestures';
 import { HeldCard, type HeldInfo } from './held-component';
 import { setDisplayName, useCurrentUser, viewerOf } from './identity';
 import { type EventGuards, InteractiveBoxShapeUtil } from './InteractiveBoxShapeUtil';
@@ -248,6 +248,7 @@ export function ComponentHost({
         return components;
       },
       gesture: (g, frame) => dispatchGesture(editor, frame, g),
+      hitsCard: (point, frame) => cardIsAt(editor, shapeId, frame, point),
       held: (info) => {
         setHeldFor({ key: loadKey, info });
         writeStatus({ phase: 'ready' });

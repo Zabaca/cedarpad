@@ -40,6 +40,8 @@ export interface ModuleFetcherDeps {
   /** Waits between tries of a module that is not there yet (a file the container is still
    *  writing) or whose server answered a 5xx. Same budget as the loader's own retry. */
   retryDelaysMs?: readonly number[];
+  /** The clock the per-path spelling count ages by. */
+  now?: () => number;
 }
 
 const DEFAULT_DELAYS = [200, 500, 900, 1500];
@@ -53,7 +55,7 @@ const COMPONENT_REUSE_MS = 3_000;
 const forbidden: ModuleAnswer = { status: 403, body: '' };
 const tooMany: ModuleAnswer = { status: 429, body: '' };
 
-/** How many different queries one path is fetched under for a page. The loader uses a handful
+/** How many different queries one path is fetched under within one reuse window. The loader uses a handful
  *  per module (a nonce per tier and retry, a revision per edit); this is room for a long
  *  session of edits and no room for a loop. */
 export const MAX_VARIANTS_PER_PATH = 200;
@@ -94,7 +96,8 @@ export function createModuleFetcher(deps: ModuleFetcherDeps): (url: string) => P
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const delays = deps.retryDelaysMs ?? DEFAULT_DELAYS;
   const reuse = new Map<string, Promise<ModuleAnswer>>();
-  const variants = new Map<string, Set<string>>();
+  const now = deps.now ?? (() => Date.now());
+  const variants = new Map<string, Map<string, number>>();
 
   async function load(path: string, tier: ModuleTier, isEntry: boolean): Promise<ModuleAnswer> {
     // The entry URL of a load carries its own nonce and the frame's loader walks the tiers and
@@ -136,9 +139,14 @@ export function createModuleFetcher(deps: ModuleFetcherDeps): (url: string) => P
     if (kept) return kept;
     // A card could ask for one path under endless queries and have the shared dev server
     // compile each: only so many spellings of a path are fetched for a page.
-    const spellings = variants.get(url.pathname) ?? new Set<string>();
+    // A spelling counts for as long as its answer is reused (`COMPONENT_REUSE_MS`): after that it
+    // is one more fetch like any, so a long editing session (a fresh revision each save) is never
+    // cut off, and a loop is still held to this many a window.
+    const t = now();
+    const spellings = variants.get(url.pathname) ?? new Map<string, number>();
+    for (const [spelling, at] of spellings) if (t - at >= COMPONENT_REUSE_MS) spellings.delete(spelling);
     if (!spellings.has(key) && spellings.size >= MAX_VARIANTS_PER_PATH) return tooMany;
-    spellings.add(key);
+    spellings.set(key, t);
     variants.set(url.pathname, spellings);
     const pending = load(key, tier, url.searchParams.has('n'));
     reuse.set(key, pending);

@@ -1129,21 +1129,32 @@ describe('the container proxy serves only a workspace the session belongs to', (
       expect((await as(null, path)).status).toBe(404);
     }
     expect(servedContainer).toEqual([]);
-    expect(await (await as('ws_mine', '/__recycle')).text()).toBe('container');
+    expect(await (await as('ws_mine', '/__recycle', { method: 'POST' })).text()).toBe('container');
     expect(servedContainer).toEqual([resolve({ id: 'ws_mine' })]);
   });
 
-  // A Component's frame has an opaque origin: a window it opens, or a frame it navigates, is a
-  // cross-site request that still carries the member's Lax cookie on a top-level GET.
-  test('/__recycle refuses a request another site started, and still serves one typed or from this page', async () => {
-    for (const site of ['cross-site', 'same-site']) {
-      expect((await as('ws_mine', '/__recycle', { headers: { 'sec-fetch-site': site } })).status).toBe(403);
+  // `/__recycle` destroys the container. A GET carries a SameSite=Lax cookie from anywhere (a
+  // link or a window a Component opened), so it is a POST from this app's own origin.
+  test('/__recycle is a POST from this origin: a GET, another site and a component frame are refused', async () => {
+    expect((await as('ws_mine', '/__recycle')).status).toBe(405);
+    expect((await as('ws_mine', '/__recycle', { headers: { 'sec-fetch-site': 'none' } })).status).toBe(405);
+    const post = (headers: Record<string, string>) => as('ws_mine', '/__recycle', { method: 'POST', headers });
+    for (const headers of [
+      { origin: 'null', 'sec-fetch-site': 'cross-site' }, // a Component's frame (opaque origin)
+      { origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' },
+      { origin: 'https://other.cedarpad.com', 'sec-fetch-site': 'same-site' },
+      { 'sec-fetch-site': 'cross-site' },
+      { 'sec-fetch-site': 'none' },
+      { origin: 'null' },
+    ]) {
+      expect((await post(headers)).status).toBe(403);
     }
     expect(servedContainer).toEqual([]);
-    for (const site of ['none', 'same-origin']) {
-      expect(await (await as('ws_mine', '/__recycle', { headers: { 'sec-fetch-site': site } })).text()).toBe('container');
+    for (const headers of [{ origin: 'https://app.cedarpad.com', 'sec-fetch-site': 'same-origin' }, {}]) {
+      expect(await (await post(headers)).text()).toBe('container');
     }
     expect(servedContainer).toHaveLength(2);
+    // The boot log only reads: still a GET, not gated by origin.
     expect((await as('ws_mine', '/__bootlog', { headers: { 'sec-fetch-site': 'cross-site' } })).status).toBe(200);
   });
 

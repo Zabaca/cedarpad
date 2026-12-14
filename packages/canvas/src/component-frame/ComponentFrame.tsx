@@ -57,6 +57,8 @@ const personActiveIn = (frame: HTMLIFrameElement | null): boolean =>
 
 export interface ComponentFrameHandlers extends Omit<FrameHandlers, 'gesture' | 'held' | 'ready' | 'openLink'> {
   gesture(gesture: Parameters<FrameHandlers['gesture']>[0], frame: HTMLIFrameElement): void;
+  /** Whether the topmost shape of the board at this point of the frame is this card. */
+  hitsCard(point: { x: number; y: number }, frame: HTMLIFrameElement): boolean;
   held(info: HeldInfo): void;
 }
 
@@ -126,6 +128,7 @@ export function ComponentFrame(props: ComponentFrameProps) {
       userActive: () => personActiveIn(frameRef.current),
       pageOrigin: window.location.origin,
       frameSize: () => (frameRef.current ? { w: frameRef.current.offsetWidth, h: frameRef.current.offsetHeight } : null),
+      pressHitsCard: (point) => !!frameRef.current && latest.current.handlers.hitsCard(point, frameRef.current),
       handlers: {
         ready: () => {
           started.current = true;

@@ -106,6 +106,13 @@ export default function Hostile(props) {
       <pre data-report="">{props.report ? JSON.stringify(props.report) : 'pending'}</pre>
       <div><a data-link="" href="https://example.test/linked?x=1">a link to another site</a></div>
       <div><a data-self="" href="/__recycle">a link to this app</a></div>
+      <button type="button" data-press-over="" onClick={() => {
+        // A real click, then a drag started where ANOTHER shape lies over this card's box.
+        const send = (m) => window.parent.postMessage({ type: 'cedarpad:gesture', pointerId: 1, button: 0, pointerType: 'mouse', ...m }, '*');
+        send({ kind: 'down', x: 350, y: 100, shift: true, alt: true });
+        for (let i = 1; i <= 10; i++) send({ kind: 'move', x: 350 + i * 20, y: 100 + i * 10, alt: true });
+        send({ kind: 'up', x: 550, y: 200 });
+      }}>press over</button>
       <button type="button" data-place="" onClick={() => props.place({ module: 'Kanban', w: 320, h: 200 }).then(
         () => props.setData({ clicked: 'placed' }),
         (e) => props.setData({ clicked: 'refused:' + e.message }),
@@ -276,7 +283,7 @@ test('a person\'s drag on a card still moves it, and a clicked link opens only w
   expect(await opened.evaluate(() => window.opener)).toBeNull();
   await opened.close();
 
-  // A click on a link to this app (a GET route that acts: `/__recycle`) opens nothing.
+  // A click on a link to this app (the route that destroys the container: `/__recycle`) opens nothing.
   let extra = 0;
   context.on('page', () => extra++);
   await frameOf(page).locator('[data-self]').click();
@@ -297,6 +304,30 @@ test('a person\'s drag on a card still moves it, and a clicked link opens only w
   await expect
     .poll(async () => ((await shapeAt(owner, canvasId, shapeId))?.x ?? 0) > 100, { timeout: 15_000 })
     .toBe(true);
+});
+
+// A card can start a drag of itself, and of nothing else: where another shape lies over its box, a
+// press a click let through would select and drag that shape, synced to everyone.
+test('a click in a card does not let it drag the shape that lies over it', async ({ page, owner }) => {
+  const { canvasId, shapeId, pad } = await hostileCanvas(owner, 'frame-over');
+  const SOURCE = `export default function Pink() { return <div style={{ background: '#ffc8c8', width: '100%', height: '100%' }}>pink</div>; }`;
+  expect((await owner.put('/api/components/Pink', { headers: { 'x-canvas-id': canvasId }, data: { source: SOURCE } })).ok()).toBeTruthy();
+  // Over the card's right half, later in the stack: the board's topmost shape at (450, 200).
+  const overId = `shape:${crypto.randomUUID()}`;
+  const placed = await owner.post(`/api/canvas-sync/${canvasId}/mutate`, {
+    data: { op: 'upsert', shapes: [{ id: overId, type: 'component', x: 300, y: 150, w: 300, h: 150, color: 'black', module: 'Pink', data: {}, rev: 1 }] },
+  });
+  expect(placed.ok()).toBeTruthy();
+
+  await page.goto(pad);
+  await expect(page.frameLocator('iframe[data-component-frame="Pink"]').getByText('pink')).toBeVisible({ timeout: 60_000 });
+  await expect(frameOf(page).locator('[data-report]')).not.toHaveText('pending', { timeout: 60_000 });
+
+  // The click is a person's; the point it names is under the other card.
+  await frameOf(page).locator('[data-press-over]').click();
+  await page.waitForTimeout(1_500); // room for a drag to have synced, had one happened
+  expect(await shapeAt(owner, canvasId, overId)).toEqual({ x: 300, y: 150 });
+  expect(await shapeAt(owner, canvasId, shapeId)).toEqual({ x: 100, y: 100 });
 });
 
 // The agent sees the board through `view_canvas`: tldraw exports the shapes to a PNG. A card's

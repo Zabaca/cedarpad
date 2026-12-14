@@ -724,14 +724,18 @@ export default {
     // workspace's container (the next request boots fresh) and `/__bootlog` reports its last
     // boot. The CanvasContainer DO answers both itself, without booting anything.
     if (url.pathname === '/__recycle' || url.pathname === '/__bootlog') {
-      // `/__recycle` is a GET that destroys the container, and a SameSite=Lax cookie rides a
-      // top-level GET from anywhere. So a request the browser itself says another site started
-      // (a link or window a page opened, a component frame's) is refused: only one typed or
-      // bookmarked (`sec-fetch-site: none`), the same site's own, or one from a client that sends
-      // no such header (curl) is served.
-      const site = request.headers.get('sec-fetch-site');
-      if (url.pathname === '/__recycle' && site !== null && site !== 'none' && site !== 'same-origin') {
-        return new Response('refused: not started from this page', { status: 403 });
+      // `/__recycle` destroys the container, so it is a POST (a SameSite=Lax cookie rides a
+      // top-level GET from anywhere, a link or a window a card opened included) and it must come
+      // from this app's own origin: the browser's `Origin` is this one (a component frame's is
+      // `null`, another site's is its own) and `Sec-Fetch-Site`, where sent, is `same-origin`. A
+      // client that is not a browser sends neither and is served (curl with the cookie).
+      if (url.pathname === '/__recycle') {
+        if (request.method !== 'POST') return new Response('use POST', { status: 405, headers: { allow: 'POST' } });
+        const origin = request.headers.get('origin');
+        const site = request.headers.get('sec-fetch-site');
+        if ((origin !== null && origin !== url.origin) || (site !== null && site !== 'same-origin')) {
+          return new Response('refused: not started from this page', { status: 403 });
+        }
       }
       return serveCanvasContainer(request, env, coords);
     }
