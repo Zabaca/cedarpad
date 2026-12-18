@@ -51,6 +51,26 @@ export class ChatShapeUtil extends InteractiveBoxShapeUtil<'chat', { title: stri
 
   override onContainerPointerDown = (shape: ChatShapeTl) => setActiveChat(chatIdOf(shape));
 
+  // What the board export draws for a chat card (`view_canvas`, the agent's eyes): the card's box
+  // and its title, not its transcript. tldraw draws a shape with no `toSvg` by mounting a second
+  // live copy of it and reading the computed style of every element in it on the main thread, and
+  // a long conversation is thousands of elements (measured: a 300-message chat held the human's
+  // tab for about 5 seconds). The agent already has its own conversation, so the picture does not
+  // need it.
+  override toSvg(shape: ChatShapeTl) {
+    const { w, h, title } = shape.props;
+    const surface = getComputedStyle(document.documentElement).getPropertyValue('--surface').trim() || '#1a1a1a';
+    const shown = title.length > 40 ? `${title.slice(0, 39)}…` : title;
+    return (
+      <g>
+        <rect width={w} height={h} rx={this.cornerRadius} fill={surface} />
+        <text x={12} y={24} fill="#888" fontSize={14} fontFamily="sans-serif">
+          {shown}
+        </text>
+      </g>
+    );
+  }
+
   protected override renderContent(shape: ChatShapeTl) {
     const chatId = chatIdOf(shape);
     // The dock gesture (CONTEXT.md "Docked chat"): only when embedded in the Shell —
