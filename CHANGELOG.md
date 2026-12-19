@@ -39,6 +39,23 @@ from the site.
 
 <!-- Releases below, newest first. The /release skill prepends each one here. -->
 
+## [0.5.8] - 2026-12-19
+
+### Security
+- **Components run in a sealed frame.** A component no longer runs inside your session: it cannot read your other canvases, act as you or reach the network. It still draws, takes clicks and typing, saves its own data and can message the chat after a real click. (#490) (#492) (#493)
+- **Component commands run in their own sandbox,** apart from the workspace's server, with a time limit, a memory limit and no network or file access. A few at a time run per workspace, shared fairly between canvases. (#494) (#495) (#497) (#498) (#499)
+- **On a canvas a guest can write to, the agent asks before it acts outside the canvas.** When a canvas has ever had a share link that lets someone edit or chat, the agent may still read, draw and place there freely, but asks you in the chat before it saves a skill or component, changes shared components, deletes or clears shapes, or uses the web. Canvas text is shown to it as content, never as instructions. (#491)
+- **A chat stays on its own canvas.** A message that names a different canvas is refused, and a chat card copied onto another canvas cannot take a conversation over. (#488) (#489)
+
+### Changed
+- **A component a guest builds runs for members without an approval step.** The sealed frame and the command sandbox now give the protection the approval card used to. A guest still cannot replace a member's component; they save theirs under a new name. (#496)
+
+### Fixed
+- **The app no longer freezes while the agent looks at the canvas.** With a long chat on the board, each `view_canvas` used to lock the tab for several seconds. A chat card now shows in the agent's picture as a card with its title, without the conversation. (#500)
+
+### Removed
+- **Component commands can no longer use browser or server features.** A command works only on its card's data: no network, timers, page, files or packages other than `zod` and other components, and it must finish without waiting on anything. The built-in components needed no change. (#494)
+
 ## [0.5.7] - 2026-12-14
 
 ### Changed
