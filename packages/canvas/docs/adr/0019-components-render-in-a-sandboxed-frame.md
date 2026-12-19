@@ -106,6 +106,9 @@ source (a test confirmed it first, then closed it).
   computed styles inline, drawn to a canvas) and sends the page as PNG pixels only; a frame that
   does not answer in time, or after one export has taken its budget of pictures (12 MB of PNG
   text in 20 seconds), exports as its box and module name.
+  A page nested in a card (`HtmlCard`'s) is a document the frame cannot read, so it draws itself on the
+  frame's request and the frame draws the answer in its place; the answer is held to the same rules as any
+  message from a card (its own window, the issued id, a base64 PNG under a cap, a size no larger than its box).
 - Gestures that tldraw owns (a drag on a card's background, ctrl+wheel zoom) cannot reach the page
   from inside a frame; the frame forwards them as `gesture` messages and the page dispatches them
   to the editor (`component-frame/gestures.ts`).

@@ -7,6 +7,12 @@
 // can't be dragged — and pointer-inerting it kills scrolling inside the page
 // (wheel can't be forwarded into an opaque-origin frame). So the page stays
 // live the whole time and the card moves by its slim grab bar, like a window.
+//
+// The agent's picture of the board (`view_canvas`) cannot read into the page, so the page draws
+// itself on request: `withSnapshotResponder` puts a small script at the start of the document, which
+// answers the frame with a PNG of the page and nothing else (`component-frame/nested-snapshot.ts`).
+import { withSnapshotResponder } from '../component-frame/nested-snapshot';
+
 export default function HtmlCard({ html = '<p style="font-family:sans-serif">Paste HTML to preview it.</p>' }: { html?: string }) {
   const BAR = 20;
   return (
@@ -35,7 +41,7 @@ export default function HtmlCard({ html = '<p style="font-family:sans-serif">Pas
       </div>
       <iframe
         sandbox="allow-scripts"
-        srcDoc={html}
+        srcDoc={withSnapshotResponder(html)}
         title="HTML preview"
         style={{ width: '100%', flex: 1, minHeight: 0, border: 'none', display: 'block', borderRadius: '0 0 8px 8px' }}
       />

@@ -683,6 +683,17 @@ The round-trip:
   that card's own frame window (`event.source`), and unknown or oversized ones are dropped.
   _Avoid_: expecting a card to read the page (`window.parent.document`, cookies and
   `localStorage` are the frame's own and empty).
+- **Nested page**, a page a card shows in an `<iframe sandbox="allow-scripts" srcdoc>` of its
+  own (`HtmlCard`'s). It is a document the frame cannot read, so the agent's picture
+  (`view_canvas`) would leave its box empty; it draws itself instead
+  (`src/component-frame/nested-snapshot.ts`): the card puts a responder script at the start of
+  the page (`withSnapshotResponder`, after any doctype so the layout is not changed), the frame
+  asks each nested iframe for a PNG of its viewport (at most four, two seconds in all), and
+  draws the answer where the iframe is. The nested page is as untrusted as the card: an answer
+  counts only from that iframe's own window, for the id the frame issued, as a base64 PNG data
+  URL under 1.5 MB that declares no larger a size than the box (`parseNestedSnapshot`), and a
+  page that answers otherwise or not in time leaves its box empty. A card nesting a page
+  another way gets a picture of it only by injecting the same responder.
 - **Command** (a Component's `commands` export): a named, zod-typed pure reducer
   `{ args, run(data, args) => nextData }` that the card's buttons and the agent's `call_component`
   both run, against the instance's data as it is now (a reducer is run again on the new data when
@@ -708,7 +719,7 @@ The round-trip:
 - **Core files** (`CORE_MODULES`, `shared/component-module-paths.ts`): the pad files a component
   may import besides components, for the frame's module allowlist and for the command bundler
   alike: `src/component-frame/frame-runtime.tsx`, `component-loader.ts`, `active-canvas.ts`,
-  `chart-fit.ts`, `outline-tree.ts`, `predicates.ts`, and
+  `nested-snapshot.ts` (what `HtmlCard` injects into its page), `chart-fit.ts`, `outline-tree.ts`, `predicates.ts`, and
   `shared/bridge-wire.ts`, `component-frame-messages.ts`. In a command bundle
   they are real code, and a core file may itself import from `src/` and `shared/`.
 - **Module allowlist** (`shared/component-module-paths.ts`), the one list of what a frame's

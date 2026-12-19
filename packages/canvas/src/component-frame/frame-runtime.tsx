@@ -38,6 +38,7 @@ import {
 } from '../../shared/component-frame-messages';
 import { type AgentComponent, LOAD_ATTEMPTS, loadComponent, setFrameContext } from '../component-loader';
 import { isInteractiveControl, onScrollbar } from '../predicates';
+import { askNestedPages, drawPicture } from './nested-snapshot';
 
 declare const importShim: (url: string) => Promise<unknown>;
 
@@ -268,73 +269,15 @@ function start(m: RenderMessage): void {
 // would show an empty card. The frame draws itself instead: its DOM, with every computed style
 // written inline, as an SVG `foreignObject`, drawn to a canvas here, and the page is sent only
 // the PNG (pixels, which cannot run anything in the page). The page draws it into the export.
-
-const SVG_NS = 'http://www.w3.org/2000/svg';
-const MAX_SNAPSHOT_SVG_CHARS = 12_000_000;
-
-/** A deep copy of `source` with each element's computed style written into its `style`, so the
- *  copy looks the same with no stylesheet and no document around it. */
-function withInlineStyles(source: Element): Element {
-  const clone = source.cloneNode(false) as Element;
-  if (source instanceof HTMLElement || source instanceof SVGElement) {
-    const computed = getComputedStyle(source);
-    let css = '';
-    for (const name of computed) css += `${name}:${computed.getPropertyValue(name)};`;
-    clone.setAttribute('style', css);
-  }
-  if (source instanceof HTMLInputElement || source instanceof HTMLTextAreaElement) {
-    clone.setAttribute('value', source.value);
-    if (source instanceof HTMLTextAreaElement) clone.textContent = source.value;
-  }
-  if (source instanceof HTMLCanvasElement) {
-    const img = document.createElement('img');
-    try {
-      img.setAttribute('src', source.toDataURL('image/png'));
-    } catch {
-      /* a tainted canvas: drawn blank */
-    }
-    img.setAttribute('style', clone.getAttribute('style') ?? '');
-    return img;
-  }
-  for (const child of source.childNodes) {
-    if (child.nodeType === Node.ELEMENT_NODE) {
-      if ((child as Element).tagName === 'SCRIPT') continue;
-      clone.appendChild(withInlineStyles(child as Element));
-    } else if (child.nodeType === Node.TEXT_NODE) {
-      clone.appendChild(child.cloneNode(false));
-    }
-  }
-  return clone;
-}
+// The drawing itself is `nested-snapshot.ts`, which a page nested in a card runs too.
 
 async function snapshotDom(w: number, h: number, scale: 1 | 2): Promise<string | null> {
   try {
     const root = document.getElementById('root');
     if (!root) return null;
-    const body = withInlineStyles(root);
-    body.setAttribute('xmlns', 'http://www.w3.org/1999/xhtml');
-    const xhtml = new XMLSerializer().serializeToString(body);
-    const svg = `<svg xmlns="${SVG_NS}" width="${w}" height="${h}"><foreignObject x="0" y="0" width="${w}" height="${h}">${xhtml}</foreignObject></svg>`;
-    if (svg.length > MAX_SNAPSHOT_SVG_CHARS) return null;
-    const image = new Image();
-    const loaded = new Promise<void>((resolve, reject) => {
-      image.onload = () => resolve();
-      image.onerror = () => reject(new Error('the card could not be drawn'));
-    });
-    image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
-    await loaded;
-    // A foreignObject image can report loaded before it has painted; decode it, then give it a frame.
-    await image.decode().catch(() => undefined);
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    for (const s of scale === 2 ? [2, 1] : [1]) {
-      const canvas = document.createElement('canvas');
-      canvas.width = w * s;
-      canvas.height = h * s;
-      canvas.getContext('2d')?.drawImage(image, 0, 0, canvas.width, canvas.height);
-      const png = canvas.toDataURL('image/png');
-      if (png.length <= MAX_SNAPSHOT_CHARS) return png;
-    }
-    return null;
+    // A page nested in the card (`HtmlCard`'s) draws itself; the answers are drawn in its place.
+    const pictures = await askNestedPages(root, scale);
+    return await drawPicture(root, w, h, scale, MAX_SNAPSHOT_CHARS, { pictures });
   } catch {
     return null;
   }

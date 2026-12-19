@@ -33,6 +33,10 @@ export const LIST_COMPONENTS = 'cedarpad:list-components' as const;
 export const GESTURE = 'cedarpad:gesture' as const;
 export const OPEN_LINK = 'cedarpad:open-link' as const;
 export const SNAPSHOT = 'cedarpad:snapshot' as const;
+/** The frame to a page nested in it (`<iframe srcdoc>` inside a card): draw yourself. */
+export const NESTED_SNAPSHOT_REQUEST = 'cedarpad:nested-snapshot-request' as const;
+/** The nested page to the frame: its picture. The nested page is as untrusted as the card. */
+export const NESTED_SNAPSHOT = 'cedarpad:nested-snapshot' as const;
 
 // --- caps ------------------------------------------------------------------------
 
@@ -55,6 +59,9 @@ export const MAX_MODULE_SOURCE_CHARS = 12_000_000;
 /** A picture of what a card shows (`view_canvas`), as a PNG data URL: the one frame-to-page message
  *  allowed past `MAX_MESSAGE_BYTES`, and still bounded. */
 export const MAX_SNAPSHOT_CHARS = 3_000_000;
+/** What one nested page may answer with. Several answers go into one frame picture, so each is
+ *  held well under `MAX_SNAPSHOT_CHARS`. */
+export const MAX_NESTED_SNAPSHOT_CHARS = 1_500_000;
 
 // --- shared shapes ---------------------------------------------------------------
 
@@ -266,5 +273,54 @@ export function parseFrameMessage(data: unknown): FrameMessage | null {
     return parsed.success ? parsed.data : null;
   } catch {
     return null; // a getter that throws: not something postMessage delivers, and not worth a crash
+  }
+}
+
+// --- nested page -> frame ----------------------------------------------------------
+
+const NestedSnapshot = z
+  .object({
+    type: z.literal(NESTED_SNAPSHOT),
+    id: MessageId,
+    png: z
+      .string()
+      .regex(/^data:image\/png;base64,[A-Za-z0-9+\/]+={0,2}$/)
+      .max(MAX_NESTED_SNAPSHOT_CHARS),
+  })
+  .strict();
+
+/** The width and height a PNG data URL declares in its header, or null when it is not a PNG
+ *  header. Read without decoding the image, so a picture claiming to be enormous is refused
+ *  before anything allocates its pixels. */
+export function pngSize(dataUrl: string): { w: number; h: number } | null {
+  const prefix = 'data:image/png;base64,';
+  if (!dataUrl.startsWith(prefix)) return null;
+  try {
+    // 24 bytes: signature (8), chunk length (4), "IHDR" (4), width (4), height (4).
+    const bytes = Uint8Array.from(atob(dataUrl.slice(prefix.length, prefix.length + 32)), (c) => c.charCodeAt(0));
+    if (bytes.length < 24) return null;
+    const head = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52];
+    if (!head.every((b, i) => bytes[i] === b)) return null;
+    const view = new DataView(bytes.buffer);
+    return { w: view.getUint32(16), h: view.getUint32(20) };
+  } catch {
+    return null;
+  }
+}
+
+/** A nested page's answer to a snapshot request, as the PNG it carries, or null for anything else:
+ *  another message, another id, a string that is not a base64 PNG data URL, one over the cap, or a
+ *  picture larger than the box asked for (a small file can declare a huge image). The caller has
+ *  already checked WHO sent it. */
+export function parseNestedSnapshot(data: unknown, asked: { id: string; w: number; h: number; scale: 1 | 2 }): string | null {
+  try {
+    if (!isPlainObject(data)) return null;
+    const parsed = NestedSnapshot.safeParse(data);
+    if (!parsed.success || parsed.data.id !== asked.id) return null;
+    const size = pngSize(parsed.data.png);
+    if (!size || size.w < 1 || size.h < 1 || size.w > asked.w * asked.scale || size.h > asked.h * asked.scale) return null;
+    return parsed.data.png;
+  } catch {
+    return null;
   }
 }
