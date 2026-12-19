@@ -38,6 +38,7 @@ const DEPS_FILE = /^\/node_modules\/\.vite\/deps\/[A-Za-z0-9_.@+-]+\.js$/;
  */
 export const CORE_MODULES: ReadonlySet<string> = new Set([
   '/src/component-frame/frame-runtime.tsx',
+  '/src/component-frame/nested-snapshot.ts',
   '/src/component-loader.ts',
   '/src/active-canvas.ts',
   '/src/chart-fit.ts',

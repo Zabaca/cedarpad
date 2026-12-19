@@ -11,13 +11,17 @@ import {
   LIST_COMPONENTS,
   MAX_AGENT_MESSAGE_CHARS,
   MAX_MESSAGE_BYTES,
+  MAX_NESTED_SNAPSHOT_CHARS,
   MAX_SNAPSHOT_CHARS,
   MAX_SET_DATA_BYTES,
   MODULE_RESULT,
+  NESTED_SNAPSHOT,
   OPEN_LINK,
   parseFrameMessage,
+  parseNestedSnapshot,
   parseHostMessage,
   PLACE,
+  pngSize,
   READY,
   RENDER,
   REPLY,
@@ -188,5 +192,58 @@ describe('page to frame', () => {
     ]) {
       expect(parseHostMessage(m)).toBeNull();
     }
+  });
+});
+
+describe('a page nested in a card', () => {
+  /** A base64 PNG data URL whose header declares `w` x `h` (the rest is not a real image: the
+   *  check reads the header and the shape of the string, never the pixels). */
+  const png = (w: number, h: number): string => {
+    const bytes = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52];
+    for (const n of [w, h]) bytes.push((n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255);
+    return `data:image/png;base64,${btoa(String.fromCharCode(...bytes))}AAAA`;
+  };
+  const asked = { id: 'n1', w: 300, h: 200, scale: 2 as const };
+  const answer = (over: Record<string, unknown> = {}) => ({ type: NESTED_SNAPSHOT, id: 'n1', png: png(600, 400), ...over });
+
+  test('reads the size a PNG declares, and nothing from anything else', () => {
+    expect(pngSize(png(600, 400))).toEqual({ w: 600, h: 400 });
+    expect(pngSize('data:image/png;base64,AAAA')).toBeNull();
+    expect(pngSize('data:image/png;base64,')).toBeNull();
+    expect(pngSize('data:image/jpeg;base64,/9j/4AAQ')).toBeNull();
+    expect(pngSize(`data:image/png;base64,${'!'.repeat(40)}`)).toBeNull();
+  });
+
+  test('an answer for the id it was asked, a PNG within the box, is taken', () => {
+    expect(parseNestedSnapshot(answer(), asked)).toBe(png(600, 400));
+    expect(parseNestedSnapshot(answer({ png: png(10, 10) }), asked)).not.toBeNull();
+  });
+
+  test('anything else is dropped: another id, type, shape or kind of data', () => {
+    expect(parseNestedSnapshot(answer({ id: 'n2' }), asked)).toBeNull();
+    expect(parseNestedSnapshot(answer({ type: SNAPSHOT }), asked)).toBeNull();
+    expect(parseNestedSnapshot(answer({ extra: 1 }), asked)).toBeNull();
+    expect(parseNestedSnapshot({ type: NESTED_SNAPSHOT, id: 'n1' }, asked)).toBeNull();
+    for (const bad of [null, undefined, 'x', 7, [], new Map()]) expect(parseNestedSnapshot(bad, asked)).toBeNull();
+    for (const p of ['data:image/svg+xml;base64,PHN2Zz4=', 'data:image/png,raw', 'https://example.com/a.png', `${png(600, 400)}"onload="x`, '', null, 7]) {
+      expect(parseNestedSnapshot(answer({ png: p }), asked)).toBeNull();
+    }
+  });
+
+  test('a small file that declares a huge image, or none at all, is dropped before anything decodes it', () => {
+    expect(parseNestedSnapshot(answer({ png: png(601, 400) }), asked)).toBeNull();
+    expect(parseNestedSnapshot(answer({ png: png(600, 401) }), asked)).toBeNull();
+    expect(parseNestedSnapshot(answer({ png: png(30_000, 30_000) }), asked)).toBeNull();
+    expect(parseNestedSnapshot(answer({ png: png(0, 0) }), asked)).toBeNull();
+  });
+
+  test('one past the cap is dropped, and the cap is under the frame picture\'s', () => {
+    expect(parseNestedSnapshot(answer({ png: `${png(600, 400)}${'A'.repeat(MAX_NESTED_SNAPSHOT_CHARS)}` }), asked)).toBeNull();
+    expect(MAX_NESTED_SNAPSHOT_CHARS).toBeLessThan(MAX_SNAPSHOT_CHARS);
+  });
+
+  test('a getter that throws is not a crash', () => {
+    const evil = { type: NESTED_SNAPSHOT, get id(): string { throw new Error('boom'); }, png: png(1, 1) };
+    expect(parseNestedSnapshot(evil, asked)).toBeNull();
   });
 });

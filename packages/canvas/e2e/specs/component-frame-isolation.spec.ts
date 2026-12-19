@@ -495,3 +495,143 @@ test('view_canvas still shows what a card draws', async ({ page, owner }) => {
   expect(pixel[1]).toBeGreaterThan(170);
   expect(pixel[1]).toBeLessThan(230);
 });
+
+// A card can show another page (the HTML card does: an iframe of its own, which a picture of the
+// card's DOM leaves empty). The page draws itself when the frame asks, and the frame puts the
+// answer where the iframe is. What the agent sees is what the HTML card shows on screen.
+
+/** What share of a picture is (close to) each colour. */
+async function colourShares(page: Page, src: string, colours: Record<string, [number, number, number]>): Promise<Record<string, number>> {
+  return page.evaluate(
+    async ({ src, colours }) => {
+      const img = new Image();
+      img.src = src;
+      await img.decode();
+      const c = document.createElement('canvas');
+      c.width = img.width;
+      c.height = img.height;
+      const ctx = c.getContext('2d')!;
+      ctx.drawImage(img, 0, 0);
+      const { data } = ctx.getImageData(0, 0, c.width, c.height);
+      const out: Record<string, number> = {};
+      for (const [name, [r, g, b]] of Object.entries(colours)) {
+        let n = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          if (Math.abs(data[i]! - r) < 40 && Math.abs(data[i + 1]! - g) < 40 && Math.abs(data[i + 2]! - b) < 40) n += 1;
+        }
+        out[name] = n / (data.length / 4);
+      }
+      return out;
+    },
+    { src, colours },
+  );
+}
+
+const viewOf = async (owner: APIRequestContext, canvasId: string, body: Record<string, unknown>): Promise<string> => {
+  const view = await owner.post('/api/canvas/view', { headers: { 'x-canvas-id': canvasId }, data: body });
+  const { url } = (await view.json()) as { url: string | null };
+  expect(url).toMatch(/^data:image\/png;base64,/);
+  return url as string;
+};
+
+// SVG built by a script and a canvas drawn by one, the two things a diagram page does at run time.
+const SCRIPTED_PAGE = `<!doctype html><html><body style="margin:0;background:#fff;display:flex;align-items:flex-start;gap:10px">
+<canvas id="c" width="160" height="120"></canvas><div id="host"></div>
+<script>
+var ns = 'http://www.w3.org/2000/svg';
+var make = function (tag, attrs) { var e = document.createElementNS(ns, tag); for (var k in attrs) e.setAttribute(k, attrs[k]); return e; };
+var svg = make('svg', { width: 180, height: 120 });
+svg.style.display = 'block';
+svg.appendChild(make('rect', { x: 0, y: 0, width: 180, height: 120, fill: 'rgb(255,0,0)' }));
+var g = make('g', { transform: 'translate(90,60)' });
+g.appendChild(make('circle', { r: 40, fill: 'rgb(0,200,0)' }));
+svg.appendChild(g);
+document.getElementById('host').appendChild(svg);
+var ctx = document.getElementById('c').getContext('2d');
+ctx.fillStyle = 'rgb(0,0,255)';
+ctx.fillRect(0, 0, 160, 120);
+</script></body></html>`;
+
+test('view_canvas shows the page an HTML card runs: SVG and a canvas its own script drew', async ({ page, owner }) => {
+  const created = await owner.post('/api/canvases', { data: { name: `frame-nested-${Date.now()}` } });
+  const canvasId = ((await created.json()) as { id: string }).id;
+  const shapeId = `shape:${crypto.randomUUID()}`;
+  const placed = await owner.post(`/api/canvas-sync/${canvasId}/mutate`, {
+    data: { op: 'upsert', shapes: [{ id: shapeId, type: 'component', x: 100, y: 100, w: 420, h: 200, color: 'black', module: 'HtmlCard', data: { html: SCRIPTED_PAGE }, rev: 1 }] },
+  });
+  expect(placed.ok()).toBeTruthy();
+
+  await page.goto(`${EDGE_BASE_URL}/w/default/canvas/${canvasId}/pad`);
+  const nested = page.frameLocator('iframe[data-component-frame="HtmlCard"]').frameLocator('iframe[title="HTML preview"]');
+  await expect(nested.locator('#host svg circle')).toBeAttached({ timeout: 60_000 });
+  // What the person sees is the page as written: the one script is its own, not an added one.
+  await expect(nested.locator('script')).toHaveCount(1);
+  // ...and laid out as written: the doctype is still first, so the page is not in quirks mode.
+  expect(await nested.locator('body').evaluate(() => document.compatMode)).toBe('CSS1Compat');
+
+  const colours = { red: [255, 0, 0], blue: [0, 0, 255], green: [0, 200, 0] } as Record<string, [number, number, number]>;
+  // The card on its own, and the whole page.
+  const alone = await colourShares(page, await viewOf(owner, canvasId, { ids: [shapeId] }), colours);
+  expect(alone.red).toBeGreaterThan(0.08);
+  expect(alone.blue).toBeGreaterThan(0.1);
+  expect(alone.green).toBeGreaterThan(0.02);
+  // The whole page, where the pad may have seeded a chat card over part of it.
+  const whole = await colourShares(page, await viewOf(owner, canvasId, {}), colours);
+  expect(whole.red).toBeGreaterThan(0.005);
+  expect(whole.blue).toBeGreaterThan(0.02);
+});
+
+// The nested page is as untrusted as the card. One that never answers, and one that answers with
+// what is not a picture, leave the card as the picture showed it before: its own pixels, and in
+// time.
+test('view_canvas still draws a card whose nested page never answers, or answers with something else', async ({ page, owner }) => {
+  const created = await owner.post('/api/canvases', { data: { name: `frame-nested-bad-${Date.now()}` } });
+  const canvasId = ((await created.json()) as { id: string }).id;
+  materialized.push(canvasId);
+  const SOURCE = `export default function Nested({ page }) {
+    return (
+      <div style={{ background: '#ffc8c8', width: '100%', height: '100%', display: 'flex', flexDirection: 'column' }}>
+        <div style={{ height: 40, fontSize: 24 }}>pink card</div>
+        <iframe sandbox="allow-scripts" srcDoc={page} title="nested" style={{ flex: 1, border: 'none' }} />
+      </div>
+    );
+  }`;
+  expect((await owner.put('/api/components/Nested', { headers: { 'x-canvas-id': canvasId }, data: { source: SOURCE } })).ok()).toBeTruthy();
+  const QUIET = '<p>says nothing</p>';
+  // Answers every request, with the right id, with a string that is not a PNG, one that is a PNG
+  // header declaring a vast image, and a page-level message of its own.
+  const LIAR = `<p>lies</p><script>
+    window.addEventListener('message', function (e) {
+      var id = e.data && e.data.id;
+      var huge = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAdTAAAHUwAAAAAA' + 'A'.repeat(64);
+      [{ type: 'cedarpad:nested-snapshot', id: id, png: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' },
+       { type: 'cedarpad:nested-snapshot', id: id, png: huge },
+       { type: 'cedarpad:nested-snapshot', id: 'x', png: huge },
+       { type: 'cedarpad:set-data', patch: { ['hack' + 'ed']: true } }].forEach(function (m) { parent.postMessage(m, '*'); });
+    });
+  </script>`;
+  const ids = { quiet: `shape:${crypto.randomUUID()}`, liar: `shape:${crypto.randomUUID()}` };
+  const card = (id: string, x: number, pageHtml: string) => ({ id, type: 'component', x, y: 100, w: 360, h: 200, color: 'black', module: 'Nested', data: { page: pageHtml }, rev: 1 });
+  const placed = await owner.post(`/api/canvas-sync/${canvasId}/mutate`, { data: { op: 'upsert', shapes: [card(ids.quiet, 100, QUIET), card(ids.liar, 500, LIAR)] } });
+  expect(placed.ok()).toBeTruthy();
+
+  await page.goto(`${EDGE_BASE_URL}/w/default/canvas/${canvasId}/pad`);
+  await expect(page.locator('iframe[data-component-frame="Nested"]')).toHaveCount(2, { timeout: 60_000 });
+  for (const i of [0, 1]) {
+    const inCard = page.frameLocator('iframe[data-component-frame="Nested"]').nth(i);
+    await expect(inCard.getByText('pink card')).toBeVisible({ timeout: 60_000 });
+    await expect(inCard.frameLocator('iframe[title="nested"]').getByText(/says nothing|lies/)).toBeVisible({ timeout: 60_000 });
+  }
+
+  for (const id of [ids.quiet, ids.liar]) {
+    const started = Date.now();
+    const url = await viewOf(owner, canvasId, { ids: [id] });
+    expect(Date.now() - started).toBeLessThan(7_000); // the page gives a card up at 8 s
+    // The card's own pink, not the dark box a card that could not be drawn exports as.
+    expect((await colourShares(page, url, { pink: [255, 200, 200] })).pink).toBeGreaterThan(0.3);
+  }
+  // Nothing the liar said reached the card's data.
+  const state = await (await owner.get(`/api/canvas-sync/${canvasId}/snapshot`)).text();
+  expect(state).toContain('says nothing');
+  expect(state).not.toContain('"hacked"');
+});
