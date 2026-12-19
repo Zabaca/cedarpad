@@ -39,6 +39,11 @@ from the site.
 
 <!-- Releases below, newest first. The /release skill prepends each one here. -->
 
+## [0.5.9] - 2026-12-19
+
+### Changed
+- **The agent can see what an HTML card shows.** When the agent looks at the canvas, an HTML card's page now appears in its picture, including diagrams and charts the page draws with its own script, so it can check its own work instead of seeing an empty box. The card looks and works the same on your screen. (#501)
+
 ## [0.5.8] - 2026-12-19
 
 ### Security
