@@ -8,6 +8,55 @@ export type DestroyFn<TConfig> = (config: TConfig, ctx: ApplyContext) => Promise
 export type ActionFn<TConfig> = (config: TConfig, ctx: ApplyContext) => Promise<void>
 
 /**
+ * One thing a plan says about an instance. `keep` is left as it is. `unknown`
+ * is what could not be told, and keeps the whole instance from reading as
+ * "nothing would change".
+ */
+export interface PlanStep {
+  action: 'create' | 'change' | 'delete' | 'redeploy' | 'keep' | 'unknown'
+  /** What it is about, in a few words: `AAAA www.example.com`, `Worker api`. */
+  what: string
+  /** What is there now and what would be, for a `change`. Never a secret. */
+  from?: string
+  to?: string
+  why?: string
+  /**
+   * An apply does this whatever the config says (a token rolled, a Worker
+   * deployed again), so it is listed apart from a difference.
+   */
+  every?: boolean
+  /** An apply would stop here. A field, so a script need not read the words. */
+  applyFails?: boolean
+}
+
+/** What a module's `plan` answers. */
+export interface ModulePlan<TOutputs> {
+  steps: PlanStep[]
+  /**
+   * The outputs an apply would certainly emit, as far as they are already true
+   * (an existing zone's id, a bucket's name). An importer's plan reads these;
+   * any output not here exists only after an apply. A declared secret output
+   * is dropped by the engine.
+   */
+  outputs?: Partial<TOutputs>
+}
+
+/**
+ * What an apply would do, without doing it
+ * ([ADR-0029](../../../../../docs/adr/0029-a-plan-is-a-verb-that-cannot-write.md)).
+ *
+ * Run only by `zbc plan`. It gets the context `apply` gets, so both can call
+ * one function that reads the provider and decides; `ctx.output` throws for an
+ * output that exists only after an apply. The engine lets `fetch` read and
+ * nothing else: no write, no file, and no process but the git reads of
+ * `requireMerged`.
+ */
+export type PlanFn<TConfig, TOutputs> = (
+  config: TConfig,
+  ctx: ApplyContext,
+) => Promise<ModulePlan<TOutputs>>
+
+/**
  * The third verb: something an OPERATOR does to an instance, once, on purpose.
  *
  * `apply` converges and must be safe to re-run; `destroy` tears the instance
@@ -68,7 +117,7 @@ export type ReadyFn<TConfig, TOutputs> = (
  * The reusable place is not a retry helper; everyone could write that. It is
  * this declaration plus the engine's rule about it: an instance's outputs do
  * not cross an `imports` edge until the probe succeeds. Which is also why the
- * probe is the MODULE's and not the engine's: leeandco measured
+ * probe is the MODULE's and not the engine's: one consumer measured
  * `/tokens/verify` answering 200 while the scope-gated call was still refusing
  * half a second later, so a generic liveness check proves the wrong thing.
  * Readiness has to be probed against the capability the caller will use, and
@@ -211,6 +260,11 @@ export type BoundApplyFn<TConfig, TOutputs> = (
 
 export type BoundDestroyFn<TConfig> = (config: TConfig, ctx: ApplyContextInput) => Promise<void>
 
+export type BoundPlanFn<TConfig, TOutputs> = (
+  config: TConfig,
+  ctx: ApplyContextInput,
+) => Promise<ModulePlan<TOutputs>>
+
 /**
  * A published `ready`, with the probe bound the way `apply` and `destroy` are.
  *
@@ -249,11 +303,11 @@ export interface BoundAction<TConfig> extends Omit<ActionDeclaration<TConfig>, '
  * it is WHO CONSUMES the credential:
  *
  * - `'each-apply'`: the apply itself consumes it. `cloudflare-token` rolls its
- *   value on every apply and hands it to dependents in the same run; ceo's
+ *   value on every apply and hands it to dependents in the same run; a consumer's
  *   `gcp` mints a fresh service-account key each time. Rotation is free because
  *   nobody outside the run is holding the old one.
  * - `'never'`: someone OUTSIDE the apply holds it, on their own cadence.
- *   leeandco's `cloudflare-access-service-token` creates once, prints once and
+ *   another's `cloudflare-access-service-token` creates once, prints once and
  *   deliberately keeps the value out of `outputs`, because its consumer is an
  *   agent that would be silently broken by a roll. An instance of such a module
  *   may not be `ephemeral`: destroy-then-recreate IS a rotation.
@@ -283,6 +337,8 @@ export interface ModuleDefinition<TConfig extends z.ZodType, TOutputs extends z.
   outputsSchema: TOutputs
   apply: BoundApplyFn<z.infer<TConfig>, z.infer<TOutputs>>
   destroy?: BoundDestroyFn<z.infer<TConfig>>
+  /** See `PlanFn`. An instance of a module without one is planned as "can't tell". */
+  plan?: BoundPlanFn<z.infer<TConfig>, z.infer<TOutputs>>
   /** See `ReadinessDeclaration`. Absent on every module that has no gap
    * between "created" and "usable", which is most of them, and they pay
    * nothing for this. */
