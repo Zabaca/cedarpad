@@ -82,7 +82,7 @@ the token's user as U.
 - **Copying visibility onto conversation rows** — fan-out updates on every
   canvas flip; any missed row (crash, race, late attach) drifts silently.
   Deriving via the join cannot disagree with the canvas.
-- **Per-member sharing / ACLs** ("share this canvas with just Khoa") — private
+- **Per-member sharing / ACLs** ("share this canvas with just one teammate"): private
   is a binary creator-only flag. ACLs are a different, much larger feature;
   share links already cover "show one thing to one person".
 - **Private by default** — flips today's collaborative default and would make

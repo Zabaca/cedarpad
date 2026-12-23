@@ -256,7 +256,7 @@ from the site.
 - The ws.cedarpad.com Guest is declared here and converged over the self-hosted host's incus remote, rather
   than by the repository that owns the box.
 - The infra engine comes from `vendor/zbc`; `@cedarpad/infra` retires.
-- Khoa's age key, and the re-key that makes it work. (#409)
+- A teammate's age key, and the re-key that makes it work. (#409)
 
 ## [0.2.4] — 2026-08-17
 

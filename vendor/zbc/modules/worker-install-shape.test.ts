@@ -140,7 +140,11 @@ function installAccount(a: Account): void {
       a.databases.push(db)
       return ok(db)
     }
-    if (/^\/d1\/database\/[^/]+\/query$/.test(p)) return ok([{ success: true }])
+    if (/^\/d1\/database\/[^/]+\/query$/.test(p)) {
+      // The ledger the module reads back after the stub wrangler "applied" the history.
+      const ledger = String(body?.sql).includes('d1_migrations')
+      return ok([{ success: true, results: ledger ? [{ name: '0001_forms.sql' }] : [] }])
+    }
     throw new Error(`the stub account has no route for ${method} ${url.pathname}`)
   }) as typeof fetch
 }
@@ -157,10 +161,12 @@ input="$(cat)"
   prev=""
   for arg in "$@"; do
     if [ "$prev" = "--config" ]; then printf 'config=%s\\n' "$(cat "$arg")"; fi
+    if [ "$prev" = "--secrets-file" ]; then printf 'secrets=%s\\n' "$(cat "$arg")"; fi
     prev="$arg"
   done
   printf 'CALL>>>\\n'
 } >> "$STUB_LOG"
+case " $* " in *" --help "*) printf 'wrangler deploy\\n  --secrets-file  Path to a file containing secrets\\n'; exit 0 ;; esac
 if [ "$1" = "deploy" ]; then printf 'Uploaded northfield-space\\nDeployed northfield-space triggers (0.5 sec)\\n'; fi
 if [ "$1" = "secret" ]; then printf 'Creating the secret for the Worker "northfield-space"\\nSuccess! Uploaded secret %s\\n' "$3"; fi
 if [ "$1" = "d1" ]; then printf 'Migrations to be applied: 0001_forms.sql\\n'; fi
@@ -172,16 +178,19 @@ interface WranglerCall {
   token: string
   stdin: string
   config?: Record<string, unknown>
+  secrets?: Record<string, string>
 }
 
 function wranglerCalls(log: string): WranglerCall[] {
   if (!fs.existsSync(log)) return []
-  const re = /<<<CALL\nargv=(.*)\ntoken=(.*)\nstdin=([\s\S]*?)\n(?:config=([\s\S]*?)\n)?CALL>>>/g
+  const re =
+    /<<<CALL\nargv=(.*)\ntoken=(.*)\nstdin=([\s\S]*?)\n(?:config=([\s\S]*?)\n)?(?:secrets=([\s\S]*?)\n)?CALL>>>/g
   return [...fs.readFileSync(log, 'utf8').matchAll(re)].map((m) => ({
     argv: m[1]!.split(' '),
     token: m[2]!,
     stdin: m[3]!,
     config: m[4] ? (JSON.parse(m[4]) as Record<string, unknown>) : undefined,
+    secrets: m[5] ? (JSON.parse(m[5]) as Record<string, string>) : undefined,
   }))
 }
 
@@ -460,7 +469,7 @@ describe('an install kit’s shapes are accepted by zbc’s modules', () => {
     )
     const deploy = wranglerCalls(log)
       .slice(migrated)
-      .find((c) => c.argv[0] === 'deploy')!
+      .find((c) => c.argv[0] === 'deploy' && !c.argv.includes('--help'))!
     const vars = deploy.argv.filter((_, i) => deploy.argv[i - 1] === '--var')
     expect(vars).toEqual([
       `CF_ACCESS_AUD:${outputs['space-access']!.aud}`,
@@ -472,15 +481,13 @@ describe('an install kit’s shapes are accepted by zbc’s modules', () => {
     expect(String(outputs['space-access']!.aud)).toMatch(/^[0-9a-f]{64}$/)
     expect(deploy.token).toBe('deploy-token')
 
-    // Secrets by stdin, under the name the code reads, from the key sops holds.
-    const pushed = wranglerCalls(log)
-      .filter((c) => c.argv[0] === 'secret')
-      .map((c) => [c.argv[2], c.stdin])
-    expect(pushed).toEqual([
-      ['FORMS_DATA_KEY', 'data-key-value'],
-      ['FORMS_SEAL_KEY', 'seal-key-value'],
-      ['INBOX_VAPID_KEY', 'vapid-value'],
-    ])
+    // Secrets with the deploy, under the name the code reads, from the key sops holds.
+    expect(deploy.secrets).toEqual({
+      FORMS_DATA_KEY: 'data-key-value',
+      FORMS_SEAL_KEY: 'seal-key-value',
+      INBOX_VAPID_KEY: 'vapid-value',
+    })
+    expect(wranglerCalls(log).filter((c) => c.argv[0] === 'secret')).toEqual([])
     expect(deploy.argv.join(' ')).not.toContain('seal-key-value')
     expect(out.workerName).toBe('northfield-space')
   })
@@ -500,7 +507,11 @@ describe('an install kit’s shapes are accepted by zbc’s modules', () => {
     await once()
     const before = a.calls.length
     await once()
-    const writes = a.calls.slice(before).filter((c) => c.method === 'POST' || c.method === 'DELETE')
+    // The query endpoint is a POST whatever it asks; reading the ledger back writes nothing.
+    const writes = a.calls
+      .slice(before)
+      .filter((c) => c.method === 'POST' || c.method === 'DELETE')
+      .filter((c) => !String(c.body?.sql).startsWith('SELECT '))
     expect(writes).toEqual([])
   })
 

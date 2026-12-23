@@ -52,7 +52,7 @@ runs.
   as thin wrappers over localhost bridge calls. No OAuth loop, no egress, and a small tool
   list keeps voice turns fast.
 - **Addressed-only speech, full-context listening.** Every finalized utterance flows through
-  Claude (so "Cedar, do what Khoa just said" works), but the system prompt makes silence the
+  Claude (so "Cedar, do what my teammate just said" works), but the system prompt makes silence the
   default; it speaks/acts only when addressed. Barge-in stays enabled.
 - **Vendors: LiveKit Inference for STT/TTS, ours for the LLM.** The pipeline's three stages
   are independently pluggable (Inference model string / vendor plugin with own key / custom
