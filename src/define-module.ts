@@ -1,13 +1,15 @@
 import type { z } from 'zod'
-import { ensureApplyContext } from './context'
+import { ensureApplyContext, handlesLeftStanding, isLeftStanding } from './context'
 import type {
   ActionDeclaration,
   ApplyFn,
   BoundAction,
+  BoundDestroyFn,
   DestroyFn,
   InstanceOptions,
   ModuleDefinition,
   ModuleInstance,
+  PlanFn,
   ReadinessDeclaration,
   SecretOutputs,
 } from './types'
@@ -18,6 +20,8 @@ interface DefineModuleOptions<TConfig extends z.ZodType, TOutputs extends z.ZodT
   outputs: TOutputs
   apply: ApplyFn<z.infer<TConfig>, z.infer<TOutputs>>
   destroy?: DestroyFn<z.infer<TConfig>>
+  /** What an apply would do, reading only; see `PlanFn`. */
+  plan?: PlanFn<z.infer<TConfig>, z.infer<TOutputs>>
   /** What proves the applied resource is usable; see `ReadinessDeclaration`. */
   ready?: ReadinessDeclaration<z.infer<TConfig>, z.infer<TOutputs>>
   /** Operator-invoked verbs, by name; see `ActionDeclaration`. */
@@ -58,6 +62,27 @@ export function legacyConfigEphemeral(moduleName: string, config: unknown): bool
   )
 }
 
+/**
+ * The destroy of an ephemeral instance, for a CLI older than this file
+ * ([ADR-0028](../../../../../docs/adr/0028-a-destroy-says-what-it-left-standing.md)).
+ *
+ * Such a CLI calls it before every apply with nothing around the call, so a
+ * delete the module says it could not make would now fail an apply that used to
+ * go ahead. Its context carries no mark, and the error is printed instead. The
+ * same CLI's `zbc destroy` of this instance therefore still reports it
+ * destroyed, as it did before; every other instance's error goes through.
+ */
+function tolerateLeftStanding<TConfig>(destroy: BoundDestroyFn<TConfig>): BoundDestroyFn<TConfig> {
+  return async (config, ctx) => {
+    try {
+      await destroy(config, ctx)
+    } catch (err) {
+      if (handlesLeftStanding(ctx) || !isLeftStanding(err)) throw err
+      console.log(`  ⚠ ${err.message}`)
+    }
+  }
+}
+
 function bindActions<TConfig>(
   actions: Record<string, ActionDeclaration<TConfig>>,
 ): Record<string, BoundAction<TConfig>> {
@@ -83,6 +108,7 @@ export function defineModule<TConfig extends z.ZodType, TOutputs extends z.ZodTy
     // passed through untouched.
     apply: (config, ctx) => opts.apply(config, ensureApplyContext(ctx)),
     destroy: opts.destroy && ((config, ctx) => opts.destroy!(config, ensureApplyContext(ctx))),
+    plan: opts.plan && ((config, ctx) => opts.plan!(config, ensureApplyContext(ctx))),
     // A probe is a module body like any other: it reaches the provider, and it
     // reads its credential the same way `apply` did. So it gets the same
     // context, normalized in the same place.
@@ -122,7 +148,9 @@ export function defineModule<TConfig extends z.ZodType, TOutputs extends z.ZodTy
         // a targeted destroy rather than skip it.
         _definition: (retain
           ? { ...definition, destroy: undefined }
-          : definition) as ModuleDefinition<any, TOutputs>,
+          : ephemeral && definition.destroy
+            ? { ...definition, destroy: tolerateLeftStanding(definition.destroy) }
+            : definition) as ModuleDefinition<any, TOutputs>,
       }
     },
   }

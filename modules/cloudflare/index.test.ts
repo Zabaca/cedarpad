@@ -3,7 +3,14 @@ import { execSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { cloudflareModule, declaredCustomDomains, routeUrl, undeclaredCustomDomains } from './index'
+import {
+  cloudflareModule,
+  deleteLookup,
+  declaredCustomDomains,
+  patchRoutes,
+  routeUrl,
+  undeclaredCustomDomains,
+} from './index'
 
 /**
  * End-to-end resolver tests for the cloudflare module.
@@ -31,6 +38,18 @@ import { cloudflareModule, declaredCustomDomains, routeUrl, undeclaredCustomDoma
  *     That last rule is the bug being tested: a stub that ignored it would let
  *     a module passing BOTH flags look correct.
  *
+ *   - `deploy --help` → a help text naming `--secrets-file`, as wrangler's
+ *     does, unless `$STUB_NO_SECRETS_FILE` is set (a wrangler too old for it).
+ *   - `deploy --secrets-file <path>` → the file's contents are logged, since
+ *     the module deletes it the moment the deploy returns.
+ *
+ * `$STUB_NO_URL` leaves the workers.dev line out, as wrangler does for a Worker
+ * that has routes.
+ *
+ * `$STUB_DEPLOY_FAIL` makes a deploy exit 1 after reading its secrets file;
+ * `$STUB_DEPLOY_SLEEP` makes it mark `<log>.started` and wait, so a signal can
+ * arrive while the deploy runs.
+ *
  * `$STUB_SECRET_SILENT` makes `secret put` print nothing (exit 0 anyway, as
  * wrangler does when it silently creates a draft worker) and
  * `$STUB_SECRET_WORKER` forces the script in the `Creating …` line, so the
@@ -50,15 +69,45 @@ input="$(cat)"
 flag_name=""
 flag_env=""
 flag_config=""
+flag_secrets=""
+flag_help=""
 prev=""
 for arg in "$@"; do
   case "$prev" in
     --name) flag_name="$arg" ;;
     --env) flag_env="$arg" ;;
     --config) flag_config="$arg" ;;
+    --secrets-file) flag_secrets="$arg" ;;
   esac
+  [ "$arg" = "--help" ] && flag_help=1
   prev="$arg"
 done
+
+if [ "$1" = "delete" ] && [ -n "$STUB_DELETE_WARNS" ]; then
+  printf '%s\\n' "$STUB_DELETE_WARNS" >&2
+  exit 0
+fi
+
+if [ "$1" = "delete" ] && [ -n "$STUB_DELETE_SAYS" ]; then
+  printf '%s\\n' "$STUB_DELETE_SAYS" >&2
+  exit 1
+fi
+
+if [ "$1" = "deploy" ] && [ -n "$flag_help" ]; then
+  printf 'wrangler deploy [PATH]\n'
+  printf '      --var  A key-value pair to be injected into the script as a variable\n'
+  [ -n "$STUB_NO_SECRETS_FILE" ] || printf '      --secrets-file  Path to a file containing secrets to upload with the version\n'
+  exit 0
+fi
+
+if [ -n "$flag_secrets" ]; then
+  {
+    printf '<<<SECRETS\n'
+    cat "$flag_secrets"
+    printf '\nSECRETS>>>\n'
+    ls -l "$flag_secrets" | cut -c1-10
+  } >> "$STUB_LOG"
+fi
 
 # Record the config file wrangler was actually handed, contents and all: the
 # generated copy is deleted the moment deploy returns, so this log is the only
@@ -77,9 +126,17 @@ if [ "$1" = "deploy" ]; then
   elif [ -n "$flag_env" ]; then script="my-worker-$flag_env"
   else script=my-worker
   fi
+  if [ -n "$STUB_DEPLOY_SLEEP" ]; then
+    : > "$STUB_LOG.started"
+    exec sleep 30
+  fi
+  if [ -n "$STUB_DEPLOY_FAIL" ]; then
+    printf 'Error: the upload was rejected\\n' >&2
+    exit 1
+  fi
   printf 'Total Upload: 1 KiB / gzip: 1 KiB\\n'
   printf 'Deployed %s triggers (1.23 sec)\\n' "$script"
-  printf 'https://%s.workers.dev\\n' "$script"
+  [ -n "$STUB_NO_URL" ] || printf 'https://%s.workers.dev\\n' "$script"
 fi
 
 if [ "$1" = "secret" ] && [ "$2" = "put" ] && [ -z "$STUB_SECRET_SILENT" ]; then
@@ -128,6 +185,17 @@ function parseConfigs(log: string): Array<Record<string, unknown>> {
   return configs
 }
 
+/** The `--secrets-file` contents the stub was handed, parsed, in call order. */
+function parseSecretsFiles(log: string): Array<Record<string, string>> {
+  const files: Array<Record<string, string>> = []
+  const re = /<<<SECRETS\n([\s\S]*?)\nSECRETS>>>/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(log)) !== null) {
+    files.push(JSON.parse(m[1]) as Record<string, string>)
+  }
+  return files
+}
+
 const createdRoots: string[] = []
 const stubEnvKeys = new Set<string>()
 
@@ -153,11 +221,15 @@ async function runApply(opts: {
   wranglerConfig?: string
   /** Run against the freshly-created project root before `apply` (e.g. `git init`). */
   prepare?: (root: string) => void
+  /** Started alongside `apply`, awaited after it: for a signal while it runs. */
+  during?: (where: { logPath: string }) => Promise<void>
 }): Promise<{
   result?: { deployUrl: string }
   error?: Error
   calls: WranglerCall[]
   configs: Array<Record<string, unknown>>
+  secretsFiles: Array<Record<string, string>>
+  log: string
   root: string
 }> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cf-stub-'))
@@ -195,13 +267,23 @@ async function runApply(opts: {
 
   let result: { deployUrl: string } | undefined
   let error: Error | undefined
+  const during = opts.during?.({ logPath })
   try {
     result = (await cloudflareModule.apply(config, ctx)) as { deployUrl: string }
   } catch (e) {
     error = e as Error
   }
+  await during
   const log = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : ''
-  return { result, error, calls: parseCalls(log), configs: parseConfigs(log), root }
+  return {
+    result,
+    error,
+    calls: parseCalls(log),
+    configs: parseConfigs(log),
+    secretsFiles: parseSecretsFiles(log),
+    log,
+    root,
+  }
 }
 
 /** Run `destroy` against the same stubbed workdir; capture calls even on throw. */
@@ -210,6 +292,7 @@ async function runDestroy(opts: {
   secrets?: Record<string, string>
   bareSecrets?: Record<string, string>
   imports?: Record<string, unknown>
+  files?: Record<string, string>
 }): Promise<{ error?: Error; calls: WranglerCall[] }> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cf-stub-'))
   createdRoots.push(root)
@@ -218,6 +301,10 @@ async function runDestroy(opts: {
   const stubPath = path.join(binDir, 'wrangler')
   fs.writeFileSync(stubPath, STUB_WRANGLER, { mode: 0o755 })
   fs.chmodSync(stubPath, 0o755)
+
+  for (const [file, text] of Object.entries(opts.files ?? {})) {
+    fs.writeFileSync(path.join(root, file), text)
+  }
 
   const logPath = path.join(root, 'calls.log')
   process.env.STUB_LOG = logPath
@@ -243,7 +330,16 @@ async function runDestroy(opts: {
   return { error, calls: parseCalls(log) }
 }
 
-const deployCall = (calls: WranglerCall[]) => calls.find((c) => c.argv[0] === 'deploy')
+const deployCall = (calls: WranglerCall[]) =>
+  calls.find((c) => c.argv[0] === 'deploy' && !c.argv.includes('--help'))
+/** The path a deploy was handed with `--secrets-file`, if any. */
+const secretsFileArg = (calls: WranglerCall[]) => {
+  const argv = deployCall(calls)?.argv ?? []
+  const i = argv.indexOf('--secrets-file')
+  return i >= 0 ? argv[i + 1] : undefined
+}
+/** A wrangler too old for `deploy --secrets-file`. */
+const OLD_WRANGLER = { STUB_NO_SECRETS_FILE: '1' }
 const secretCalls = (calls: WranglerCall[]) =>
   calls.filter((c) => c.argv[0] === 'secret' && c.argv[1] === 'put')
 
@@ -258,12 +354,29 @@ describe('cloudflare apply: sanity', () => {
 })
 
 describe('cloudflare apply: plain-name resolution (secrets.yaml)', () => {
-  test('workerSecrets plain name → secret put with value piped via stdin', async () => {
-    const { error, calls } = await runApply({
+  test('workerSecrets plain name → uploaded with the deploy, in a file only the deploy reads', async () => {
+    const { error, calls, secretsFiles, log } = await runApply({
       config: { workerSecrets: ['MY_SECRET'] },
       secrets: { MY_SECRET: 's3cr3t' },
     })
     expect(error).toBeUndefined()
+    expect(secretsFiles).toEqual([{ MY_SECRET: 's3cr3t' }])
+    expect(secretCalls(calls)).toHaveLength(0)
+    // Readable by this user alone, and gone once the deploy returned.
+    expect(log).toContain('-rw-------')
+    expect(fs.existsSync(secretsFileArg(calls)!)).toBe(false)
+    // The value is in the file, never on the deploy command line.
+    expect(deployCall(calls)?.argv.join(' ')).not.toContain('s3cr3t')
+  })
+
+  test('workerSecrets plain name, older wrangler → secret put with value piped via stdin', async () => {
+    const { error, calls } = await runApply({
+      config: { workerSecrets: ['MY_SECRET'] },
+      secrets: { MY_SECRET: 's3cr3t' },
+      stubEnv: OLD_WRANGLER,
+    })
+    expect(error).toBeUndefined()
+    expect(secretsFileArg(calls)).toBeUndefined()
     const secrets = secretCalls(calls)
     expect(secrets).toHaveLength(1)
     expect(secrets[0].argv).toEqual(['secret', 'put', 'MY_SECRET'])
@@ -299,10 +412,21 @@ describe('cloudflare apply: import-reference resolution (ctx.imports)', () => {
     expect(deploy!.argv[i + 1]).toBe('DB_URL:libsql://x.turso.io')
   })
 
-  test('workerSecrets { name, from, output } → secret put NAME with value via stdin', async () => {
+  test('workerSecrets { name, from, output } → uploaded with the deploy under NAME', async () => {
+    const { error, calls, secretsFiles } = await runApply({
+      config: { workerSecrets: [{ name: 'DB_TOKEN', from: 'main-db', output: 'authToken' }] },
+      imports: { 'main-db': { databaseUrl: 'libsql://x.turso.io', authToken: 'tok-123' } },
+    })
+    expect(error).toBeUndefined()
+    expect(secretsFiles).toEqual([{ DB_TOKEN: 'tok-123' }])
+    expect(deployCall(calls)?.argv.join(' ')).not.toContain('tok-123')
+  })
+
+  test('workerSecrets { name, from, output }, older wrangler → secret put NAME via stdin', async () => {
     const { error, calls } = await runApply({
       config: { workerSecrets: [{ name: 'DB_TOKEN', from: 'main-db', output: 'authToken' }] },
       imports: { 'main-db': { databaseUrl: 'libsql://x.turso.io', authToken: 'tok-123' } },
+      stubEnv: OLD_WRANGLER,
     })
     expect(error).toBeUndefined()
     const secrets = secretCalls(calls)
@@ -430,6 +554,618 @@ describe('routeUrl', () => {
 })
 
 /**
+ * A route that names its zone.
+ *
+ * `--route` carries a pattern and nothing else, and wrangler then finds the
+ * zone by walking the pattern's host. That lookup was not enough for one
+ * project, whose zone also carries custom hostnames for other people's
+ * domains: its route was refused until it said which zone it belonged to, so
+ * it declared the route in the package's wrangler config, the one place this
+ * module says a route must not live. These pin the other way: the route stays
+ * in the instance and reaches wrangler in the file it deploys.
+ */
+/** Run `fn` and return what it wrote with console.warn. */
+const warnings = async (fn: () => unknown): Promise<string[]> => {
+  const seen: string[] = []
+  const original = console.warn
+  console.warn = (...args: unknown[]) => void seen.push(args.join(' '))
+  try {
+    await fn()
+  } finally {
+    console.warn = original
+  }
+  return seen
+}
+const entry = (zoneName: string) => [{ pattern: 'api.example.com/*', zoneName }]
+
+describe('cloudflare apply: a route may name its zone', () => {
+  const PLAIN_CONFIG = `{
+  // The package's own config declares no route: routes are the instance's.
+  "name": "my-worker",
+}`
+  const ZONE_ID = '0123456789abcdef0123456789abcdef'
+  const routeFlags = (calls: WranglerCall[]) =>
+    (deployCall(calls)?.argv ?? []).filter((_, i, argv) => argv[i - 1] === '--route')
+  /** Parse the config the way the engine does, returning the refusal's text. */
+  const refusal = (routes: unknown): string => {
+    const parsed = cloudflareModule.configSchema.safeParse({
+      workdir: '.',
+      accountId: 'acct-1',
+      routes,
+    })
+    return parsed.success ? '' : parsed.error.issues.map((i) => i.message).join('\n')
+  }
+
+  test('a plain pattern is still a --route flag, with no generated config', async () => {
+    const { error, calls, configs } = await runApply({
+      wranglerConfig: PLAIN_CONFIG,
+      config: { routes: ['api.example.com/*'] },
+    })
+    expect(error).toBeUndefined()
+    expect(routeFlags(calls)).toEqual(['api.example.com/*'])
+    expect(configs).toHaveLength(0)
+  })
+
+  test('{ pattern, zoneName } reaches wrangler as zone_name, in the config it deploys', async () => {
+    const { error, calls, configs } = await runApply({
+      wranglerConfig: PLAIN_CONFIG,
+      config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+    })
+    expect(error).toBeUndefined()
+    expect(configs).toHaveLength(1)
+    expect(configs[0].routes).toEqual([{ pattern: 'api.example.com/*', zone_name: 'example.com' }])
+    // Everything else about the package's config survives the round-trip.
+    expect(configs[0].name).toBe('my-worker')
+    // --route has no way to carry a zone, so none is passed: a flag beside the
+    // file would replace the file's routes and drop the zone again.
+    expect(routeFlags(calls)).toEqual([])
+    // The deploy read the generated copy, and it is gone afterwards.
+    const deploy = deployCall(calls)!
+    const cfgPath = deploy.argv[deploy.argv.indexOf('--config') + 1]
+    expect(cfgPath).toBeDefined()
+    expect(fs.existsSync(cfgPath)).toBe(false)
+  })
+
+  test('{ pattern, zoneId } reaches wrangler as zone_id', async () => {
+    const { error, configs } = await runApply({
+      wranglerConfig: PLAIN_CONFIG,
+      config: { routes: [{ pattern: 'api.example.com/*', zoneId: ZONE_ID }] },
+    })
+    expect(error).toBeUndefined()
+    expect(configs[0].routes).toEqual([{ pattern: 'api.example.com/*', zone_id: ZONE_ID }])
+  })
+
+  test('the zone can come from an imported instance, by id or by name', async () => {
+    const { error, configs } = await runApply({
+      wranglerConfig: PLAIN_CONFIG,
+      config: {
+        routes: [
+          { pattern: 'api.example.com/*', zoneId: { from: 'zone', output: 'zoneId' } },
+          { pattern: 'www.example.com/*', zoneName: { from: 'zone', output: 'zoneName' } },
+        ],
+      },
+      imports: { zone: { zoneId: ZONE_ID, zoneName: 'example.com' } },
+    })
+    expect(error).toBeUndefined()
+    expect(configs[0].routes).toEqual([
+      { pattern: 'api.example.com/*', zone_id: ZONE_ID },
+      { pattern: 'www.example.com/*', zone_name: 'example.com' },
+    ])
+  })
+
+  test('a zone reference to an instance not in imports fails before wrangler runs', async () => {
+    const { error, calls } = await runApply({
+      wranglerConfig: PLAIN_CONFIG,
+      config: {
+        routes: [{ pattern: 'api.example.com/*', zoneId: { from: 'ghost', output: 'zoneId' } }],
+      },
+    })
+    expect(error).toBeDefined()
+    expect(error!.message).toContain('ghost')
+    expect(error!.message).toContain('api.example.com/*')
+    expect(calls).toHaveLength(0)
+  })
+
+  test('an imported value that is not a zone id fails before wrangler runs', async () => {
+    const { error, calls } = await runApply({
+      wranglerConfig: PLAIN_CONFIG,
+      config: {
+        routes: [{ pattern: 'api.example.com/*', zoneId: { from: 'zone', output: 'zoneName' } }],
+      },
+      imports: { zone: { zoneName: 'example.com' } },
+    })
+    expect(error).toBeDefined()
+    expect(error!.message).toContain('api.example.com/*')
+    expect(error!.message).toContain('zoneName')
+    expect(calls).toHaveLength(0)
+  })
+
+  test('one zoned route moves every route into the file, in the order declared', async () => {
+    const { error, calls, configs } = await runApply({
+      wranglerConfig: PLAIN_CONFIG,
+      config: {
+        routes: [
+          'plain.example.org/*',
+          { pattern: 'api.example.com/*', zoneName: 'example.com' },
+          'other.example.org/*',
+        ],
+      },
+    })
+    expect(error).toBeUndefined()
+    expect(configs[0].routes).toEqual([
+      'plain.example.org/*',
+      { pattern: 'api.example.com/*', zone_name: 'example.com' },
+      'other.example.org/*',
+    ])
+    expect(routeFlags(calls)).toEqual([])
+  })
+
+  test("the instance's routes replace the file's own, as --route does", async () => {
+    const { error, configs } = await runApply({
+      wranglerConfig: `{
+  "name": "my-worker",
+  "route": "left-behind.example.com/*",
+}`,
+      config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+    })
+    expect(error).toBeUndefined()
+    expect(configs[0].routes).toEqual([{ pattern: 'api.example.com/*', zone_name: 'example.com' }])
+    // wrangler refuses a block holding both `route` and `routes`.
+    expect('route' in configs[0]).toBe(false)
+  })
+
+  test('with wranglerEnv, the routes go on that env block and leave the top level alone', async () => {
+    const { error, configs } = await runApply({
+      wranglerConfig: `{
+  "name": "my-worker",
+  "routes": ["staging.example.com/*"],
+  "env": { "production": { "route": "old.example.com/*" } },
+}`,
+      config: {
+        wranglerEnv: 'production',
+        routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }],
+      },
+    })
+    expect(error).toBeUndefined()
+    const env = configs[0].env as { production: Record<string, unknown> }
+    expect(env.production.routes).toEqual([
+      { pattern: 'api.example.com/*', zone_name: 'example.com' },
+    ])
+    expect('route' in env.production).toBe(false)
+    expect(configs[0].routes).toEqual(['staging.example.com/*'])
+  })
+
+  test('with wranglerEnv and no such block, the top level is what wrangler deploys', () => {
+    // wrangler reads the top-level block for an environment the file does not
+    // declare, so a block made up here would change what else it deploys.
+    const config: Record<string, unknown> = { name: 'my-worker' }
+    patchRoutes(config, [{ pattern: 'api.example.com/*', zone_name: 'example.com' }], 'preview')
+    expect(config.routes).toEqual([{ pattern: 'api.example.com/*', zone_name: 'example.com' }])
+    expect(config.env).toBeUndefined()
+  })
+
+  test('zoned routes and bindings share the one generated config', async () => {
+    const { error, configs } = await runApply({
+      wranglerConfig: `{
+  "name": "my-worker",
+  "d1_databases": [{ "binding": "DB", "database_id": "PLACEHOLDER" }],
+}`,
+      config: {
+        routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }],
+        bindings: [{ type: 'd1_databases', binding: 'DB', field: 'database_id', value: 'db-1' }],
+      },
+    })
+    expect(error).toBeUndefined()
+    expect(configs).toHaveLength(1)
+    expect(configs[0].routes).toEqual([{ pattern: 'api.example.com/*', zone_name: 'example.com' }])
+    expect((configs[0].d1_databases as Array<Record<string, string>>)[0].database_id).toBe('db-1')
+  })
+
+  test('a zoned route with no wrangler.jsonc to carry it fails before wrangler runs', async () => {
+    const { error, calls } = await runApply({
+      config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+    })
+    expect(error).toBeDefined()
+    expect(error!.message).toContain('wrangler.jsonc')
+    expect(error!.message).toContain('routes')
+    expect(calls).toHaveLength(0)
+  })
+
+  test('deployUrl still answers from the pattern of a zoned route', async () => {
+    const { result } = await runApply({
+      wranglerConfig: PLAIN_CONFIG,
+      config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+      stubEnv: { STUB_NO_URL: '1' },
+    })
+    expect(result?.deployUrl).toBe('https://api.example.com')
+  })
+
+  describe('what the schema refuses', () => {
+    test('nothing, for the shapes above', () => {
+      expect(
+        refusal([
+          'api.example.com/*',
+          { pattern: 'api.example.com/*', zoneName: 'example.com' },
+          { pattern: 'api.example.com/*', zoneId: ZONE_ID },
+          { pattern: 'api.example.com/*', zoneId: { from: 'zone', output: 'zoneId' } },
+        ]),
+      ).toBe('')
+    })
+
+    test('a route naming its zone twice: wrangler takes one or the other', () => {
+      expect(
+        refusal([{ pattern: 'api.example.com/*', zoneName: 'example.com', zoneId: ZONE_ID }]),
+      ).toContain('not both')
+    })
+
+    test('an object with no zone: that is what the plain string is for', () => {
+      expect(refusal([{ pattern: 'api.example.com/*' }])).toContain('plain string')
+    })
+
+    test("wrangler's own spelling, naming the key to write instead", () => {
+      const message = refusal([{ pattern: 'api.example.com/*', zone_name: 'example.com' }])
+      expect(message).toContain('zone_name')
+      expect(message).toContain('zoneName')
+    })
+
+    test('a custom domain, which this key deliberately is not', () => {
+      expect(refusal([{ pattern: 'api.example.com', custom_domain: true }])).toContain(
+        'custom_domain',
+      )
+    })
+
+    test('a pattern where the zone name goes, and a name where the id goes', () => {
+      expect(refusal([{ pattern: 'api.example.com/*', zoneName: 'example.com/*' }])).toContain(
+        'zoneName',
+      )
+      expect(refusal([{ pattern: 'api.example.com/*', zoneId: 'example.com' }])).toContain('zoneId')
+    })
+
+    test('an empty pattern', () => {
+      expect(refusal([{ pattern: '', zoneName: 'example.com' }])).toContain('pattern')
+    })
+  })
+
+  describe('a zone name that looks like a subdomain warns, and is never refused', () => {
+    test('a subdomain warns at config time, naming the domain it may be under', async () => {
+      let message = ''
+      const seen = await warnings(() => (message = refusal(entry('api.example.com'))))
+      expect(message).toBe('')
+      expect(seen).toHaveLength(1)
+      expect(seen[0]).toContain('looks like a subdomain of "example.com"')
+    })
+
+    test('a subdomain of a two-part suffix warns too', async () => {
+      const seen = await warnings(() => refusal(entry('api.example.co.uk')))
+      expect(seen[0]).toContain('"example.co.uk"')
+    })
+
+    test('names the check cannot tell from a subdomain are accepted, with the same warning', async () => {
+      // Real zones: a name under a suffix the check does not know, or an
+      // Enterprise subdomain zone. The check cannot see which, so it never refuses.
+      for (const name of ['example.asn.au', 'example.school.nz', 'example.eu.com']) {
+        let message = 'unset'
+        await warnings(() => (message = refusal(entry(name))))
+        expect(message).toBe('')
+      }
+    })
+
+    test('a registered domain does not warn', async () => {
+      for (const name of ['example.com', 'example.co.uk', 'example.com.au', 'example.de']) {
+        expect(await warnings(() => refusal(entry(name)))).toEqual([])
+      }
+    })
+
+    test('a zone name that is a pattern is still refused', () => {
+      expect(refusal(entry('example.com/*'))).toContain('zoneName')
+    })
+
+    test('a subdomain read from an import warns when applied, and the deploy goes ahead', async () => {
+      let outcome: Awaited<ReturnType<typeof runApply>> | undefined
+      const seen = await warnings(async () => {
+        outcome = await runApply({
+          wranglerConfig: PLAIN_CONFIG,
+          config: {
+            routes: [
+              { pattern: 'api.example.com/*', zoneName: { from: 'zone', output: 'zoneName' } },
+            ],
+          },
+          imports: { zone: { zoneName: 'api.example.com' } },
+        })
+      })
+      expect(outcome!.error).toBeUndefined()
+      expect(outcome!.configs[0].routes).toEqual([
+        { pattern: 'api.example.com/*', zone_name: 'api.example.com' },
+      ])
+      expect(seen.some((w) => w.includes('looks like a subdomain'))).toBe(true)
+    })
+  })
+
+  /**
+   * A package a build tool wrote a config for. The Vite plugin builds the Worker
+   * into `dist/<name>/` with a wrangler config beside it and points
+   * `.wrangler/deploy/config.json` at that config; a plain deploy follows the
+   * pointer, and one given `--config` does not. The source config of such a
+   * package is a shell (no `main`, bindings with other values), so a zoned
+   * route patched into it would deploy the shell.
+   */
+  describe('a package with a built config', () => {
+    const SOURCE_CONFIG = `{
+  "name": "my-worker",
+  "compatibility_date": "2026-01-01",
+  "d1_databases": [{ "binding": "DB", "database_id": "source-placeholder" }],
+}`
+    const BUILT = {
+      name: 'my-worker',
+      main: 'index.js',
+      assets: { directory: '../client' },
+      compatibility_date: '2026-01-01',
+      d1_databases: [{ binding: 'DB', database_id: 'built-placeholder' }],
+      kv_namespaces: [{ binding: 'CACHE', id: 'built-kv' }],
+    }
+    /** Write the built config and the pointer the way the Vite plugin does. */
+    const built =
+      (
+        config: Record<string, unknown> = BUILT,
+        pointerTarget = '../../dist/my_worker/wrangler.json',
+      ) =>
+      (root: string) => {
+        fs.mkdirSync(path.join(root, 'dist', 'my_worker'), { recursive: true })
+        fs.writeFileSync(
+          path.join(root, 'dist', 'my_worker', 'wrangler.json'),
+          JSON.stringify(config),
+        )
+        fs.mkdirSync(path.join(root, '.wrangler', 'deploy'), { recursive: true })
+        fs.writeFileSync(
+          path.join(root, '.wrangler', 'deploy', 'config.json'),
+          JSON.stringify({ configPath: pointerTarget }),
+        )
+      }
+    const configArg = (calls: WranglerCall[]) => {
+      const argv = deployCall(calls)?.argv ?? []
+      return argv[argv.indexOf('--config') + 1]
+    }
+
+    test('the zoned routes are patched into the built config, written beside it', async () => {
+      const { error, calls, configs, root } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: built(),
+        config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+      })
+      expect(error).toBeUndefined()
+      expect(configs).toHaveLength(1)
+      // What the build produced is what deploys: its entry, assets and bindings.
+      expect(configs[0].main).toBe('index.js')
+      expect(configs[0].assets).toEqual({ directory: '../client' })
+      expect(configs[0].d1_databases).toEqual([{ binding: 'DB', database_id: 'built-placeholder' }])
+      expect(configs[0].kv_namespaces).toEqual([{ binding: 'CACHE', id: 'built-kv' }])
+      expect(configs[0].routes).toEqual([
+        { pattern: 'api.example.com/*', zone_name: 'example.com' },
+      ])
+      // Beside the built config, so its relative paths still resolve, and gone after.
+      const generated = configArg(calls)
+      expect(fs.realpathSync(path.dirname(generated))).toBe(
+        fs.realpathSync(path.join(root, 'dist', 'my_worker')),
+      )
+      expect(fs.existsSync(generated)).toBe(false)
+      // The built config itself is untouched.
+      expect(
+        JSON.parse(fs.readFileSync(path.join(root, 'dist', 'my_worker', 'wrangler.json'), 'utf8')),
+      ).toEqual(BUILT)
+      expect(routeFlags(calls)).toEqual([])
+    })
+
+    test('bindings are patched into the built config too', async () => {
+      const { error, configs } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: built(),
+        config: {
+          bindings: [{ type: 'd1_databases', binding: 'DB', field: 'database_id', value: 'db-1' }],
+          routes: [{ pattern: 'api.example.com/*', zoneId: '0123456789abcdef0123456789abcdef' }],
+        },
+      })
+      expect(error).toBeUndefined()
+      expect((configs[0].d1_databases as Array<Record<string, string>>)[0].database_id).toBe('db-1')
+      expect(configs[0].main).toBe('index.js')
+    })
+
+    test('a binding the built config does not declare fails before wrangler runs', async () => {
+      const { error, calls } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: built({ name: 'my-worker', main: 'index.js' }),
+        config: {
+          bindings: [{ type: 'd1_databases', binding: 'DB', field: 'database_id', value: 'db-1' }],
+        },
+      })
+      expect(error!.message).toContain('DB')
+      expect(calls).toHaveLength(0)
+    })
+
+    test('plain patterns still go as --route, and the pointer is left to wrangler', async () => {
+      const { error, calls, configs } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: built(),
+        config: { routes: ['api.example.com/*'] },
+      })
+      expect(error).toBeUndefined()
+      expect(configs).toHaveLength(0)
+      expect(routeFlags(calls)).toEqual(['api.example.com/*'])
+      expect(deployCall(calls)!.argv).not.toContain('--config')
+    })
+
+    test('a package with no pointer still patches its own wrangler.jsonc', async () => {
+      const { error, configs } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+      })
+      expect(error).toBeUndefined()
+      expect(configs[0].main).toBeUndefined()
+      expect((configs[0].d1_databases as Array<Record<string, string>>)[0].database_id).toBe(
+        'source-placeholder',
+      )
+    })
+
+    test('the built config needs no wrangler.jsonc beside it', async () => {
+      const { error, configs } = await runApply({
+        prepare: built(),
+        config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+      })
+      expect(error).toBeUndefined()
+      expect(configs[0].main).toBe('index.js')
+    })
+
+    test('wranglerEnv is not passed with the built config, which has only the one environment', async () => {
+      const { error, calls, configs } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: built({ ...BUILT, targetEnvironment: 'preview' }),
+        config: {
+          wranglerEnv: 'preview',
+          routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }],
+        },
+      })
+      expect(error).toBeUndefined()
+      expect(deployCall(calls)!.argv).not.toContain('--env')
+      expect(configs[0].routes).toEqual([
+        { pattern: 'api.example.com/*', zone_name: 'example.com' },
+      ])
+    })
+
+    test('wranglerEnv still goes to wrangler when no config is generated', async () => {
+      const { error, calls } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: built({ ...BUILT, targetEnvironment: 'preview' }),
+        config: { wranglerEnv: 'preview', routes: ['api.example.com/*'] },
+      })
+      expect(error).toBeUndefined()
+      const argv = deployCall(calls)!.argv
+      expect(argv[argv.indexOf('--env') + 1]).toBe('preview')
+    })
+
+    test('a build for another environment is refused before wrangler runs', async () => {
+      const { error, calls } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: built({ ...BUILT, targetEnvironment: 'production' }),
+        config: {
+          wranglerEnv: 'preview',
+          routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }],
+        },
+      })
+      expect(error!.message).toContain('production')
+      expect(error!.message).toContain('preview')
+      expect(calls).toHaveLength(0)
+    })
+
+    test('a build made without CLOUDFLARE_ENV holds no environment, and a preview apply of it is refused', async () => {
+      // No targetEnvironment: wrangler would take this config's name and routes
+      // whatever --env says, deploying over the production worker.
+      for (const routes of [
+        [{ pattern: 'api.example.com/*', zoneName: 'example.com' }],
+        ['a.example.com/*'],
+      ]) {
+        const { error, calls } = await runApply({
+          wranglerConfig: SOURCE_CONFIG,
+          prepare: built(),
+          config: { wranglerEnv: 'preview', routes },
+        })
+        expect(error!.message).toContain('preview')
+        expect(error!.message).toContain('no CLOUDFLARE_ENV')
+        expect(calls).toHaveLength(0)
+      }
+    })
+
+    test('a build for an environment is refused by an instance that names none', async () => {
+      const { error, calls } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: built({ ...BUILT, targetEnvironment: 'preview' }),
+        config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+      })
+      expect(error!.message).toContain('preview')
+      expect(calls).toHaveLength(0)
+    })
+
+    test('a build made without CLOUDFLARE_ENV serves an instance that names none', async () => {
+      const { error } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: built(),
+        config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+      })
+      expect(error).toBeUndefined()
+    })
+
+    test('a build made without CLOUDFLARE_ENV does not serve wranglerEnv production: it holds the top-level config', async () => {
+      const { error, calls } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: built(),
+        config: {
+          wranglerEnv: 'production',
+          routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }],
+        },
+      })
+      expect(error!.message).toContain('"production"')
+      expect(error!.message).toContain('CLOUDFLARE_ENV=production')
+      expect(calls).toHaveLength(0)
+    })
+
+    test('an assets-only build: the copy is not written into the assets directory', async () => {
+      const ASSETS_ONLY = {
+        name: 'my-worker',
+        compatibility_date: '2026-01-01',
+        assets: { directory: '.' },
+      }
+      const { error, calls, configs, root } = await runApply({
+        prepare: (r) => {
+          const dir = path.join(r, 'dist', 'client')
+          fs.mkdirSync(dir, { recursive: true })
+          fs.writeFileSync(path.join(dir, 'wrangler.json'), JSON.stringify(ASSETS_ONLY))
+          fs.writeFileSync(path.join(dir, 'index.html'), '<html></html>')
+          fs.mkdirSync(path.join(r, '.wrangler', 'deploy'), { recursive: true })
+          fs.writeFileSync(
+            path.join(r, '.wrangler', 'deploy', 'config.json'),
+            JSON.stringify({ configPath: '../../dist/client/wrangler.json' }),
+          )
+        },
+        config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+      })
+      expect(error).toBeUndefined()
+      const assetsDir = fs.realpathSync(path.join(root, 'dist', 'client'))
+      const generated = configArg(calls)
+      // Outside the assets directory, so wrangler uploads the same files as before.
+      const rel = path.relative(assetsDir, fs.realpathSync(path.dirname(generated)))
+      expect(rel.startsWith('..')).toBe(true)
+      // The patched copy still points at the same assets.
+      expect(
+        fs.realpathSync(
+          configs[0].assets ? (configs[0].assets as { directory: string }).directory : '',
+        ),
+      ).toBe(assetsDir)
+      expect(configs[0].routes).toEqual([
+        { pattern: 'api.example.com/*', zone_name: 'example.com' },
+      ])
+      // The assets directory holds what it held, and the copy is gone.
+      expect(fs.readdirSync(assetsDir).toSorted()).toEqual(['index.html', 'wrangler.json'])
+      expect(fs.existsSync(generated)).toBe(false)
+    })
+
+    test('a pointer to a config that is not there is refused, naming both', async () => {
+      const { error, calls } = await runApply({
+        wranglerConfig: SOURCE_CONFIG,
+        prepare: (root) => {
+          fs.mkdirSync(path.join(root, '.wrangler', 'deploy'), { recursive: true })
+          fs.writeFileSync(
+            path.join(root, '.wrangler', 'deploy', 'config.json'),
+            JSON.stringify({ configPath: '../../dist/gone/wrangler.json' }),
+          )
+        },
+        config: { routes: [{ pattern: 'api.example.com/*', zoneName: 'example.com' }] },
+      })
+      expect(error!.message).toContain('config.json')
+      expect(error!.message).toContain('does not exist')
+      expect(calls).toHaveLength(0)
+    })
+  })
+})
+
+/**
  * Teardown resolves its credential the same way `apply` does.
  *
  * It used to be twenty lines that could not: the engine handed `destroy` an
@@ -475,6 +1211,217 @@ describe('cloudflare destroy: the same credential rule as apply', () => {
   })
 })
 
+const refusal = (code: number, text: string) =>
+  `A request to the Cloudflare API (/accounts/acct-1/workers/services/w) failed.\n\n  ${text} [code: ${code}]`
+
+/**
+ * What wrangler 4.110.0 to 4.123.0 print when the token cannot list KV
+ * namespaces. The Worker is deleted FIRST; the listing that looks for a
+ * leftover Workers Sites namespace then fails the command.
+ */
+const KV_AFTER_DELETE = [
+  '⛅️ wrangler 4.110.0',
+  '────────────────────',
+  '',
+  'Getting User settings...',
+  "👋 You are logged in with an Account API Token, associated with the account owner@example.com's Account.",
+  '',
+  '\u001b[31m✘ \u001b[41;31m[\u001b[41;97mERROR\u001b[41;31m]\u001b[0m \u001b[1mA request to the Cloudflare API (/accounts/acct-1/storage/kv/namespaces) failed.\u001b[0m',
+  '',
+  '  Authentication error [code: 10000]',
+  '',
+  '',
+  '🪵  Logs were written to "/home/runner/.config/.wrangler/logs/wrangler-x.log"',
+].join('\n')
+
+/**
+ * Cloudflare's answers to "is there a Worker of this name", in turn (the last
+ * one repeats); records what was asked.
+ */
+function worker(...answers: Array<[status: number, code?: number]>): string[] {
+  const asked: string[] = []
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    asked.push(new URL(input instanceof Request ? input.url : input.toString()).pathname)
+    const [status, code] = answers[Math.min(asked.length, answers.length) - 1]!
+    const ok = status < 300
+    return new Response(
+      JSON.stringify({
+        success: ok,
+        errors: ok ? [] : [{ code, message: `stub ${code}` }],
+        result: ok ? {} : null,
+      }),
+      { status },
+    )
+  }) as typeof fetch
+  return asked
+}
+
+describe('cloudflare destroy: a failed `wrangler delete` is checked against Cloudflare', () => {
+  const realFetch = globalThis.fetch
+  const realSleep = deleteLookup.sleep
+  let waited: number[] = []
+  beforeEach(() => {
+    waited = []
+    deleteLookup.sleep = async (ms) => void waited.push(ms)
+  })
+  afterEach(() => {
+    globalThis.fetch = realFetch
+    deleteLookup.sleep = realSleep
+    delete process.env.STUB_DELETE_SAYS
+  })
+
+  async function destroy(opts: Parameters<typeof runDestroy>[0] = {}) {
+    process.env.STUB_DELETE_SAYS = KV_AFTER_DELETE
+    const lines: string[] = []
+    const log = console.log
+    console.log = (...args: unknown[]) => void lines.push(args.join(' '))
+    try {
+      const { error } = await runDestroy(opts)
+      return { error, log: lines.join('\n') }
+    } finally {
+      console.log = log
+    }
+  }
+
+  const SERVICES = '/client/v4/accounts/acct-1/workers/services/'
+
+  test('a Worker Cloudflare no longer has is gone, and what wrangler said is printed', async () => {
+    const asked = worker([404, 10090])
+    const { error, log } = await destroy({ config: { workerName: 'app-pr-7' } })
+
+    expect(error).toBeUndefined()
+    expect(asked).toEqual([`${SERVICES}app-pr-7`])
+    expect(log).toContain('Worker "app-pr-7" is gone')
+    expect(log).toContain('storage/kv/namespaces')
+  })
+
+  test('a Worker Cloudflare still has is standing', async () => {
+    worker([200])
+    const { error } = await destroy({ config: { workerName: 'app-pr-7' } })
+
+    expect(error?.message).toContain('Worker was not deleted: Cloudflare still has "app-pr-7"')
+    expect((error as never)?.[Symbol.for('zbc.destroy.leftStanding')]).toBe(true)
+  })
+
+  test('it is asked again before a Worker is called standing', async () => {
+    const asked = worker([200])
+    const { error } = await destroy({ config: { workerName: 'app-pr-7' } })
+
+    expect(error?.message).toContain('Cloudflare still has "app-pr-7"')
+    expect(asked).toHaveLength(4)
+    expect(waited).toEqual([1000, 2000, 4000])
+  })
+
+  test('a Worker gone by a later asking is gone', async () => {
+    const asked = worker([200], [200], [404, 10090])
+    const { error, log } = await destroy({ config: { workerName: 'app-pr-7' } })
+
+    expect(error).toBeUndefined()
+    expect(asked).toHaveLength(3)
+    expect(waited).toEqual([1000, 2000])
+    expect(log).toContain('Worker "app-pr-7" is gone')
+  })
+
+  test('a later asking that fails is a failed lookup', async () => {
+    worker([200], [403, 10000])
+    const { error } = await destroy({ config: { workerName: 'app-pr-7' } })
+
+    expect(error?.message).toContain('asking Cloudflare whether "app-pr-7" exists failed')
+    expect((error as never)?.[Symbol.for('zbc.destroy.leftStanding')]).toBe(true)
+  })
+
+  test('an answer that it is gone is not asked for twice', async () => {
+    const asked = worker([404, 10090])
+    await destroy({ config: { workerName: 'app-pr-7' } })
+
+    expect(asked).toHaveLength(1)
+    expect(waited).toEqual([])
+  })
+
+  test('a lookup that fails is standing, and says the lookup failed', async () => {
+    worker([403, 10000])
+    const { error } = await destroy({ config: { workerName: 'app-pr-7' } })
+
+    expect(error?.message).toContain('asking Cloudflare whether "app-pr-7" exists failed')
+    expect(error?.message).toContain('10000')
+    expect((error as never)?.[Symbol.for('zbc.destroy.leftStanding')]).toBe(true)
+  })
+
+  test.each([
+    ['wrangler.jsonc', '{ // c\n  "name": "app",\n}', undefined, 'app'],
+    ['wrangler.jsonc', '{ "name": "app" }', 'preview', 'app-preview'],
+    [
+      'wrangler.json',
+      '{ "name": "app", "env": { "preview": { "name": "pre" } } }',
+      'preview',
+      'pre',
+    ],
+    ['wrangler.toml', 'name = "app"\n[env.preview]\nvars = {}\n', 'preview', 'app-preview'],
+  ])('with no workerName the name is read from %s', async (file, text, wranglerEnv, name) => {
+    const asked = worker([404, 10007])
+    const { error } = await destroy({ files: { [file]: text }, config: { wranglerEnv } })
+
+    expect(error).toBeUndefined()
+    expect(asked).toEqual([`${SERVICES}${name}`])
+  })
+
+  test('with no name to ask with, it is standing and nothing is asked', async () => {
+    const asked = worker([404, 10090])
+    const { error } = await destroy()
+
+    expect(error?.message).toContain('no name for it could be read')
+    expect(asked).toEqual([])
+  })
+
+  test('a warning from a delete that worked is passed on, and containers are named', async () => {
+    process.env.STUB_DELETE_WARNS =
+      '▲ [WARNING] Something outlives this Worker.\n\n  Remove it by hand.'
+    const lines: string[] = []
+    const log = console.log
+    console.log = (...args: unknown[]) => void lines.push(args.join(' '))
+    try {
+      const { error } = await runDestroy({
+        files: { 'wrangler.jsonc': '{ "name": "app", "containers": [{ "class_name": "C" }] }' },
+      })
+      expect(error).toBeUndefined()
+    } finally {
+      console.log = log
+      delete process.env.STUB_DELETE_WARNS
+    }
+    const said = lines.join('\n')
+    expect(said).toContain('Something outlives this Worker.')
+    expect(said).toContain('Remove it by hand.')
+    expect(said).toContain('wrangler containers delete')
+  })
+})
+
+describe('cloudflare destroy: gone is not the same as not deleted', () => {
+  afterEach(() => {
+    delete process.env.STUB_DELETE_SAYS
+  })
+
+  test.each([
+    [10007, 'This Worker does not exist on your account.'],
+    [10090, 'workers.api.error.service_not_found'],
+  ])('a Worker wrangler reports as absent (%d) is already gone', async (code, text) => {
+    process.env.STUB_DELETE_SAYS = refusal(code, text)
+    const { error, calls } = await runDestroy({})
+    expect(calls[0]?.argv[0]).toBe('delete')
+    expect(error).toBeUndefined()
+  })
+
+  test.each([
+    ['a rejected token', refusal(10000, 'Authentication error')],
+    ['a network failure', 'fetch failed: ECONNRESET'],
+  ])('%s is a failed destroy, and says the Worker stands', async (_what, output) => {
+    process.env.STUB_DELETE_SAYS = output
+    const { error } = await runDestroy({})
+    expect(error?.message).toContain('Worker was not deleted')
+    expect(error?.message).toContain(output.split('\n')[0]!)
+    expect((error as never)?.[Symbol.for('zbc.destroy.leftStanding')]).toBe(true)
+  })
+})
+
 /**
  * Which script a secret lands on.
  *
@@ -488,16 +1435,17 @@ describe('cloudflare apply: a secret lands on the script that was deployed', () 
   test('workerName + wranglerEnv → secret put targets --name alone', async () => {
     const { error, calls } = await runApply({
       config: {
-        workerName: 'foothill-metabolic',
+        workerName: 'acme-widgets',
         wranglerEnv: 'production',
         workerSecrets: ['GCAL_TOKEN'],
       },
       secrets: { GCAL_TOKEN: 'g-tok' },
+      stubEnv: OLD_WRANGLER,
     })
     expect(error).toBeUndefined()
     const secret = secretCalls(calls)[0]
-    // Both flags together would target `foothill-metabolic-production`.
-    expect(secret.argv).toEqual(['secret', 'put', 'GCAL_TOKEN', '--name', 'foothill-metabolic'])
+    // Both flags together would target `acme-widgets-production`.
+    expect(secret.argv).toEqual(['secret', 'put', 'GCAL_TOKEN', '--name', 'acme-widgets'])
     // The deploy call is unchanged: `deploy` honours --name alongside --env.
     expect(deployCall(calls)!.argv).toContain('--env')
     expect(deployCall(calls)!.argv).toContain('--name')
@@ -510,6 +1458,7 @@ describe('cloudflare apply: a secret lands on the script that was deployed', () 
     const { error, calls } = await runApply({
       config: { wranglerEnv: 'preview', workerSecrets: ['MY_SECRET'] },
       secrets: { MY_SECRET: 's3cr3t' },
+      stubEnv: OLD_WRANGLER,
     })
     expect(error).toBeUndefined()
     expect(secretCalls(calls)[0].argv).toEqual(['secret', 'put', 'MY_SECRET', '--env', 'preview'])
@@ -528,7 +1477,7 @@ describe('cloudflare apply: a silent secret push is a failed apply', () => {
     const { error } = await runApply({
       config: { workerSecrets: ['MY_SECRET'] },
       secrets: { MY_SECRET: 's3cr3t' },
-      stubEnv: { STUB_SECRET_SILENT: '1' },
+      stubEnv: { ...OLD_WRANGLER, STUB_SECRET_SILENT: '1' },
     })
     expect(error).toBeDefined()
     expect(error!.message).toContain('MY_SECRET')
@@ -536,19 +1485,205 @@ describe('cloudflare apply: a silent secret push is a failed apply', () => {
 
   test('secret put reporting a different worker than the deploy → apply throws, naming both', async () => {
     const { error } = await runApply({
-      config: { workerName: 'foothill-metabolic', workerSecrets: ['GCAL_TOKEN'] },
+      config: { workerName: 'acme-widgets', workerSecrets: ['GCAL_TOKEN'] },
       secrets: { GCAL_TOKEN: 'g-tok' },
-      // The deploy created `foothill-metabolic`; wrangler reports it wrote the
+      // The deploy created `acme-widgets`; wrangler reports it wrote the
       // secret to the name the OLD both-flags call would have produced. The
       // module cannot generate this any more, so the stub forces it; the guard
       // is what stands between a future regression and another silent apply.
-      stubEnv: { STUB_SECRET_WORKER: 'foothill-metabolic-production' },
+      stubEnv: { ...OLD_WRANGLER, STUB_SECRET_WORKER: 'acme-widgets-production' },
     })
     expect(error).toBeDefined()
     // Names the script it wrote to, the script the deploy created, and the key.
-    expect(error!.message).toContain('"foothill-metabolic-production"')
-    expect(error!.message).toContain('"foothill-metabolic"')
+    expect(error!.message).toContain('"acme-widgets-production"')
+    expect(error!.message).toContain('"acme-widgets"')
     expect(error!.message).toContain('GCAL_TOKEN')
+  })
+})
+
+/**
+ * zbc#23: a secret new in this apply reaches the containers this apply rolls.
+ *
+ * The deploy with `--containers-rollout immediate` restarts the containers on
+ * the version it creates. A `secret put` after it makes a later version those
+ * containers never saw, so the secret arrived only with the next apply. The
+ * secrets now ride on the deploy that rolls them.
+ */
+describe('cloudflare apply: secrets ride on the deploy that rolls the containers', () => {
+  test('an immediate rollout and the secrets are one deploy call, with no push after it', async () => {
+    const { error, calls, secretsFiles } = await runApply({
+      config: {
+        immediateContainerRollout: true,
+        workerSecrets: ['RUNNER_TOKEN', { name: 'DB_TOKEN', from: 'main-db', output: 'authToken' }],
+      },
+      secrets: { RUNNER_TOKEN: 'r-tok' },
+      imports: { 'main-db': { authToken: 'tok-123' } },
+    })
+    expect(error).toBeUndefined()
+    const deploy = deployCall(calls)!
+    expect(deploy.argv.join(' ')).toContain('--containers-rollout immediate')
+    expect(deploy.argv).toContain('--secrets-file')
+    expect(secretsFiles).toEqual([{ RUNNER_TOKEN: 'r-tok', DB_TOKEN: 'tok-123' }])
+    expect(secretCalls(calls)).toHaveLength(0)
+  })
+
+  test('with no secrets, wrangler is not asked whether it takes them', async () => {
+    const { error, calls } = await runApply({ config: { immediateContainerRollout: true } })
+    expect(error).toBeUndefined()
+    expect(calls.map((c) => c.argv.join(' '))).toEqual(['deploy --containers-rollout immediate'])
+  })
+
+  test('an older wrangler still gets every secret, after the deploy, and the apply says why', async () => {
+    const lines: string[] = []
+    const log = console.log
+    console.log = (...args: unknown[]) => lines.push(args.join(' '))
+    try {
+      const { error, calls } = await runApply({
+        config: { immediateContainerRollout: true, workerSecrets: ['RUNNER_TOKEN'] },
+        secrets: { RUNNER_TOKEN: 'r-tok' },
+        stubEnv: OLD_WRANGLER,
+      })
+      expect(error).toBeUndefined()
+      expect(deployCall(calls)!.argv).not.toContain('--secrets-file')
+      expect(secretCalls(calls).map((c) => c.stdin)).toEqual(['r-tok'])
+    } finally {
+      console.log = log
+    }
+    expect(lines.join('\n')).toContain('no `deploy --secrets-file`')
+  })
+})
+
+/** Everything written to the console while `body` runs. */
+async function consoleOutput(body: () => Promise<void>): Promise<string> {
+  const lines: string[] = []
+  const saved = { log: console.log, error: console.error, warn: console.warn }
+  const take = (...args: unknown[]) => void lines.push(args.map(String).join(' '))
+  console.log = take
+  console.error = take
+  console.warn = take
+  try {
+    await body()
+  } finally {
+    Object.assign(console, saved)
+  }
+  return lines.join('\n')
+}
+
+/**
+ * The secrets file holds every secret in clear for the length of a deploy, so
+ * it must be gone on every way out: success (above), a failed deploy, and a
+ * signal (GitHub sends SIGTERM when a job is cancelled, and a self-hosted
+ * runner's temp folder persists). And the value reaches nothing a person or a
+ * log reads: not the console, not the error a failed deploy throws.
+ */
+describe('cloudflare apply: the secrets file does not outlive the deploy', () => {
+  const VALUE = 'invented-secret-value-91827'
+
+  /** Run `body` with the temp folder pointed at an empty one; returns what was left in it. */
+  async function leftover(body: () => Promise<void>): Promise<string[]> {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cf-tmp-'))
+    createdRoots.push(tmp)
+    const before = process.env.TMPDIR
+    process.env.TMPDIR = tmp
+    try {
+      await body()
+    } finally {
+      if (before === undefined) delete process.env.TMPDIR
+      else process.env.TMPDIR = before
+    }
+    return fs.readdirSync(tmp).filter((f) => f.startsWith('zbc-secrets-'))
+  }
+
+  test('a failed deploy leaves nothing on disk and its error and the console never carry the value', async () => {
+    let error: Error | undefined
+    let log = ''
+    let calls: WranglerCall[] = []
+    let said = ''
+    const left = await leftover(async () => {
+      said = await consoleOutput(async () => {
+        ;({ error, log, calls } = await runApply({
+          config: { workerSecrets: ['MY_SECRET'] },
+          secrets: { MY_SECRET: VALUE },
+          stubEnv: { STUB_DEPLOY_FAIL: '1' },
+        }))
+      })
+    })
+    expect(error).toBeDefined()
+    expect(error!.message).toContain('the upload was rejected')
+    expect(error!.message).not.toContain(VALUE)
+    expect(said).not.toContain(VALUE)
+    expect(said).toContain('MY_SECRET') // the name is announced, never the value
+    // The deploy did read the file (so this is the failure path, not a skip).
+    expect(log).toContain(VALUE)
+    expect(fs.existsSync(secretsFileArg(calls)!)).toBe(false)
+    expect(left).toEqual([])
+  })
+
+  test('a successful deploy keeps the value out of the console too', async () => {
+    let said = ''
+    const left = await leftover(async () => {
+      said = await consoleOutput(async () => {
+        const { error } = await runApply({
+          config: { workerSecrets: ['MY_SECRET'] },
+          secrets: { MY_SECRET: VALUE },
+        })
+        expect(error).toBeUndefined()
+      })
+    })
+    expect(said).not.toContain(VALUE)
+    expect(left).toEqual([])
+  })
+
+  for (const signal of ['SIGTERM', 'SIGHUP'] as const) {
+    test(`${signal} while the deploy runs removes the file at once, stops wrangler and fails the apply`, async () => {
+      const handlersBefore = process.listenerCount(signal)
+      let error: Error | undefined
+      let calls: WranglerCall[] = []
+      let log = ''
+      let existedWhenSignalled = false
+      let secretsPath: string | undefined
+      const left = await leftover(async () => {
+        ;({ error, calls, log } = await runApply({
+          config: { workerSecrets: ['MY_SECRET'] },
+          secrets: { MY_SECRET: VALUE },
+          stubEnv: { STUB_DEPLOY_SLEEP: '1' },
+          during: async ({ logPath }) => {
+            const started = `${logPath}.started`
+            for (let i = 0; i < 400 && !fs.existsSync(started); i++) {
+              await new Promise((r) => setTimeout(r, 25))
+            }
+            // The deploy is running and holds the file: now the signal.
+            const dirs = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('zbc-secrets-'))
+            existedWhenSignalled = dirs.length === 1
+            secretsPath = dirs[0]
+            process.emit(signal)
+          },
+        }))
+      })
+      expect(existedWhenSignalled).toBe(true)
+      expect(secretsPath).toBeDefined()
+      expect(error).toBeDefined()
+      expect(error!.message).toContain(signal)
+      expect(error!.message).not.toContain(VALUE)
+      expect(log).toContain(VALUE)
+      expect(fs.existsSync(secretsFileArg(calls)!)).toBe(false)
+      expect(left).toEqual([])
+      // The handlers it added are gone again: a later signal takes the default.
+      expect(process.listenerCount(signal)).toBe(handlersBefore)
+    })
+  }
+
+  test('a failure after the folder is made (here, a value JSON cannot hold) leaves no folder behind', async () => {
+    let error: Error | undefined
+    const left = await leftover(async () => {
+      ;({ error } = await runApply({
+        config: { workerSecrets: ['MY_SECRET'] },
+        // Not a string: serialising it throws after mkdtemp, before the write.
+        secrets: { MY_SECRET: 10n as unknown as string },
+      }))
+    })
+    expect(error).toBeDefined()
+    expect(left).toEqual([])
   })
 })
 
