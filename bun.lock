@@ -9,7 +9,7 @@
       },
       "devDependencies": {
         "@happy-dom/global-registrator": "^15.11.7",
-        "@zabaca/zbc": "0.37.0",
+        "@zabaca/zbc": "0.37.1",
       },
     },
     "packages/canvas": {
@@ -1137,7 +1137,7 @@
 
     "@xstate/react": ["@xstate/react@6.1.0", "", { "dependencies": { "use-isomorphic-layout-effect": "^1.1.2", "use-sync-external-store": "^1.2.0" }, "peerDependencies": { "react": "^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0", "xstate": "^5.28.0" }, "optionalPeers": ["xstate"] }, "sha512-ep9F0jGTI63B/jE8GHdMpUqtuz7yRebNaKv8EMUaiSi29NOglywc2X2YSOV/ygbIK+LtmgZ0q9anoEA2iBSEOw=="],
 
-    "@zabaca/zbc": ["@zabaca/zbc@0.37.0", "", { "dependencies": { "@babel/parser": "7.29.2", "citty": "^0.1.6", "sops-age": "^4.0.2", "yaml": "^2.8.3" }, "bin": { "zbc": "bin/zbc.js" } }, "sha512-h+WZUJB4HnXe31nPAcYZzPNqShQM7fIFDRF4SH75wwlIN4m55gNGLG5wUmFUHd6jGjU0l39ZEu8UR6soNu/7VA=="],
+    "@zabaca/zbc": ["@zabaca/zbc@0.37.1", "", { "dependencies": { "@babel/parser": "7.29.2", "citty": "^0.1.6", "sops-age": "^4.0.2", "yaml": "^2.8.3" }, "bin": { "zbc": "bin/zbc.js" } }, "sha512-pwnwXCcnqRjq34qgQJ09pbQ+vA5VuD+f10zzF50JqZpPKfgvty1yYsoZKa137IeqNXWyhfO1yYAlzInk+1fTBQ=="],
 
     "abort-controller": ["abort-controller@3.0.0", "", { "dependencies": { "event-target-shim": "^5.0.0" } }, "sha512-h8lQ8tacZYnR3vNQTgibj+tODHI5/+l06Au2Pcriv/Gmet0eaj4TwWH41sO9wnHDiQsEj19q0drzdWdeAHtweg=="],
 
